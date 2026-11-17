@@ -62,6 +62,7 @@ test("a page-free platform probe saves, assembles and runs without inventing con
         label: "QA absent platform",
         configurationTitle: "QA absent config",
         category: "X-Device",
+        categoryId: "qa-extra",
         fields: {},
         homeScope: { readyLabels: ["Web 桌面端"] },
       },
@@ -99,6 +100,7 @@ test("a page-free platform probe saves, assembles and runs without inventing con
   const assembly = await composeNativeCases(definition);
   assert.deepEqual(assembly.diagnostics, []);
   assert.ok(assembly.document);
+  assert.equal(assembly.document.targets?.[0].categoryId, "qa-extra");
   assert.deepEqual(assembly.document.cases[0].finally, []);
   assert.equal(configurationStepsPlan(loaded(assembly.document)).execution.willSubmit, false);
   for (const complete of [true, false]) {

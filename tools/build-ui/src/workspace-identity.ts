@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { macAppForExecutable } from "./pink-installation.js";
 import type { Page } from "playwright-core";
 
 export interface WorkspaceObservation {
@@ -61,12 +62,21 @@ export async function verifyWorkspaceObservation(
   ]);
   if (!sameCanonicalPath(project, requestedProject))
     throw new Error(`工程路径不符：实际 ${project}；指定 ${requestedProject}`);
-  if (!sameCanonicalPath(executable, requestedExecutable))
+  const app = process.platform === "darwin" ? macAppForExecutable(requestedExecutable) : undefined;
+  const helperBundle = app && macAppForExecutable(executable);
+  const sameBundleHelper =
+    app &&
+    helperBundle &&
+    dirname(helperBundle) === resolve(app, "Contents", "Frameworks") &&
+    basename(helperBundle) === basename(executable) + ".app" &&
+    basename(executable).startsWith(basename(requestedExecutable) + " Helper");
+  if (!sameCanonicalPath(executable, requestedExecutable) && !sameBundleHelper)
     throw new Error("工作台程序路径与指定 PinK 不符");
   return {
     windowId: observed.windowId,
     project,
-    executable,
+    executable: requestedExecutable,
+    ...(sameBundleHelper ? { rendererExecutable: executable } : {}),
     basis: "workbench-file-URI-and-process-execPath",
     verifiedAt: new Date().toISOString(),
   };

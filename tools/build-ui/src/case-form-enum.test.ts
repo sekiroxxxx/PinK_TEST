@@ -4,9 +4,12 @@ import { CaseForm, type CaseControl } from "./case-form.js";
 import type { Builder } from "./builder.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 
-function observedDropdown(failure?: "candidate" | "cleanup") {
+function observedDropdown(
+  failure?: "candidate" | "cleanup",
+  labelsOnly?: { initial: string; target: string; label: string },
+) {
   let open = false,
-    value = "portrait";
+    value = labelsOnly?.initial ?? "portrait";
   const clicks: string[] = [];
   const trigger = {
     getAttribute: (name: string) =>
@@ -19,11 +22,11 @@ function observedDropdown(failure?: "candidate" | "cleanup") {
             : null,
   };
   const option = {
-    textContent: "横屏",
+    textContent: labelsOnly?.label ?? "横屏",
     getClientRects: () => [{}],
     hasAttribute: () => false,
     getAttribute: (name: string) =>
-      name === "data-pink-enum-value"
+      name === "data-pink-enum-value" && !labelsOnly
         ? '"landscapeRight"'
         : name === "aria-disabled" && failure
           ? "true"
@@ -37,13 +40,17 @@ function observedDropdown(failure?: "candidate" | "cleanup") {
   const builder = {
     caseDom: async (fn: (document: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
       fn(document, ...args),
+    caseDismissSelect: async (selector: string, list: string) => {
+      clicks.push(`dismiss:${selector}:${list}`);
+      if (failure === "cleanup") throw new Error("popup focus changed");
+      open = false;
+    },
     click: async (kind: string, label: string) => {
       clicks.push(`${kind}:${label}`);
       if (kind === "option") {
-        value = "landscapeRight";
+        value = labelsOnly?.target ?? "landscapeRight";
         open = false;
       } else {
-        if (open && failure === "cleanup") throw new Error("trigger obstructed");
         open = !open;
       }
       return Date.now();
@@ -74,6 +81,19 @@ test("enum selects the actual raw value through its observed UI label", async ()
   assert.deepEqual(f.clicks, ["case-control:#orientation", "option:横屏"]);
 });
 
+test("English 2D physics options without machine attributes select and read back the requested module", async () => {
+  const field = "overwriteProjectSettings.includeModules.physics-2d";
+  for (const [target, label] of [
+    ["physics-2d-builtin", "Builtin 2D Physics System"],
+    ["physics-2d-box2d", "Box2D Based 2D Physics System"],
+  ]) {
+    const f = observedDropdown(undefined, { initial: "inherit-project-setting", target, label });
+    assert.equal(await f.form.set(field, target), true);
+    assert.equal(f.value(), target);
+    assert.deepEqual(f.clicks, ["case-control:#orientation", `option:${label}`]);
+  }
+});
+
 test("enum candidate failure closes its own popup without selecting or retrying", async () => {
   const f = observedDropdown("candidate");
   await assert.rejects(
@@ -82,7 +102,7 @@ test("enum candidate failure closes its own popup without selecting or retrying"
   );
   assert.equal(f.isOpen(), false);
   assert.equal(f.value(), "portrait");
-  assert.deepEqual(f.clicks, ["case-control:#orientation", "case-control:#orientation"]);
+  assert.deepEqual(f.clicks, ["case-control:#orientation", "dismiss:#orientation:list"]);
 });
 
 test("failed popup cleanup stops with original input error and cleanup diagnosis", async () => {
@@ -94,7 +114,7 @@ test("failed popup cleanup stops with original input error and cleanup diagnosis
       error.disposition === "stop" &&
       error.cause instanceof Error &&
       error.cause.message.includes("候选已禁用") &&
-      JSON.stringify(error.diagnostic).includes("trigger obstructed"),
+      JSON.stringify(error.diagnostic).includes("popup focus changed"),
   );
   assert.equal(f.value(), "portrait");
 });

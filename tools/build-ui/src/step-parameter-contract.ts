@@ -1,3 +1,4 @@
+import { sdkDebugSigningComparisons, taskComparisons } from "./build-task-comparison.js";
 import type { BuildStep } from "./build-steps-contract.js";
 
 /** JSON Schema descriptions for editing. The native validator remains the semantic authority. */
@@ -58,7 +59,7 @@ const probeExpected = object(
     visible: boolean,
     readable: boolean,
     writable: boolean,
-    control: { enum: ["text", "number", "boolean", "enum", "platform-card"] },
+    control: { enum: ["text", "number", "boolean", "enum", "checkbox-group", "platform-card"] },
   },
   [],
 );
@@ -67,12 +68,16 @@ const field = { ...text, "x-reference": "field-description" };
 const fields = { ...strings, items: field };
 const initial = object(
   {
+    files: { type: "array", minItems: 1, items: object({ path: text, format: { enum: ["truncated-json", "empty-json-object"] } }) },
     buildEnabled: boolean,
     visible: fields,
     nonEmpty: fields,
+    anyNonEmpty: fields,
     noPrompt: fields,
     cleanOrEmpty: fields,
+    matches: values,
     differs: values,
+    choices: { type: "array", minItems: 1, items: object({ field, values: strings, checked: boolean, enabled: boolean }, ["field", "values"]) },
     emptyWhen: { type: "array", minItems: 1, items: object({ field, value, children: fields }) },
   },
   [],
@@ -98,7 +103,11 @@ export const assertionParameterSchemas = {
   prompt: object({
     field,
     expected: {
-      oneOf: [object({ kind: { const: "none" } }), object({ kind: { const: "contains" }, text })],
+      oneOf: [
+        object({ kind: { const: "none" } }),
+        object({ kind: { const: "present" } }),
+        object({ kind: { const: "contains" }, text }),
+      ],
     },
   }),
   state: object({ field, expected: object({ visible: { const: true }, disabled: boolean }, []) }),
@@ -115,7 +124,11 @@ export const assertionParameterSchemas = {
   "build-result": object({
     task: reference("unique-task-reference"),
     result: reference("terminal-task-result"),
-    expected: object({ state: { const: "success" } }),
+    expected: object({
+      state: { enum: ["success", "failure"] },
+      parameters: boolean,
+      successCard: boolean,
+    }, ["state"]),
   }),
   stages: object({
     snapshot: reference("stage-snapshot"),
@@ -133,7 +146,7 @@ export const assertionParameterSchemas = {
   "build-enabled": object({ page, expected: boolean }),
   empty: object({ page, field }),
   "protected-choice": object({ page, field }),
-  unchanged: object({ page, snapshot: reference("configuration-snapshot"), fields }),
+  unchanged: object({ page, snapshot: reference("configuration-snapshot"), fields, ifVisible: boolean }, ["page", "snapshot", "fields"]),
 } satisfies Record<Extract<BuildStep, { op: "assert" }>["check"], ParameterSchema>;
 export const operationParameterSchemas = {
   "builder.open": object({}),
@@ -142,13 +155,16 @@ export const operationParameterSchemas = {
   "platform.probe": object({}),
   "config.probe": object({ page, field }),
   "config.candidates": object({ page, field }),
-  "config.select": object({ page, field, candidate: candidateMatchSchema }),
+  "config.select": object({
+    page, field, candidate: candidateMatchSchema,
+    fallback: object({ mode: text, field, value }),
+  }, ["page", "field"]),
   "config.open": object({}),
   "config.close": object({ page }),
   "config.ready": object({ page }),
   "config.require": object({ page, expected: initial }),
   "config.expand": object({ page, section: { const: "network-timeout" } }),
-  "config.prepare": object({ page, field, value }),
+  "config.prepare": object({ page, field, value }, ["page", "field"]),
   record: object({ page, fields }),
   set: object({ page, field, value, input: { type: "string" } }, ["page", "field", "value"]),
   read: object(
@@ -156,6 +172,7 @@ export const operationParameterSchemas = {
       page,
       fields,
       scope: { const: "build" },
+      observeState: boolean,
       retained: reference("retained-baseline"),
       hidden: { ...strings, items: reference("hidden-assertion") },
     },
@@ -175,6 +192,7 @@ export const operationParameterSchemas = {
   "input.openpaas-game": object({ page, value, requireChange: boolean }, ["page", "value"]),
   "input.cancel-file": object({ page, field }),
   "input.clear-field": object({ page, field }),
+  "restore.fields": object({ page, record: reference("configuration-record"), fields }),
   "input.clear-scenes": object({ page }),
   "stage.record": object({ page }),
   "stage.read": object({ page }),
@@ -190,6 +208,29 @@ export const operationParameterSchemas = {
     "page",
     "record",
   ]),
-  "build.submit": object({ page, snapshot: reference("build-configuration-snapshot") }),
+  "build.submit": object({
+    page,
+    snapshot: reference("build-configuration-snapshot"),
+    verification: object({
+      parameters: { type: "object", additionalProperties: text },
+      capturedParameters: {
+        type: "object",
+        additionalProperties: object({
+          comparison: { enum: taskComparisons },
+          bundles: { type: "array", minItems: 1, items: object({
+            name: text, root: { type: "string" }, uuid: text,
+          }, ["name", "root"]) },
+          missingDefault: scalar,
+          retained: boolean,
+          omitRetainedEmpty: boolean,
+          sdkDebugSigning: object({
+            enabledBy: field,
+            compare: { enum: sdkDebugSigningComparisons },
+          }),
+        }, []),
+      },
+      noNextStages: boolean,
+    }, []),
+  }, ["page", "snapshot"]),
   "build.wait": object({ task: reference("unique-task-reference") }),
 } satisfies Record<BuildStep["op"], ParameterSchema>;

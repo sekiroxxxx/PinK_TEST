@@ -10,13 +10,13 @@
 - `tools/build-ui/`：PinK 构建 UI 执行链路，负责计划核验、真实 UI 操作、任务观察、恢复和 JSON/HTML 报告。
 - `tools/case-catalog/`：公共用例目录及只读展示生成材料。
 
-`node_modules`、`dist`、`dist-electron`、`release`、`work`、运行结果、本机材料和凭据不进入版本控制。Mac 拉取后需分别安装依赖；当前执行链路仍以 Windows 为已验证基线，macOS 的启动、进程发现、文件选择和打包适配尚未完成，不能复用 Windows 实机结论。
+`node_modules`、`dist`、`dist-electron`、`release`、`work`、运行结果、本机材料和凭据保存在本地。拉取后分别安装执行器与工作台的依赖。macOS 已实机验证 PinK 打包版接入、工作台配置检查和代表构建。Windows 同版实机复验待完成。
 
 2026-10-17 的[自动化测试需求基线](docs/pink-automation-requirements-baseline.md)冻结了可扩展公共框架、链路独立运行及首批“基本用例＋构建链路”的目标与边界。技术选型和具体实施批次另行确认，不据此扩大已有开发授权。
 
 已确认采用独立 PinK-Test 的方向，不把 PinK 内部自动化基座设为强制依赖。[第一版框架方案](docs/pink-automation-framework-design.md)以既有构建工具和 E01 编辑链路为样本，说明分层、复用、新增和扩展方式；目前为设计草案，未实现公共框架或 E01 自动化。
 
-当前构建用例以[四组构建用例与 18 平台配置设计](docs/pink-build-combination-design.md)及公共 JSON 为依据，现有四组目录已接入 v2 有序操作执行器。Windows 试用请从[工具准备与唯一入口](tools/build-ui/README.md#windows-v2-试用基线2026-10-26)开始；所选 JSON、材料、计划和运行结果需对应同一轮。当前固化的是源码试用基线，全平台基础验收尚待执行；已知语言限制及未迁移分支保留，不将离线可转换等同实机通过。
+构建用例以[四组构建用例与平台配置设计](docs/pink-build-combination-design.md)及公共 JSON 为依据。四组目录已接入 v2 有序操作执行器。启动方式见[QA 工作台说明](qa-workbench/README.md)和[构建工具说明](tools/build-ui/README.md)。所选用例、材料、计划和结果需对应同一轮。各平台与专项的覆盖范围见[迁移对照](docs/pink-build-steps-migration.md)。
 
 ## 当前基线
 
@@ -25,7 +25,7 @@
 - PinK 源码另有 UI 冒烟、API 测试及 CI 接线，属于可核对的复用候选；不能据此推定测试组已采用或发布包已验证。
 - Creator 历史项目和线上测试平台的运行记录是参考证据，不代表 PinK 已经继承相应能力。
 - 已确认首轮 38 条及条件补测 24 条。macOS首轮报告22通过/6失败/10阻塞；不同环境定向复核4通过/2失败/10仍阻塞或部分未验证，两轮分别保留，不能合并为同版26通过。2026-10-16修订用例及材料说明，本次不重测。公共框架的需求目标与边界已冻结，技术选型和具体实施批次尚未冻结；下条Windows构建工具及其他业务边界保持不变。
-- Windows 构建试用使用 `run-build-ui.ps1 -CatalogFile` 或 `-StepsFile`，复用配置、任务关联、最多两项调度、恢复和报告。`-RunConfig/Profile/Suite` 等旧入口保留历史用途，其行为不等同新版停止保护。新入口已取得 web-desktop、微信与 Web 手机跨分类调度，以及中断/恢复的代表证据；各平台与组合的旧轮次结果保留在[构建设计](docs/pink-build-ui-automation-design.md)。当前只到构建成功，不验证产物；本工具尚未完成 macOS 完整链路适配，不能混同下文其他业务的 macOS 人工回归记录。
+- 构建可从 QA 工作台或 v2 CLI 启动。Windows 也可使用 `run-build-ui.ps1 -CatalogFile`、`-StepsFile` 或 `-RunConfig`。这些入口共用配置、任务关联、最多两项调度、恢复和报告。旧独立 Plan、Profile 和 Suite 已退役，各轮结果可查[构建设计](docs/pink-build-ui-automation-design.md)。
 - 后续本项目的文档和开发文件统一放在本目录。原始 Creator 材料保持不变。
 - 2026-10-16 已按授权准备四组缺失材料（场景往返、L10N对照、构建故障/恢复、无效JSON/修复），共用一份最小游戏工程副本，故障输入放在工程外。状态为文件已准备、实机未验证；没有重测或新增自动化，原两轮结果保持不变。
 
@@ -54,7 +54,7 @@
 - [四组缺失材料与 macOS 交接](materials/initial-gaps-2026-10-16/README.md)：实际工程/输入文件、初态、修复路径、来源及接收提示词；不代表用例已通过。
 - [macOS 十条待补验执行文档](docs/pink-regression-macos-supplement-execution-2026-10-17.md)：十条操作/预期、材料定位、人工接管及验证启动提示词，附两轮原结果；仅交付文档，尚未补验，不扩大范围或新增自动化。
 - [构建工具使用说明](tools/build-ui/README.md)：独立依赖准备、一条命令运行、结果位置及当前支持边界。
-- [构建 UI 自动化设计](docs/pink-build-ui-automation-design.md)：单平台探测与独立命令实机结果、稳定 UI 入口、Webview 适配及后续全平台组合流程；当前终点为构建成功。
+- [构建 UI 自动化设计](docs/pink-build-ui-automation-design.md)：单平台探测、独立命令实机结果、稳定 UI 入口、Webview 适配及全平台组合流程。当前构建验证做到本次任务的真实终态。
 - [四组用例、18 平台专属配置与材料](docs/pink-build-combination-design.md)：确认稿列出普通测试输入、全部平台搭配及第四组条件场景，文件/账号/服务前提单列；旧批次与结果折叠保留，未修改执行工具。
 - [Builder 测试仓库参考](docs/builder-ui-test-reference.md)：真实材料、配置与任务比较、产物核验和结果展示的可借鉴设计，以及 Creator 专属依赖和不宜照搬的边界。
 - [TesterArmy e2e 设计参考](docs/tester-army-e2e-reference.md)：固定脚本与 AI 回放、真实进度和结构化结果的参考价值，以及浏览器和 PinK 桌面接入边界；不确定统一技术选型。
@@ -64,25 +64,27 @@
 
 ## 当前工作边界
 
-链路和用例由测试例整理对话维护，当前位置为上述首轮清单；历史与产品调查不另行维护一套清单，不扩大已确认范围。当前不迁移旧脚本、不修改 PinK、CLI 或插件，不安装旧依赖、不执行旧初始化。公共框架的新需求包含轻量本地执行与结果汇总，不建设云端调度或报告管理平台；本次需求冻结不启动代码实施。
+当前交付范围是本机的构建测试链路、用例和 QA 工作台。用例负责描述操作和预期。执行器负责配置写入、回读、提交、任务终态采集和按用例声明恢复。工程与用例所需材料由测试方准备，构建过程与实际结果由 PinK 处理。产物断言和目标环境运行验收列入后续维护。
 
 新增设计应能对应已确认的链路或实际使用障碍。记录历史时区分需求记载、代码实现和实际执行；记录 PinK 能力时以用户确认和对应版本的接入证据为准。
 
-当前已实现Windows/web-desktop原配置链路、优先8平台D/A/B/C-local及九项本地选项；实际支持范围与[首批交付定稿](docs/pink-build-ui-automation-design.md#首批交付范围定稿2026-10-19)保持一致。18目标配置页中17页基线已有证据；OpenPaaS已有独立必填项/已有游戏选择模式和普通构建入口；旧通用inspect/exercise仍不进入，不代表平台整体待适配。其余新增平台的构建资格按具体条件核实，材料、远程/Zip、产品全部构建及产物/运行验收分别保留。旧展示阶段仅制作HTML/MD；当前合并验收优化已修改独立工具入口，仍未运行产品构建。
+平台入口、配置控件和候选在实际运行时核对。条件专项通过用例声明适用范围与所需输入。macOS 平台代表构建、OpenPaaS 入口和 Windows 专项的验证边界见[迁移对照](docs/pink-build-steps-migration.md)。
 
 ## 运行当前最小构建链路
 
-首次在 `tools/build-ui` 执行 `npm ci`、`npm run build`，需要 Node.js 24+。准备完成后，在本目录执行：
+首次在 `tools/build-ui` 执行 `npm ci`、`npm run build`，需要 Node.js 24+。macOS 可在 QA 工作台选择 PinK `.app` 和测试工程，从自动化入口预览。下面是 Windows PowerShell 示例。
 
 ```powershell
-.\run-build-ui.ps1 -Pink "C:\Users\Administrator\Downloads\PinK-win32-x64-2610121218-0.0.1.39\PinK.exe" -Project "D:\PinK-test\l10n_007"
+$build = @{ CatalogFile = '.\tools\case-catalog\public-combinations.json'; Cases = 'review.debug.web-desktop'; Pink = '<PinK.exe 路径>'; Project = '<测试工程路径>' }
+.\run-build-ui.ps1 @build -Preview -PreviewFile '.\results\web-desktop-plan.json'
+.\run-build-ui.ps1 @build -ExpectedPlan '.\results\web-desktop-plan.json'
 ```
 
 工具启动PinK时传入指定工程路径；已在 9222 端口运行的匹配实例可直接连接。普通启动实例不会被强制关闭，需先保存并正常退出。`-Project`指定并核对目标工程；连接已有实例时要求该工程已打开，不主动切换其工程。结果保存在 `results/<本轮时间>/result.json`，结束后保留 PinK、任务及输出。
 
-在上面命令后加 `-Profile debug -Platform web-desktop` 可运行单平台调试组合；加 `-Suite debug-priority` 可依次运行 Web 桌面、Web 手机、OPPO、vivo、荣耀、华为快游戏、淘宝及 Facebook。调试模式通过 UI 保存组合配置，结束不自动恢复；未显示的字段记为未覆盖。A 轮单平台加 `-Profile release-a -Platform web-desktop`，8 平台按两项分组加 `-Suite release-a-priority`。B 轮单平台加 `-Profile release-b -Platform web-desktop`，8 平台加 `-Suite release-b-priority`。C本地返回分支用 `-Suite release-c-local-priority`。18目标配置页检查运行 `run-config-ui.ps1` 并传入相同的Pink/Project，默认inspect；加 `-Mode exercise` 执行公共字段真实变化、保存重开和恢复，均不提交构建。完整参数、实际结果和缺口见工具使用说明与构建设计。
+用 `-Cases` 选择目录中的用例 ID，也可用 `-Groups` 按组选择。切换工程、用例或材料后重新预览。已有 v2 步骤可通过 `-StepsFile` 启动，启动 JSON 可通过 `-RunConfig` 读取。完整参数见[工具使用说明](tools/build-ui/README.md)。
 
 ## 待办
 
 - [x] 构建用例只读展示：本地HTML和MD，平台→用例→操作步骤与预期，不显示开发跟踪信息；设计与结果不在页面编辑。页面未做浏览器实测，格式/语法检查不等于交互验收。
-- [ ] 执行控制及实时结果界面：启动测试、显示真实阶段/进度、定位错误、日志和截图仍是后续范围，不因只读浏览页交付而视为已实现；不增加账号权限、多人协作或云端调度。
+- [x] 桌面工作台支持配置检查和真实构建，展示运行进度、任务和报告，并可从测试记录回看。

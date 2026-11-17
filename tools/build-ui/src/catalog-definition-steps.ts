@@ -1,5 +1,6 @@
 import { selectCatalogDefinitionCases } from "./finalized-cases.js";
 import { catalogStepSequence } from "./catalog-step-sequence.js";
+import { catalogValidationSteps } from "./catalog-validation-steps.js";
 import { formToSteps } from "./form-to-steps.js";
 import type { CatalogDocument } from "./case-contract.js";
 import type { BuildStepsDocument } from "./build-steps-contract.js";
@@ -36,7 +37,7 @@ export async function compileCatalogDefinition(
     kind: "pink-configuration-steps",
     schemaVersion: 2,
     ...(catalog.targets ? { targets: structuredClone(catalog.targets) } : {}),
-    cases: [definition.formValidation ? formToSteps(item) : catalogStepSequence(item)],
+    cases: [definition.formValidation ? formToSteps(item) : catalogValidationSteps(item) ?? catalogStepSequence(item)],
   };
   validateConfigurationSteps(document);
   return {

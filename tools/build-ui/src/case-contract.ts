@@ -52,6 +52,7 @@ export interface CatalogCombo {
   values: InputValues;
   variants: Array<{ title: string; values: InputValues; retained?: string[] }>;
   fieldCoverage?: Record<string, { state: "specified" | "retain" | "pending" }>;
+  useCurrentIfMaterialMissing?: string[];
   configurationOrder?: string[];
   excludedFields?: string[];
   [key: string]: unknown;
@@ -67,9 +68,12 @@ export interface CatalogScenario {
   pendingQuestion?: string;
   fieldKeys?: string[];
   fieldKeysByPlatform?: Record<string, string[]>;
+  candidateChoiceFieldsByPlatform?: Record<string, string[]>;
+  missingFieldPromptByPlatform?: Record<string, "none" | "present">;
+  localizationAfterSelection?: { defaultLanguage: string; fallbackLanguage: string; disabled: boolean };
   retainedByPlatform?: Record<string, string[]>;
   requiresBinding?: boolean;
-  executionOperation?: "configure-and-restore";
+  executionOperation?: "configure-and-restore" | "check-build-parameters";
   [key: string]: unknown;
 }
 export interface CatalogDocument {
@@ -202,8 +206,8 @@ export function createCaseContract() {
       platforms.add(p.id);
       if (typeof p.label !== "string" || !p.label.trim())
         fail(`platforms.${p.id}.label`, "需要平台显示名");
-      if (!Array.isArray(p.combinations) || p.combinations.length !== 4)
-        fail(`platforms.${p.id}`, "需要四个组合入口");
+      if (!Array.isArray(p.combinations) || !p.combinations.length)
+        fail(`platforms.${p.id}`, "至少需要一个组合入口");
       const seen = new Set<string>();
       for (const c of p.combinations) {
         if (
@@ -225,6 +229,15 @@ export function createCaseContract() {
               fail(`${c.id}.${key}`, "覆盖状态无效");
         }
         values(c.values, c.id, p.id);
+        if (
+          c.useCurrentIfMaterialMissing !== undefined &&
+          (!Array.isArray(c.useCurrentIfMaterialMissing) ||
+            new Set(c.useCurrentIfMaterialMissing).size !== c.useCurrentIfMaterialMissing.length ||
+            c.useCurrentIfMaterialMissing.some(
+              (key) => reference(c.values[key])?.kind !== "material",
+            ))
+        )
+          fail(c.id, "沿用当前值的字段必须有材料引用，且不能重复");
         if (!Array.isArray(c.variants)) fail(c.id, "variants 必须是数组");
         for (const [i, variant] of c.variants.entries()) {
           values(variant.values, `${c.id}.variant-${i + 1}`, p.id);
@@ -258,8 +271,11 @@ export function createCaseContract() {
       if (typeof s.title !== "string" || !s.title.trim()) fail(s.id, "需要条件场景名称");
       if (!["build", "ui"].includes(s.executionEndpoint))
         fail(s.id, "需要明确 executionEndpoint: build/ui");
-      if (s.executionOperation !== undefined && s.executionOperation !== "configure-and-restore")
+      if (s.executionOperation !== undefined &&
+          !["configure-and-restore", "check-build-parameters"].includes(s.executionOperation))
         fail(s.id, "未知操作能力，需要适配");
+      if (s.executionOperation === "check-build-parameters" && s.executionEndpoint !== "build")
+        fail(s.id, "构建参数检查需要 build 终点");
       if (
         !Array.isArray(s.platforms) ||
         !Array.isArray(s.representativePlatforms) ||
@@ -267,6 +283,27 @@ export function createCaseContract() {
         s.representativePlatforms.some((p) => !s.platforms.includes(p))
       )
         fail(s.id, "条件场景平台无效");
+      if (s.candidateChoiceFieldsByPlatform !== undefined) {
+        if (!object(s.candidateChoiceFieldsByPlatform))
+          fail(s.id, "候选字段需要按平台声明");
+        for (const [pid, keys] of Object.entries(s.candidateChoiceFieldsByPlatform)) {
+          const declared = s.fieldKeysByPlatform?.[pid] ?? s.fieldKeys ?? [];
+          if (!s.platforms.includes(pid) || !Array.isArray(keys) ||
+              new Set(keys).size !== keys.length || keys.some((key) => !declared.includes(key)))
+            fail(s.id, "候选检查只能引用本场景和平台已声明的字段");
+        }
+      }
+      if (s.missingFieldPromptByPlatform !== undefined) {
+        if (!object(s.missingFieldPromptByPlatform)) fail(s.id, "空值提示预期需要按平台声明");
+        for (const [pid, kind] of Object.entries(s.missingFieldPromptByPlatform))
+          if (!s.platforms.includes(pid) || !["none", "present"].includes(kind))
+            fail(s.id, "空值提示预期只接受 none 或 present");
+      }
+      const language = s.localizationAfterSelection;
+      if (language !== undefined && (!object(language) ||
+          typeof language.defaultLanguage !== "string" || typeof language.fallbackLanguage !== "string" ||
+          typeof language.disabled !== "boolean"))
+        fail(s.id, "语言选择后的预期需要两个语言值和下拉禁用状态");
       if (s.retainedByPlatform) {
         for (const [pid, keys] of Object.entries(s.retainedByPlatform))
           if (

@@ -195,6 +195,13 @@
   padding: 12px 24px 16px;
   background: var(--panel);
 }
+.preparation-action-note {
+  flex-basis: 100%;
+  margin: 0;
+}
+.preparation-action-note p {
+  margin: 0;
+}
 .preparation-messages {
   flex: 0 0 auto;
   padding: 0 24px;

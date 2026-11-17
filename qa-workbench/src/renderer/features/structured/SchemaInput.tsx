@@ -15,6 +15,12 @@ export type ParameterSchema = {
   pattern?: string;
   "x-reference"?: string;
 };
+
+export type ParameterReferences = Record<
+  string,
+  (string | { value: string; label: string })[]
+>;
+
 export function initialParameter(schema: ParameterSchema): unknown {
   if ("const" in schema) return schema.const;
   if (schema.enum) return schema.enum[0];
@@ -164,7 +170,7 @@ export function SchemaInput({
   change: (value: unknown) => void;
   label: string;
   labels?: Record<string, string>;
-  references?: Record<string, string[]>;
+  references?: ParameterReferences;
   disabled?: boolean;
 }) {
   const uid = useId();
@@ -485,9 +491,13 @@ export function SchemaInput({
       />
       {suggestions?.length ? (
         <datalist id={uid}>
-          {suggestions.map((item) => (
-            <option key={item} value={item} />
-          ))}
+          {suggestions.map((item) =>
+            typeof item === "string" ? (
+              <option key={item} value={item} />
+            ) : (
+              <option key={item.value} value={item.value} label={item.label} />
+            ),
+          )}
         </datalist>
       ) : null}
     </label>

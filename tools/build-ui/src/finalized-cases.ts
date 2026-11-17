@@ -10,6 +10,7 @@ import {
 } from "./case-contract.js";
 import {
   loadMaterialBindings,
+  materialBinding,
   discoverScenes,
   resolveCaseInputs,
   type InputMaterials,
@@ -26,6 +27,7 @@ export interface CaseBinding {
   bundles?: Array<{ name: string; root: string; uuid?: string }>;
   presetIds?: [string, string];
   invalidJson?: [string, string];
+  wrongPasswordRef?: string;
   initialValues?: CaseValues;
 }
 export interface FinalMaterials extends InputMaterials {
@@ -41,13 +43,18 @@ export interface FinalCase {
   /** Unresolved input expressions for the v2 compiler; never serialize private bound values. */
   inputs?: CaseValues;
   retained: string[];
+  currentInputs?: string[];
   scenario?: string;
+  scenarioFields?: string[];
+  candidateChoiceFields?: string[];
+  missingFieldPrompt?: "none" | "present";
+  localizationAfterSelection?: { defaultLanguage: string; fallbackLanguage: string; disabled: boolean };
   binding?: CaseBinding;
   configurationOrder?: string[];
   sceneContext?: SceneContext;
   sceneInputs?: CaseValues;
   materialRefs?: string[];
-  executionOperation?: "configure-and-restore";
+  executionOperation?: CatalogScenario["executionOperation"];
   formValidation?: LoadedFormSample;
   blockers: Array<{
     kind: "material" | "applicability" | "not-applicable" | "ui-adapter";
@@ -153,13 +160,14 @@ async function selectCases(
     scenario?: CatalogScenario,
     variantRetained: string[] = [],
   ) => {
-    const binding = scenario ? materials.scenarios?.[scenario.id] : undefined;
+    const binding = scenario ? materials.scenarios?.[id] ?? materials.scenarios?.[scenario.id] : undefined;
     const values: CaseValues = {};
     const retained: string[] = [
       ...variantRetained,
       ...(scenario?.retainedByPlatform?.[platform.id] ?? []),
     ];
     const blockers: FinalCase["blockers"] = [];
+    const currentInputs: string[] = [];
     const targets = { ...combo.values, ...overrides };
     const bound = materials.platformValues?.[platform.id]?.[combo.template] ?? {};
     for (const [key, coverage] of Object.entries(combo.fieldCoverage ?? {}))
@@ -170,7 +178,20 @@ async function selectCases(
         continue;
       }
       // Legacy candidate bindings can only replace an explicitly declared material reference.
-      values[key] = caseContract.reference(raw)?.kind === "material" ? (bound[key] ?? raw) : raw;
+      const input = caseContract.reference(raw)?.kind === "material" ? (bound[key] ?? raw) : raw;
+      const ref = caseContract.reference(input);
+      if (
+        source.captureInputs &&
+        !scenario &&
+        !Object.hasOwn(overrides, key) &&
+        !Object.hasOwn(bound, key) &&
+        combo.useCurrentIfMaterialMissing?.includes(key) &&
+        ref?.kind === "material" &&
+        materialBinding(materials, ref.name) === undefined
+      ) {
+        currentInputs.push(key);
+      }
+      values[key] = input;
     }
     // Material files can bind only fields declared by that scenario, never arbitrary scripts/steps.
     const candidateKeys: Record<string, string[]> = {
@@ -183,10 +204,6 @@ async function selectCases(
       "conditional.engine.additional-physics": [
         "overwriteProjectSettings.includeModules.physics",
         "overwriteProjectSettings.includeModules.physics-2d",
-      ],
-      "conditional.native.candidates": [
-        `packages.${platform.id}.apiLevel`,
-        `packages.${platform.id}.appABIs`,
       ],
     };
     for (const [key, value] of Object.entries(binding?.values ?? {})) {
@@ -226,22 +243,73 @@ async function selectCases(
       !binding?.values
     )
       blockers.push({ kind: "material", reason: "缺少该场景明确的候选目标 values" });
+    if (scenario?.id === "conditional.validation.agc-json" &&
+        (!Array.isArray(binding?.invalidJson) || binding.invalidJson.length !== 2 ||
+          binding.invalidJson.some((file) => typeof file !== "string" || !file.trim()) ||
+          binding.invalidJson[0] === binding.invalidJson[1]))
+      blockers.push({ kind: "material", reason: "AGC 专项需要两个独立的 JSON 文件样本" });
+    if (scenario?.id === "conditional.validation.signing") {
+      const fields = scenario.fieldKeysByPlatform?.[platform.id] ?? [];
+      if (fields[0]?.endsWith(".useDebugKeystore") &&
+          (typeof binding?.wrongPasswordRef !== "string" || !materialBinding(materials, binding.wrongPasswordRef)))
+        blockers.push({ kind: "material", reason: "缺少签名专项错误口令材料引用 wrongPasswordRef" });
+    }
+    if (scenario?.id === "conditional.resources.bundles") {
+      const bundles = binding?.bundles;
+      if (!Array.isArray(bundles) || bundles.length !== 2 ||
+          bundles.some((bundle) => !bundle || typeof bundle.name !== "string" ||
+            !bundle.name.trim() || typeof bundle.root !== "string" || !bundle.root.trim() ||
+            ["main", "internal"].includes(bundle.name) || ["main", "internal"].includes(bundle.root)) ||
+          bundles[0].root === bundles[1].root)
+        blockers.push({ kind: "material", reason: "Bundle 专项需要两个可区分的真实外部 Bundle" });
+    }
+    if (scenario?.id === "conditional.engine.presets") {
+      const presets = binding?.presetIds;
+      if (!Array.isArray(presets) || presets.length !== 2 ||
+          presets[0] !== "defaultConfig" || typeof presets[1] !== "string" ||
+          !presets[1].trim() || presets[0] === presets[1])
+        blockers.push({ kind: "material", reason: "预设专项需要 defaultConfig 和第二个真实预设 ID" });
+    }
+    if (scenario?.id === "conditional.engine.additional-physics" &&
+        !candidateKeys[scenario.id].some((field) => Object.hasOwn(binding?.values ?? {}, field)))
+      blockers.push({ kind: "material", reason: "缺少显式绑定的额外物理后端" });
+    if (scenario?.id === "conditional.native.candidates") {
+      const fields = scenario.fieldKeysByPlatform?.[platform.id] ?? scenario.fieldKeys ?? [];
+      const initial = binding?.initialValues ?? {};
+      const target = binding?.values ?? {};
+      if (
+        !fields.length ||
+        fields.some((field) => !Object.hasOwn(initial, field) || !Object.hasOwn(target, field)) ||
+        Object.keys(initial).some((field) => !fields.includes(field))
+      )
+        blockers.push({
+          kind: "material",
+          reason: "候选用例需为声明的字段绑定初态和目标值",
+        });
+    }
     if (scenario?.id === "conditional.l10n.gate")
       blockers.push({
-        kind: "ui-adapter",
-        reason: "跨页面 L10N 项目启用/恢复操作尚未适配；未以当前启用状态冒充转换覆盖",
+        kind: "not-applicable",
+        reason: "旧版目录中的 L10N 项目启用已移出构建用例，归启动配置与构建联合验收",
       });
-    const resolved = await resolveInputs(values);
+    const resolved = await resolveInputs(
+      Object.fromEntries(Object.entries(values).filter(([key]) => !currentInputs.includes(key))),
+    );
     assertSupportedValues(resolved.values, id, catalog.targets);
     blockers.push(...resolved.blockers.map((reason) => ({ kind: "material" as const, reason })));
     const definition: FinalCase = {
       revision: catalog.revision,
       group: scenario ? "conditional" : combo.template,
-      endpoint: scenario?.executionEndpoint ?? source.endpoint ?? "build",
+      endpoint: source.endpoint ?? scenario?.executionEndpoint ?? "build",
       values: resolved.values,
       ...(source.captureInputs ? { inputs: structuredClone(values) } : {}),
       retained: [...new Set(retained)],
+      ...(currentInputs.length ? { currentInputs } : {}),
       scenario: scenario?.id,
+      scenarioFields: scenario?.fieldKeysByPlatform?.[platform.id] ?? scenario?.fieldKeys,
+      candidateChoiceFields: scenario?.candidateChoiceFieldsByPlatform?.[platform.id],
+      missingFieldPrompt: scenario?.missingFieldPromptByPlatform?.[platform.id],
+      localizationAfterSelection: scenario?.localizationAfterSelection,
       binding,
       blockers,
       configurationOrder: combo.configurationOrder,
@@ -266,7 +334,8 @@ async function selectCases(
   for (const group of ["publish", "debug", "mixed"] as const) {
     if (!groupIds.includes(group)) continue;
     for (const platform of catalog.platforms) {
-      const combo = platform.combinations.find((c) => c.template === group)!;
+      const combo = platform.combinations.find((c) => c.template === group);
+      if (!combo) continue;
       await make(
         platform,
         combo,
@@ -291,12 +360,14 @@ async function selectCases(
         const platform = catalog.platforms.find((p) => p.id === pid)!;
         if (!platform || !scenario.platforms.includes(pid))
           throw new Error(`条件场景平台不适用：${scenario.id}/${pid}`);
-        const baseline = platform.combinations.find((c) => c.template === "publish")!;
+        const baseline = platform.combinations.find((c) => c.template === "publish");
+        if (!baseline) throw new Error(`条件场景缺少发布基线：${scenario.id}/${pid}`);
         // UI-only checks do not rewrite an entire release profile just to inspect one control.
-        const uiOnly = scenario.executionEndpoint === "ui";
+        const focused =
+          scenario.executionEndpoint === "ui" || scenario.executionOperation === "check-build-parameters";
         await make(
           platform,
-          uiOnly ? { ...baseline, values: {}, fieldCoverage: {} } : baseline,
+          focused ? { ...baseline, values: {}, fieldCoverage: {} } : baseline,
           references.find((r) => r.scenario === scenarioIndex && r.platform === pid)!.caseId,
           scenario.title,
           scenario.valuesByPlatform[pid] ?? {},

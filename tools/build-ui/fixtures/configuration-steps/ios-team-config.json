@@ -1,0 +1,59 @@
+{
+  "kind": "pink-configuration-steps",
+  "schemaVersion": 2,
+  "targets": [
+    {
+      "id": "ios",
+      "label": "iOS",
+      "configurationTitle": "iOS",
+      "fields": {
+        "teamChoice": {
+          "kind": "string",
+          "control": "enum",
+          "locator": { "kind": "label", "name": "开发者", "matchControl": true }
+        },
+        "packages.ios.developerTeam": {
+          "kind": "string",
+          "control": "text",
+          "locator": { "kind": "label", "name": "开发者", "matchControl": true }
+        }
+      },
+      "families": [
+        {
+          "parent": "teamChoice",
+          "enabled": "custom",
+          "children": ["packages.ios.developerTeam"],
+          "allowHiddenChildren": true
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "caseId": "qa.ios.developer-team.config",
+      "platform": "ios",
+      "steps": [
+        { "id": "open", "op": "config.open" },
+        { "id": "ready", "op": "config.ready", "page": "open" },
+        { "id": "original", "op": "record", "page": "open", "fields": ["teamChoice", "packages.ios.developerTeam"] },
+        {
+          "id": "select-team",
+          "op": "config.select",
+          "page": "open",
+          "field": "teamChoice",
+          "fallback": {
+            "mode": "custom",
+            "field": "packages.ios.developerTeam",
+            "value": "QA00000001"
+          }
+        },
+        { "id": "readback", "op": "read", "page": "open", "fields": ["teamChoice", "packages.ios.developerTeam"] }
+      ],
+      "finally": [
+        { "id": "cleanup", "op": "config.open" },
+        { "id": "restore", "op": "restore", "page": "cleanup", "record": "original" },
+        { "id": "close", "op": "config.close", "page": "cleanup" }
+      ]
+    }
+  ]
+}

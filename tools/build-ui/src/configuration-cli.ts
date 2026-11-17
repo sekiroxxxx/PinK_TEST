@@ -1,3 +1,4 @@
+import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -62,11 +63,11 @@ function eligibility(platform: PlatformEntry, view: FormView) {
   const build = view.buttons.filter((button) => button.label === "构建");
   if (build.length !== 1 || build[0].disabled) reasons.push("构建按钮不唯一或当前不可用");
   return {
-    state: supported && !reasons.length ? "available-with-profile-preflight" : "blocked",
+    state: supported && !reasons.length ? "available-with-catalog-preflight" : "blocked",
     reasons,
     ...(supported && !reasons.length
       ? {
-          command: `run-build-ui.ps1 -Pink <PinK.exe> -Project <工程目录> -Profile ${platform.build === "existing-only" ? "existing" : platform.build === "base-combinations" ? "<existing|debug|release-a>" : "<debug|release-a|release-b|release-c-local>"} -Platform ${platform.id}${platform.id === "huawei-agc" ? " -AgcServices <agconnect-services.json>" : ""}`,
+          command: `run-build-ui.ps1 -CatalogFile <用例目录.json> -Cases review.debug.${platform.id} -Pink <PinK.exe> -Project <工程目录> -Preview`,
         }
       : {}),
   };
@@ -279,11 +280,11 @@ async function main() {
           true,
         );
         if (args.mode === "openpaas") await builder.installProbe([], true);
-        const initial = await builder.openConfigurationPage(platform.label);
+        const initial = await builder.openConfigurationPage(platformCardNames(platform));
         result.initial = initial;
         result.buildEligibility = eligibility(platform, initial);
         await check(result, "UI-N03/UI-C01", async () => {
-          assert.equal(initial.title, platform.configurationTitle, "弹窗平台身份不一致");
+          assert.ok(platformConfigurationTitles(platform).includes(initial.title), "弹窗平台身份不一致");
           assert.equal(initial.state, "form");
           for (const key of [
             "name",
@@ -352,7 +353,7 @@ async function main() {
             await builder!.formCheckbox("mangleProperties", !original);
             const changed = await builder!.configurationPage();
             await builder!.closeConfiguration();
-            const reopened = await builder!.openConfigurationPage(platform.label);
+            const reopened = await builder!.openConfigurationPage(platformCardNames(platform));
             assert.equal(
               primary(reopened, "mangleProperties").controls.find(
                 (control) => control.type === "checkbox",
@@ -370,7 +371,7 @@ async function main() {
           await check(result, "UI-C24-restore", async () => {
             await builder!.formCheckbox("mangleProperties", original!);
             await builder!.closeConfiguration();
-            const restored = await builder!.openConfigurationPage(platform.label);
+            const restored = await builder!.openConfigurationPage(platformCardNames(platform));
             assert.deepEqual(values(restored), values(initial), "UI恢复后的表单与原初态不同");
             result.restored = true;
             edited = false;

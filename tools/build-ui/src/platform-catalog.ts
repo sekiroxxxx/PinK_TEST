@@ -1,6 +1,11 @@
 import { platforms, specialFields } from "./profiles.js";
 
-export interface PlatformEntry {
+import names from "./platform-names.json" with { type: "json" };
+import type { PlatformUiNames } from "./platform-ui-names.js";
+
+const uiDefinitions: Record<string, Partial<PlatformUiNames>> = names;
+
+export interface PlatformEntry extends PlatformUiNames {
   id: string;
   label: string;
   category: "X-Device" | "X-Application";
@@ -52,6 +57,8 @@ export const platformCatalog: readonly PlatformEntry[] = [
       category: p.category,
       build: "supported",
     })),
+  { id: "ios", label: "iOS", category: "X-Device", build: "base-combinations" },
+  { id: "mac", label: "macOS", category: "X-Device", build: "base-combinations" },
   {
     id: "windows",
     label: "Windows",
@@ -103,20 +110,6 @@ export const platformCatalog: readonly PlatformEntry[] = [
 export function platformEntry(id: string): PlatformEntry {
   const platform = platformCatalog.find((entry) => entry.id === id);
   if (!platform) throw new Error(`未维护的平台ID：${id}`);
-  const titles: Record<string, string> = {
-    ohos: "OHOS",
-    "harmonyos-next": "HarmonyOS Next",
-    "huawei-agc": "华为 AppGallery Connect",
-    android: "Android",
-    openpaas: "openpaas小游戏",
-    "alipay-mini-game": "支付宝小游戏",
-    "fb-instant-games": "Facebook Instant Games",
-    "google-play": "Google Play",
-    "vivo-mini-game": "vivo 小游戏",
-    "taobao-mini-game": "淘宝小游戏",
-    "oppo-mini-game": "OPPO 小游戏",
-    "honor-mini-game": "荣耀小游戏",
-  };
   const extra: Record<string, string[]> = {
     openpaas: ["versionName"],
     ohos: [
@@ -190,7 +183,8 @@ export function platformEntry(id: string): PlatformEntry {
           : [];
   return {
     ...platform,
-    configurationTitle: titles[id] ?? platform.label,
+    configurationTitle: platform.label,
+    ...uiDefinitions[id],
     requiredOptionKeys,
     requiredCustomLabels,
   };

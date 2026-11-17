@@ -1,14 +1,14 @@
-# Windows PinK UI 构建工具
+# PinK UI 构建工具
 
 本工具使用指定 PinK 打包版及现有工程，通过真实 UI 配置、提交和观察构建，不验证产物、不安装 SDK、不调用 PinK 内部自动化基座。四组目录通过 `-CatalogFile` 转换为 v2；有序操作通过 `-StepsFile` 直接加载。每组最多2项：配置页就绪后逐个提交，取得唯一任务ID后继续组内下一项；本组终态、参数和卡片核对完成后才进入下一组。
 
-需要 Windows、Node.js 24+ 和已能手动正常构建的工程及 SDK 环境。包和工程由启动参数显式指定，工具不修改引擎设置。1958 包及后续包的历史证据以各结果文件记载的版本、用例和范围为准，不替代当前版本的新入口验收。
+使用 macOS 或 Windows、Node.js 24+ 和适用于所选用例的工程、材料。包和工程由启动参数显式指定。QA 工作台与 CLI 共用 v2 执行器。独立的旧 Plan、Profile、Suite 已退役，`-Plan four-groups` 与 `-RunConfig` 作为四组目录的启动参数转给 v2。下文历史报告和命令按各自记录的版本解释。当前命令见[四组定稿入口](#四组定稿入口)。
 
 ## 预览与执行器身份
 
 原生 Catalog 和步骤文件继续编译到现有 v2。新启动计划的 `executor` 保存合同能力版本、运行 JS 内容清单及 `implementationSha256`，纳入原计划哈希；执行前核对预览身份、当前进程加载身份和磁盘身份一致，运行结果复用同一身份。旧预览缺少身份时必须重新预览，历史结果文件不改写。
 
-宿主通过 `dist/native-case-contract.js` 的 `getExecutorIdentity()` 取得已加载身份，通过 `verifyExecutorIdentity(expected)` 在准备/启动边界核对。原生能力描述的 `capabilityVersion` 为 `5`；身份对象为 `{kind:"pink-build-executor-identity",schemaVersion:1,capabilityVersion,implementationSha256,files}`，其中 `files` 为排序的 `[name,sha256]` 清单，覆盖 dist 顶层非测试运行 JS。宿主应先经过正式身份检查再使用直接缓存的 Catalog/字段合同，并核对 CLI 预览中的 `executor`；旧历史预览允许展示，不能作为新执行计划启动。
+宿主通过 `dist/native-case-contract.js` 的 `getExecutorIdentity()` 取得已加载身份，通过 `verifyExecutorIdentity(expected)` 在准备/启动边界核对。原生能力描述的 `capabilityVersion` 为 `6`，身份对象为 `{kind:"pink-build-executor-identity",schemaVersion:1,capabilityVersion,implementationSha256,files}`，其中 `files` 为排序的 `[name,sha256]` 清单，覆盖 dist 顶层非测试运行 JS。宿主应先经过正式身份检查再使用直接缓存的 Catalog/字段合同，并核对 CLI 预览中的 `executor`。旧历史预览仍可展示，执行需要重新生成预览。
 
 只修改用例 JSON 时重新预览即可。执行器代码更新后，已加载的 ESM 合同不能通过入口 URL 加查询参数替换；宿主须提示重新加载工作台后再预览，不自行重启服务或清理草稿。此身份检查不代表 PinK 实机或构建验收通过。
 
@@ -16,11 +16,13 @@
 
 统一 v2 启动入口从运行实例的 Builder 活动容器标识发现入口，核对 `SUD.pink-builder` Webview 后读取实际首页和平台卡片，再把用例平台对应到唯一入口。平台用例不使用保存的分类显示名导航，不维护 PinK 版本到分类名称的映射。卡片有平台 ID 时按 ID 核对，否则使用已有目标描述中的精确卡片名与配置页标题合同；无法唯一对应会明确受阻，多个匹配或上下文身份失效仍停止后续操作。公共 UI 按其明确声明的代表平台对应唯一入口，不按分类名称或整组成员推断。
 
-标准 `targets` 的必填项为 `id/label/configurationTitle/fields`；`category` 是可选非空显示文本，可以保留旧名称或填写新的分类名，不参与导航。`id` 仍是用例的平台绑定身份，卡片匹配和同类控件适配边界不变。不存在平台的探查仍需 `homeScope.readyLabels` 唯一对应完整就绪主页，不能用省略分类放宽缺失断言。
+标准 `targets` 的必填项为 `id/label/configurationTitle/fields`。`category` 是可选显示文案。`categoryId` 是可选的 PinK 实际分类标识，例如 `game`。声明后，在该分类内核对平台卡片，首次打开和重开都使用相同的目标。省略该字段时，要求平台在所有已发现入口中唯一匹配。缺失或歧义时在点击前给出诊断。不存在平台的探查需要 `homeScope.readyLabels` 对应完整就绪的主页，已声明分类时也在该分类内判断。
+
+发现阶段按所选用例等待入口。全部用例都声明分类时，只打开这些分类。混合批次仍检查全局唯一所需的入口，入口加载超时记在依赖它的用例上。受阻用例按既有失败策略处理。平台卡片匹配和点击继续核对 PinK 实际返回的分类标识。
 
 公共 UI 的规范目标为 `{"kind":"builder","representativePlatform":"web-desktop"}`，代表平台须已适配或在 `targets` 中明确声明。`builder.open/read/assert(builder-state)/home` 只操作该代表平台所在构建主页，不打开配置页、不扩大成所有平台检查。观察归属使用 `representativePlatform/entryKey`。
 
-旧公共目标 `category:X-Device` 在加载时固定转换为代表平台 `web-desktop`，`category:X-Application` 转换为 `wechatgame`；此表仅用于输入兼容，不是运行时分类映射。未知旧分类、代表平台未声明或同时填写两个字段均拒绝，不猜选入口。加载与组装只返回规范化执行快照，不改原定义文件；旧历史报告继续按原分类展示。组合模板与参数化 flow 使用同一规则，v2 格式和现有步骤操作不变。本批只有离线验证，尚未新增实机证据。
+旧公共目标 `category:X-Device` 在加载时转换为代表平台 `web-desktop`，`category:X-Application` 转换为 `wechatgame`。这两项是输入兼容规则。未知旧分类、代表平台未声明或同时填写两个字段均拒绝。加载与组装生成规范化执行快照，历史报告按原分类展示。组合模板与参数化 flow 共用同一规则。
 
 首页须等嵌套文档完成并实际收到平台卡片后才建立路由；页脚先出现、卡片仍为空属于加载未完成，不能据此判定平台缺失。OpenPaaS 等待已有游戏时持续核对配置页归属；账号/已有游戏前提不足可受阻收尾，页面身份失效仍立即停止，不借机自动重试或放宽归属检查。
 
@@ -409,6 +411,8 @@ npm run report -- --result '../../results/2026-10-20T11-50-49-879Z/acceptance-su
 
 ## 四组定稿入口
 
+`-Plan four-groups -CasesFile`、`-RunConfig` 和 `-CatalogFile` 当前均使用共用 v2 执行器。启动预览需提供 PinK 安装包和工程。仅查看转换结果时可省略安装包。可用 `-CheckPlan` 核验启动预览，旧式计划需重新生成。预览输出中每项标为 `ready`、`blocked` 或 `not-applicable`。
+
 `-Plan four-groups` 从 `tools/case-catalog/public-combinations.json` 读取本次定稿，复用现有启动、UI 输入、两项分组、唯一任务关联和统一结果收集。发布、调试、混合均覆盖 18 平台的配置定义；调试使用 Bullet，混合使用 Cannon 并由工程/平台适用清单选用。普通字段只在目标不同的时候输入，完成最终回读后直接构建，不做逐平台保存重开。第四组按定义区分 UI 检查与正向构建，使用代表平台，不机械复制为 18 份。
 
 交付时须同时携带 `tools/build-ui` 与 `tools/case-catalog/public-combinations.json`，保持在 PinK-Test 中的相对位置；执行定义直接读取这份定稿，不另复制一套配置矩阵。
@@ -490,7 +494,7 @@ npm run report -- --result '../../results/2026-10-20T11-50-49-879Z/acceptance-su
 
 - API/ABI 等占位引用未绑定时单列 material 受阻，不向输入框填写说明文字；环境齐全与候选已绑定分别判定。UI/任务数字或数组必须一致，AGC 36→35 不视为正常转换。
 - 签名、图标、应用身份和第二已有游戏，通过对应场景的 `values` 绑定定稿声明的字段；凭据不进入预览、截图或结果明文，材料清单本身由测试组保护。路径输入使用真实键盘；AGC 取消选择分支另使用 Windows UI Automation 点击唯一 PinK 文件对话框的 Cancel，不操作其它应用。
-- L10N 语言区必须已经启用、初始化且具备真实 zh-Hans/en Catalog，缺条件不自动启用或改 Catalog。**`conditional.l10n.gate` 的跨页面项目启用/恢复仍为 ui-adapter 受阻**，不会以已有启用状态冒充转换通过；其它语言选择、缩减、清空恢复、默认/回退保存与构建已有执行处理。
+- L10N 语言用例使用已启用、已设置源语言并具备用例所需 Catalog 候选的工程。启动配置准备负责启用和初始化，构建执行器核对构建页的候选与配置，并执行所选用例规定的回读、恢复或构建。启动配置与构建可联合验收项目启用后构建页出现语言字段。
 - 材料受阻、适用性未指定、初态不符、操作适配受阻分别记录；普通配置或已关联任务失败继续不相关用例。连接失效、提交是否生效不明、任务超时未收尾、恢复失败时停止后续提交。
 - 第四组 UI 异常样本只做输入、提示和恢复，绝不提交错误配置；第四组正向任务收尾后只恢复本例修改。前三组保留本次目标配置，历史文件不改写。
 

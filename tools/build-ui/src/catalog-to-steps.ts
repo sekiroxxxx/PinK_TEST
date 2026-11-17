@@ -11,8 +11,9 @@ import {
 import { loadStepInputs, type StepInputOptions } from "./step-inputs.js";
 import { contentHash, sealPlan } from "./plan-integrity.js";
 import type { BuildStepsDocument } from "./build-steps-contract.js";
-import { catalogStepSequence, catalogRetainedFields } from "./catalog-step-sequence.js";
+import { localizationCaseMode, catalogStepSequence, catalogRetainedFields } from "./catalog-step-sequence.js";
 import { buildStepScheduling, buildStepGroups } from "./build-step-scheduling.js";
+import { catalogValidationSteps } from "./catalog-validation-steps.js";
 import { formToSteps } from "./form-to-steps.js";
 
 /** The shared catalog compiler; unsupported checks remain explicit blockers. */
@@ -63,12 +64,21 @@ export async function compileCatalogDocument(
     const definition = item.finalized!;
     const values = definition.inputs ?? {};
     const gaps: Array<{ kind: string; reason: string }> = [...definition.blockers];
+    const validationSteps = catalogValidationSteps(item);
+    const localization = localizationCaseMode(definition.scenario);
     const supportedScenario =
       definition.scenario &&
-      (definition.scenario === "conditional.agc.services" ||
+      (validationSteps || localization || definition.executionOperation === "check-build-parameters" ||
+        definition.scenario === "conditional.native.candidates" || definition.scenario === "conditional.engine.packaging" ||
+        definition.scenario === "conditional.engine.presets" ||
+        definition.scenario === "conditional.engine.additional-physics" ||
+        definition.scenario === "conditional.resources.bundles" || definition.scenario === "conditional.agc.services" ||
         definition.scenario === "conditional.openpaas.game-switch" ||
         definition.scenario === "conditional.windows.generator" ||
         definition.scenario === "conditional.resources.scenes" ||
+        definition.scenario === "conditional.apple.identity" ||
+        definition.scenario === "conditional.apple.xcode-option" ||
+        definition.scenario === "conditional.mac.encryption" ||
         definition.scenario === "conditional.taobao-mini-game.global-adapter" ||
         /\.(icon|keystore|pem-signing|runtime|app-identity|plugin)$/.test(definition.scenario));
     if (definition.scenario && !supportedScenario && !definition.formValidation)
@@ -102,14 +112,14 @@ export async function compileCatalogDocument(
         key.startsWith("packages.localization-editor."),
       )
     )
-      gaps.push({ kind: "ui-adapter", reason: "L10N 专项继续保留，未迁移跨页启用和 Catalog 前提" });
-    if (!Object.keys(values).length && !definition.formValidation)
+      gaps.push({ kind: "ui-adapter", reason: "该 L10N 反向样本尚未声明构建页语言候选和初态检查" });
+    if (!Object.keys(values).length && !definition.formValidation && !validationSteps && !localization)
       gaps.push({ kind: "ui-adapter", reason: "没有可转换的明确输入与回读目标" });
     const document: BuildStepsDocument = {
       kind: "pink-configuration-steps",
       schemaVersion: 2,
       ...(targets.length ? { targets } : {}),
-      cases: [definition.formValidation ? formToSteps(item) : catalogStepSequence(item)],
+      cases: [definition.formValidation ? formToSteps(item) : validationSteps ?? catalogStepSequence(item)],
     };
     try {
       validateConfigurationSteps(document);
@@ -145,6 +155,7 @@ export async function compileCatalogDocument(
           ? "blocked"
           : "ready",
       inputs: safeValues,
+      ...(definition.currentInputs?.length ? { currentInputs: definition.currentInputs } : {}),
       retained: definition.retained,
       derivedFromParent: definition.retained
         .filter((field) => !catalogRetainedFields(definition).includes(field))
@@ -178,6 +189,9 @@ export async function compileCatalogDocument(
     ? { kind: "pink-configuration-steps", schemaVersion: 2, targets, cases: ready }
     : undefined;
   if (document) validateConfigurationSteps(document);
+  const willSubmit = ready.some((c) => c.steps.some((s) => s.op === "build.submit"));
+  if (options.endpoint === "ui" && willSubmit)
+    throw new Error("所选用例无法生成仅配置计划，预览已停止");
   return sealPlan({
     kind: "pink-catalog-to-steps-plan",
     schemaVersion: 1,
@@ -189,7 +203,7 @@ export async function compileCatalogDocument(
     inputs: inputPreview,
     execution: {
       endpointOverride: options.endpoint,
-      willSubmit: !!document?.cases.some((c) => c.steps.some((s) => s.op === "build.submit")),
+      willSubmit,
       ...buildStepScheduling,
       groups: buildStepGroups(
         cases.filter((c) => c.document).map((c) => ({ caseId: c.caseId, platform: c.platform })),

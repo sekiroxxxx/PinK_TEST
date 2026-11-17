@@ -662,7 +662,7 @@ export function App() {
   async function loadSamples() {
     if (!import.meta.env.DEV) return;
     await task(async () => {
-      const records = (
+      const records = await (
         await import("./integrations/pink-build/deliverySamples")
       ).deliverySamples();
       setExternalRecords((current) => [

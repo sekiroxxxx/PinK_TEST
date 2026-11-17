@@ -1,12 +1,13 @@
 import { supportedFieldTypes } from "./supported-field-types.js";
 import { configurationFamilies } from "./configuration-operations.js";
 import type { ParameterSchema } from "./step-parameter-contract.js";
+import type { PlatformUiNames } from "./platform-ui-names.js";
 
 export type ConfigurationScalar = string | number | boolean;
 export type ConfigurationScalarKind = "string" | "number" | "boolean";
 export type FieldLocator =
   | { kind: "option-key"; key: string }
-  | { kind: "label"; name: string }
+  | { kind: "label"; name: string; aliases?: string[]; matchControl?: true }
   | { kind: "role"; role: "textbox" | "spinbutton" | "checkbox" | "combobox"; name: string };
 export interface FieldScope {
   section?: string;
@@ -14,22 +15,23 @@ export interface FieldScope {
   readyKeys: string[];
 }
 export interface StandardFieldTarget {
-  kind: ConfigurationScalarKind | "scalar";
+  kind: ConfigurationScalarKind | "scalar" | "array";
   valueKinds?: ConfigurationScalarKind[];
-  control: "text" | "number" | "boolean" | "enum";
+  control: "text" | "number" | "boolean" | "enum" | "checkbox-group";
   locator?: FieldLocator;
   scope?: FieldScope;
 }
 
-export interface ConfigurationTarget {
+export interface ConfigurationTarget extends PlatformUiNames {
   id: string;
   label: string;
   configurationTitle: string;
-  /** Optional display metadata. Routing uses the platform identity and observed cards. */
+  /** Optional display metadata. */
   category?: string;
+  categoryId?: string;
   homeScope?: { readyLabels: string[] };
   fields: Record<string, StandardFieldTarget>;
-  families?: Array<{ parent: string; enabled: ConfigurationScalar; children: string[] }>;
+  families?: Array<{ parent: string; enabled: ConfigurationScalar; children: string[]; allowHiddenChildren?: true }>;
 }
 
 const textSchema: ParameterSchema = { type: "string", minLength: 1 };
@@ -58,7 +60,12 @@ const standardFieldSchema: ParameterSchema = {
           type: "object",
           required: ["kind", "name"],
           additionalProperties: false,
-          properties: { kind: { const: "label" }, name: textSchema },
+          properties: {
+            kind: { const: "label" },
+            name: textSchema,
+            aliases: { type: "array", minItems: 1, uniqueItems: true, items: textSchema },
+            matchControl: { const: true },
+          },
         },
         {
           type: "object",
@@ -92,7 +99,19 @@ export const configurationTargetSchema: ParameterSchema = {
     id: { ...textSchema, pattern: "^[a-z][a-z0-9-]*$" },
     label: textSchema,
     configurationTitle: textSchema,
+    uiNames: {
+      type: "object",
+      additionalProperties: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          cardNames: { type: "array", minItems: 1, uniqueItems: true, items: textSchema },
+          configurationTitles: { type: "array", minItems: 1, uniqueItems: true, items: textSchema },
+        },
+      },
+    },
     category: textSchema,
+    categoryId: textSchema,
     homeScope: {
       type: "object",
       additionalProperties: false,
@@ -110,6 +129,14 @@ export const configurationTargetSchema: ParameterSchema = {
             properties: {
               ...singleFieldProperties,
               kind: { enum: ["string", "number", "boolean"] },
+            },
+          },
+          {
+            ...standardFieldSchema,
+            properties: {
+              ...singleFieldProperties,
+              kind: { const: "array" },
+              control: { const: "checkbox-group" },
             },
           },
           {
@@ -135,6 +162,7 @@ export const configurationTargetSchema: ParameterSchema = {
           parent: textSchema,
           enabled: { oneOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] },
           children: { type: "array", minItems: 1, uniqueItems: true, items: textSchema },
+          allowHiddenChildren: { const: true },
         },
       },
     },
@@ -157,7 +185,9 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
             "id",
             "label",
             "configurationTitle",
+            "uiNames",
             "category",
+            "categoryId",
             "homeScope",
             "fields",
             "families",
@@ -180,6 +210,37 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
       [target.label, target.configurationTitle].some((s) => typeof s !== "string" || !s.trim())
     )
       throw new Error("平台描述需要精确卡片名称和配置页标题；可选分类须为非空文本");
+    if (
+      target.categoryId !== undefined &&
+      (typeof target.categoryId !== "string" ||
+        !target.categoryId ||
+        target.categoryId !== target.categoryId.trim())
+    )
+      throw new Error("平台 categoryId 须为非空的精确分类标识");
+    if (target.uiNames !== undefined) {
+      if (!target.uiNames || typeof target.uiNames !== "object" || Array.isArray(target.uiNames))
+        throw new Error("平台 uiNames 须按语言声明名称");
+      for (const [locale, names] of Object.entries(target.uiNames)) {
+        if (
+          !/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(locale) ||
+          !names ||
+          typeof names !== "object" ||
+          Array.isArray(names) ||
+          !Object.keys(names).length ||
+          Object.entries(names).some(
+            ([key, list]) =>
+              !["cardNames", "configurationTitles"].includes(key) ||
+              !Array.isArray(list) ||
+              !list.length ||
+              list.some(
+                (name) => typeof name !== "string" || !name.trim() || name !== name.trim(),
+              ) ||
+              new Set(list).size !== list.length,
+          )
+        )
+          throw new Error(`平台 uiNames 名称定义无效：${locale}`);
+      }
+    }
     if (
       target.homeScope !== undefined &&
       (!target.homeScope ||
@@ -208,8 +269,8 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
         Object.keys(type).some(
           (k) => !["kind", "valueKinds", "control", "locator", "scope"].includes(k),
         ) ||
-        !["string", "number", "boolean", "scalar"].includes(type.kind) ||
-        !["text", "number", "boolean", "enum"].includes(type.control) ||
+        !["string", "number", "boolean", "scalar", "array"].includes(type.kind) ||
+        !["text", "number", "boolean", "enum", "checkbox-group"].includes(type.control) ||
         (type.kind === "scalar"
           ? type.control !== "enum" ||
             !Array.isArray(type.valueKinds) ||
@@ -217,15 +278,17 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
             new Set(type.valueKinds).size !== type.valueKinds.length ||
             type.valueKinds.some((kind) => !["string", "number", "boolean"].includes(kind))
           : type.valueKinds !== undefined) ||
-        (type.control === "enum"
-          ? false
+        (type.control === "checkbox-group"
+          ? type.kind !== "array" || type.locator?.kind === "role"
+          : type.control === "enum"
+          ? type.kind === "array"
           : type.control === "boolean"
             ? type.kind !== "boolean"
             : type.control === "number"
               ? type.kind !== "number"
               : type.kind !== "string")
       )
-        throw new Error("新字段仅支持标准文本、数值、布尔或带类型的枚举控件");
+        throw new Error("标准字段类型需与文本、数值、布尔、枚举或复选框组控件匹配");
       const registered = supportedFieldTypes[key];
       if (
         registered &&
@@ -245,7 +308,7 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
           locator.kind === "option-key"
             ? ["kind", "key"]
             : locator.kind === "label"
-              ? ["kind", "name"]
+              ? ["kind", "name", "aliases", "matchControl"]
               : ["kind", "role", "name"];
         if (
           Object.keys(locator).some((k) => !allowed.includes(k)) ||
@@ -254,7 +317,14 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
             ? typeof locator.key !== "string" || !locator.key.trim()
             : typeof locator.name !== "string" || !locator.name.trim()) ||
           (locator.kind === "role" &&
-            !["textbox", "spinbutton", "checkbox", "combobox"].includes(locator.role))
+            !["textbox", "spinbutton", "checkbox", "combobox"].includes(locator.role)) ||
+          (locator.kind === "label" && locator.matchControl !== undefined &&
+            (locator.matchControl !== true || type.control === "checkbox-group"))
+          ||
+          (locator.kind === "label" && locator.aliases !== undefined &&
+            (!Array.isArray(locator.aliases) || !locator.aliases.length ||
+              locator.aliases.some((alias) => typeof alias !== "string" || !alias.trim() || alias === locator.name) ||
+              new Set(locator.aliases).size !== locator.aliases.length))
         )
           throw new Error("字段定位仅支持精确 key、标签或受限角色与名称");
         if (
@@ -290,7 +360,9 @@ export function validateConfigurationTargets(value: unknown): ConfigurationTarge
       for (const family of target.families) {
         if (
           !family ||
-          Object.keys(family).some((k) => !["parent", "enabled", "children"].includes(k)) ||
+          Object.keys(family).some((k) => !["parent", "enabled", "children", "allowHiddenChildren"].includes(k)) ||
+          (family.allowHiddenChildren !== undefined &&
+            (family.allowHiddenChildren !== true || target.fields[family.parent]?.control !== "enum")) ||
           !known(family.parent) ||
           parents.has(family.parent) ||
           !["string", "number", "boolean"].includes(typeof family.enabled) ||

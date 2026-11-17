@@ -2,6 +2,13 @@ import type {
   ConfigurationStep,
   ConfigurationStepsDocument,
 } from "./configuration-steps-contract.js";
+import {
+  sdkDebugSigningComparisons,
+  taskComparisons,
+  type CapturedTaskParameter,
+} from "./build-task-comparison.js";
+import { expandLegacyBuildVerification } from "./catalog-task-parameters.js";
+import { sensitiveConfigurationField } from "./configuration-steps-contract.js";
 import { validateConfigurationTargets, type ConfigurationTarget } from "./configuration-targets.js";
 import type { CandidateMatch, ProbeExpected } from "./standard-fields.js";
 import type { CaseValue } from "./finalized-cases.js";
@@ -18,6 +25,12 @@ import {
   type BuilderHomeExpected,
 } from "./builder-checks.js";
 
+export interface BuildVerification {
+  parameters?: Record<string, string>;
+  capturedParameters?: Record<string, CapturedTaskParameter>;
+  noNextStages?: boolean;
+}
+
 export type BuildStep =
   | { id: string; op: "builder.open" | "builder.home" }
   | { id: string; op: "builder.read"; page: string }
@@ -30,7 +43,14 @@ export type BuildStep =
     }
   | { id: string; op: "platform.probe" }
   | { id: string; op: "config.probe" | "config.candidates"; page: string; field: string }
-  | { id: string; op: "config.select"; page: string; field: string; candidate: CandidateMatch }
+  | {
+      id: string;
+      op: "config.select";
+      page: string;
+      field: string;
+      candidate?: CandidateMatch;
+      fallback?: { mode: string; field: string; value: CaseValue };
+    }
   | { id: string; op: "assert"; check: "probe"; observation: string; expected: ProbeExpected }
   | {
       id: string;
@@ -47,6 +67,7 @@ export type BuildStep =
   | { id: string; op: "input.cancel-file"; page: string; field: string }
   | { id: string; op: "input.clear-field"; page: string; field: string }
   | { id: string; op: "input.clear-scenes"; page: string }
+  | { id: string; op: "restore.fields"; page: string; record: string; fields: string[] }
   | { id: string; op: "assert"; check: "empty" | "protected-choice"; page: string; field: string }
   | { id: string; op: "assert"; check: "build-enabled"; page: string; expected: boolean }
   | {
@@ -56,6 +77,7 @@ export type BuildStep =
       page: string;
       snapshot: string;
       fields: string[];
+      ifVisible?: boolean;
     }
   | { id: string; op: "stage.record"; page: string }
   | { id: string; op: "stage.read"; page: string }
@@ -73,7 +95,7 @@ export type BuildStep =
   | { id: string; op: "assert"; check: "stages"; snapshot: string; expected: StageExpected }
   | { id: string; op: "assert"; check: "build-scope"; page: string; expected: { allowed: boolean } }
   | { id: string; op: "config.expand"; page: string; section: "network-timeout" }
-  | { id: string; op: "config.prepare"; page: string; field: string; value: CaseValue }
+  | { id: string; op: "config.prepare"; page: string; field: string; value?: CaseValue }
   | { id: string; op: "retain"; page: string; fields: string[] }
   | { id: string; op: "input.google-icon"; page: string; file: CaseValue }
   | {
@@ -88,11 +110,12 @@ export type BuildStep =
   | (Extract<ConfigurationStep, { op: "read" }> & {
       page: string;
       scope?: "build";
+      observeState?: boolean;
       retained?: string;
       hidden?: string[];
     })
   | Extract<ConfigurationStep, { op: "assert" }>
-  | { id: string; op: "build.submit"; page: string; snapshot: string }
+  | { id: string; op: "build.submit"; page: string; snapshot: string; verification?: BuildVerification }
   | { id: string; op: "build.wait"; task: string }
   | { id: string; op: "assert"; check: "retained"; page: string; retained: string }
   | { id: string; op: "assert"; check: "hidden"; page: string; field: string; observed?: string }
@@ -103,7 +126,7 @@ export type BuildStep =
       check: "build-result";
       task: string;
       result: string;
-      expected: { state: "success" };
+      expected: { state: "success" | "failure"; parameters?: boolean; successCard?: boolean };
     };
 export interface BuildStepCase {
   caseId: string;
@@ -215,8 +238,8 @@ export function validateBuildSteps(
       }
       const target = c.target as BuilderTarget;
       if (
-        !platformCatalog.some((p) => p.id === target.representativePlatform) &&
-        !targets.some((p) => p.id === target.representativePlatform)
+        !targets.some((p) => p.id === target.representativePlatform) &&
+        !platformCatalog.some((p) => p.id === target.representativePlatform)
       )
         error(`${at}.target`, "公共目标代表平台须已适配或在 targets 中明确声明");
       if (!(c.steps as unknown[]).length) continue;
@@ -311,6 +334,7 @@ export function validateBuildSteps(
       record: string | undefined,
       restored = false,
       revision = 0;
+    let explicitVerification: BuildVerification | undefined;
     let submitted: string | undefined,
       waited: string | undefined,
       checked = false;
@@ -328,6 +352,8 @@ export function validateBuildSteps(
         revision: number;
         fields: string[];
         build: boolean;
+        retainedFields: string[];
+        hiddenFields: string[];
         writes: Map<string, number>;
       }
     >();
@@ -392,7 +418,7 @@ export function validateBuildSteps(
         const operation = stepOperations[s.op as BuildStep["op"]];
         if (cleanup && !("cleanup" in operation && operation.cleanup))
           error(where, "finally 只允许打开、恢复、关闭");
-        const { page: _page, scope: _scope, ...projection } = s;
+        const { page: _page, scope: _scope, observeState: _observeState, ...projection } = s;
         switch (s.op) {
           case "platform.probe":
             keys(s, ["id", "op"], where);
@@ -410,18 +436,36 @@ export function validateBuildSteps(
               kind: s.op === "config.probe" ? "probe" : "candidate",
             });
             break;
-          case "config.select":
-            keys(s, ["id", "op", "page", "field", "candidate"], where, [
-              "page",
-              "field",
-              "candidate",
-            ]);
+          case "config.select": {
+            keys(s, ["id", "op", "page", "field", "candidate", "fallback"], where, ["field"]);
             usePage(s.page, where);
-            candidate(s.candidate, `${where}.candidate`);
-            mutate([String(s.field)], where);
-            if (obj(s.candidate, where).by === "value")
-              validateInput(String(s.field), obj(s.candidate, where).value, stepId);
+            if (s.candidate === undefined && s.fallback === undefined)
+              error(where, "选择须声明候选或显式自定义值");
+            if (s.candidate !== undefined) {
+              candidate(s.candidate, `${where}.candidate`);
+              if (obj(s.candidate, where).by === "value")
+                validateInput(String(s.field), obj(s.candidate, where).value, stepId);
+            }
+            const changed = [String(s.field)];
+            if (s.fallback !== undefined) {
+              const fallback = obj(s.fallback, where);
+              keys(fallback, ["mode", "field", "value"], where, ["mode", "field", "value"]);
+              const child = String(fallback.field);
+              const parent = String(s.field);
+              const family = target?.families?.find((item) =>
+                item.parent === parent && item.enabled === fallback.mode && item.children.includes(child),
+              );
+              if (!recordsConfiguration || !record || typeof fallback.mode !== "string" || !fallback.mode.trim() ||
+                  typeof fallback.field !== "string" || child === parent ||
+                  target?.fields[parent]?.control !== "enum" || target?.fields[child]?.control !== "text" ||
+                  !family?.allowHiddenChildren)
+                error(where, "自定义回退须先记录下拉和文本框，并声明可隐藏子控件的恢复关系");
+              validateInput(child, fallback.value, stepId + "Fallback");
+              changed.push(child);
+            }
+            mutate(changed, where);
             break;
+          }
           case "config.open":
             keys(s, ["id", "op"], where);
             if (submitted && !waited) error(where, "本批须等待任务收尾后才能再次打开配置");
@@ -447,12 +491,16 @@ export function validateBuildSteps(
             keys(
               expected,
               [
+                "files",
                 "buildEnabled",
                 "visible",
                 "nonEmpty",
+                "anyNonEmpty",
                 "noPrompt",
                 "cleanOrEmpty",
+                "matches",
                 "differs",
+                "choices",
                 "emptyWhen",
               ],
               where,
@@ -462,6 +510,17 @@ export function validateBuildSteps(
               (expected.buildEnabled !== undefined && typeof expected.buildEnabled !== "boolean")
             )
               error(where, "初态要求必须非空，按钮状态为布尔值");
+            if (expected.files !== undefined) {
+              if (!Array.isArray(expected.files) || !expected.files.length)
+                error(where, "文件样本要求须为非空数组");
+              for (const raw of expected.files as unknown[]) {
+                const file = obj(raw, where);
+                keys(file, ["path", "format"], where, ["path", "format"]);
+                if (typeof file.path !== "string" || !file.path.trim() ||
+                    !["truncated-json", "empty-json-object"].includes(String(file.format)))
+                  error(where, "文件样本须声明路径和样本类型");
+              }
+            }
             const observeFields = (value: unknown) => {
               if (
                 !Array.isArray(value) ||
@@ -472,11 +531,28 @@ export function validateBuildSteps(
                 error(where, "初态字段需要非空且不重复的字段数组");
               (value as string[]).forEach((f) => allFields.add(f));
             };
-            for (const key of ["visible", "nonEmpty", "noPrompt", "cleanOrEmpty"])
+            for (const key of ["visible", "nonEmpty", "anyNonEmpty", "noPrompt", "cleanOrEmpty"])
               if (expected[key] !== undefined) observeFields(expected[key]);
-            if (expected.differs !== undefined)
-              for (const [field, value] of Object.entries(obj(expected.differs, where)))
-                validateInput(field, value, stepId + field.replace(/\W/g, ""));
+            for (const key of ["matches", "differs"] as const)
+              if (expected[key] !== undefined)
+                for (const [field, value] of Object.entries(obj(expected[key], where)))
+                  validateInput(field, value, stepId + key + projected.length);
+            if (expected.choices !== undefined) {
+              if (!Array.isArray(expected.choices) || !expected.choices.length)
+                error(where, "初态候选要求必须是非空数组");
+              for (const raw of expected.choices as unknown[]) {
+                const requirement = obj(raw, where);
+                keys(requirement, ["field", "values", "checked", "enabled"], where, ["field", "values"]);
+                if (typeof requirement.field !== "string" ||
+                    !Array.isArray(requirement.values) || !requirement.values.length ||
+                    requirement.values.some((value) => typeof value !== "string" || !value.trim()) ||
+                    new Set(requirement.values).size !== requirement.values.length ||
+                    (requirement.checked !== undefined && typeof requirement.checked !== "boolean") ||
+                    (requirement.enabled !== undefined && typeof requirement.enabled !== "boolean"))
+                  error(where, "初态候选须指定字段、非空且不重复的候选值及可选勾选状态");
+                allFields.add(String(requirement.field));
+              }
+            }
             if (expected.emptyWhen !== undefined) {
               if (!Array.isArray(expected.emptyWhen) || !expected.emptyWhen.length)
                 error(where, "条件初态要求必须是非空数组");
@@ -505,6 +581,16 @@ export function validateBuildSteps(
             )
               error(where, "仅注册文件路径控件的取消操作");
             projected.push({ id: stepId, op: "read", fields: [field] });
+            break;
+          }
+          case "restore.fields": {
+            keys(s, ["id", "op", "page", "record", "fields"], where);
+            usePage(s.page, where);
+            if (!record || s.record !== record || !Array.isArray(s.fields) || !s.fields.length ||
+                new Set(s.fields).size !== s.fields.length ||
+                s.fields.some((field) => typeof field !== "string" || !recorded.has(field)))
+              error(where, "中途恢复须引用本例原值记录及已记录字段");
+            mutate(s.fields as string[], where);
             break;
           }
           case "input.clear-scenes":
@@ -576,7 +662,9 @@ export function validateBuildSteps(
             const fields = preparationFields(String(s.field), s.value as CaseValue);
             if (!fields) error(where, "此字段未注册联动准备");
             mutate(fields!, where);
-            validateInput(String(s.field), s.value, stepId);
+            if (s.value !== undefined) validateInput(String(s.field), s.value, stepId);
+            else if (s.field !== "packages.huawei-agc.apiLevel")
+              error(where, "联动准备缺少目标值");
             break;
           }
           case "retain":
@@ -643,12 +731,13 @@ export function validateBuildSteps(
             projected.push(projection);
             break;
           case "read":
-            keys(s, ["id", "op", "page", "fields", "scope", "retained", "hidden"], where);
+            keys(s, ["id", "op", "page", "fields", "scope", "retained", "hidden", "observeState"], where);
             usePage(s.page, where);
             if (
               !Array.isArray(s.fields) ||
               !s.fields.length ||
-              (s.scope !== undefined && s.scope !== "build")
+              (s.scope !== undefined && s.scope !== "build") ||
+              (s.observeState !== undefined && typeof s.observeState !== "boolean")
             )
               error(where, "回读需要字段和有效 scope");
             if ((s.retained !== undefined || s.hidden !== undefined) && s.scope !== "build")
@@ -684,6 +773,8 @@ export function validateBuildSteps(
               revision,
               fields: s.fields as string[],
               build: s.scope === "build",
+              retainedFields: retained.get(String(s.retained)) ?? [],
+              hiddenFields,
               writes: new Map(writes),
             });
             (s.fields as string[]).forEach((f) => allFields.add(f));
@@ -734,7 +825,7 @@ export function validateBuildSteps(
                     error(property(expectedAt, key), "目标状态须为布尔值");
                 if (
                   expected.control !== undefined &&
-                  !["text", "number", "boolean", "enum", "platform-card"].includes(
+                  !["text", "number", "boolean", "enum", "checkbox-group", "platform-card"].includes(
                     String(expected.control),
                   )
                 )
@@ -761,11 +852,12 @@ export function validateBuildSteps(
               usePage(s.page, where);
               if (typeof s.expected !== "boolean") error(where, "按钮状态预期须为布尔值");
             } else if (s.check === "unchanged") {
-              keys(s, ["id", "op", "check", "page", "snapshot", "fields"], where);
+              keys(s, ["id", "op", "check", "page", "snapshot", "fields", "ifVisible"], where);
               usePage(s.page, where);
               const baseline = snapshots.get(String(s.snapshot));
               if (
                 !baseline ||
+                (s.ifVisible !== undefined && typeof s.ifVisible !== "boolean") ||
                 !Array.isArray(s.fields) ||
                 !s.fields.length ||
                 s.fields.some((f) => !baseline.fields.includes(String(f)))
@@ -844,15 +936,28 @@ export function validateBuildSteps(
             } else if (s.check === "build-result") {
               keys(s, ["id", "op", "check", "task", "result", "expected"], where);
               const expected = obj(s.expected, where);
-              keys(expected, ["state"], where);
+              keys(expected, ["state", "parameters", "successCard"], where);
               if (
                 !submitted ||
                 s.task !== submitted ||
                 !waited ||
                 s.result !== waited ||
-                expected.state !== "success"
+                (expected.state !== "success" && (expected.state !== "failure" || !explicitVerification))
               )
-                error(where, "结果断言必须引用本例已收集任务；当前终点仅支持 success");
+                error(where, "结果断言必须引用本例已收集任务；观察模式支持 success 或 failure");
+              for (const key of ["parameters", "successCard"])
+                if (expected[key] !== undefined && typeof expected[key] !== "boolean")
+                  error(where, `结果断言 ${key} 须为布尔值`);
+              if ((expected.parameters || expected.successCard) && !explicitVerification)
+                error(where, "终态参数与历史卡片须使用显式构建核验");
+              if (
+                expected.parameters &&
+                !Object.keys(explicitVerification?.capturedParameters ?? {}).length &&
+                !Object.keys(explicitVerification?.parameters ?? {}).length
+              )
+                error(where, "终态参数断言须先声明快照参数");
+              if (expected.successCard && expected.state !== "success")
+                error(where, "成功卡片断言须对应 success 终态");
               checked = true;
             } else {
               keys(
@@ -871,15 +976,75 @@ export function validateBuildSteps(
             }
             break;
           case "build.submit": {
-            keys(s, ["id", "op", "page", "snapshot"], where);
+            keys(s, ["id", "op", "page", "snapshot", "verification"], where);
             usePage(s.page, where);
             const snap = snapshots.get(String(s.snapshot));
             if (submitted || !snap?.build || snap.page !== active || snap.revision !== revision)
               error(where, "每例最多一次提交，且须引用当前页面的构建快照");
-            if (c.platform === "huawei-agc" && !checks.has("agc-material"))
-              error(where, "AGC 提交前必须检查服务文件及包名");
             if (c.platform === "openpaas" && !checks.has("openpaas-ready"))
               error(where, "OpenPaaS 提交前必须核对必填项及已有游戏");
+            if (s.verification !== undefined) {
+              const verification = obj(s.verification, where);
+              keys(verification, ["parameters", "capturedParameters", "noNextStages"], where);
+              if (verification.noNextStages !== undefined && typeof verification.noNextStages !== "boolean")
+                error(where, "noNextStages 须为布尔值");
+              if (verification.parameters !== undefined) {
+                for (const [field, path] of Object.entries(obj(verification.parameters, where))) {
+                  if (!snap!.fields.includes(field) || typeof path !== "string" ||
+                      !/^[\w-]+(?:\.[\w-]+)*$/.test(path) ||
+                      path.split(".").some((part) =>
+                        /^(?:__proto__|prototype|constructor)$/i.test(part) ||
+                        /(?:password|secret|token|appkey|xxteakey|appid)$/i.test(part),
+                      ))
+                    error(where, "任务参数映射须引用本次快照字段及有效的非敏感任务路径");
+                }
+              }
+              if (verification.capturedParameters !== undefined) {
+                const parameters = obj(verification.capturedParameters, where);
+                for (const [field, raw] of Object.entries(parameters)) {
+                  const rule = obj(raw, where);
+                  keys(rule, ["comparison", "bundles", "missingDefault", "retained", "omitRetainedEmpty", "sdkDebugSigning"], where);
+                  if (![...snap!.fields, ...snap!.hiddenFields, ...snap!.retainedFields].includes(field))
+                    error(where, "快照参数须引用本次回读、保留值或隐藏观察字段");
+                  if (rule.retained !== undefined && typeof rule.retained !== "boolean")
+                    error(where, "retained 须为布尔值");
+                  if (rule.omitRetainedEmpty !== undefined && typeof rule.omitRetainedEmpty !== "boolean")
+                    error(where, "omitRetainedEmpty 须为布尔值");
+                  if ((rule.retained || rule.omitRetainedEmpty) && !snap!.retainedFields.includes(field))
+                    error(where, "省略保留值的比较规则须引用保留字段");
+                  if (rule.comparison !== undefined && !taskComparisons.some((value) => value === rule.comparison))
+                    error(where, "未知任务参数比较方式");
+                  if (rule.comparison === "bundle-selection") {
+                    if (!Array.isArray(rule.bundles) || !rule.bundles.length)
+                      error(where, "Bundle 核验须声明实际身份");
+                    const identities = new Set<string>();
+                    for (const value of rule.bundles as unknown[]) {
+                      const bundle = obj(value, where);
+                      keys(bundle, ["name", "root", "uuid"], where, ["name", "root"]);
+                      if (typeof bundle.name !== "string" || !bundle.name.trim() ||
+                          typeof bundle.root !== "string" ||
+                          (bundle.uuid !== undefined && (typeof bundle.uuid !== "string" || !bundle.uuid.trim())))
+                        error(where, "Bundle 身份须有名称、根路径和可选 UUID");
+                      const identity = String(bundle.root || bundle.name);
+                      if (identities.has(identity)) error(where, "Bundle 身份不能重复");
+                      identities.add(identity);
+                    }
+                  } else if (rule.bundles !== undefined) error(where, "Bundle 身份仅用于 Bundle 核验");
+                  if (rule.missingDefault !== undefined &&
+                      (sensitiveConfigurationField(field) || !["string", "number", "boolean"].includes(typeof rule.missingDefault)))
+                    error(where, "任务缺省值只支持非敏感标量字段");
+                  if (rule.sdkDebugSigning !== undefined) {
+                    const signing = obj(rule.sdkDebugSigning, where);
+                    keys(signing, ["enabledBy", "compare"], where, ["enabledBy", "compare"]);
+                    if (typeof signing.enabledBy !== "string" || signing.enabledBy === field ||
+                        !snap!.fields.includes(signing.enabledBy) || !Object.hasOwn(parameters, signing.enabledBy) ||
+                        !sdkDebugSigningComparisons.some((value) => value === signing.compare))
+                      error(where, "调试签名规则须引用本次回读且核验的调试签名开关");
+                  }
+                }
+              }
+              explicitVerification = verification as BuildVerification;
+            }
             submitted = stepId;
             active = undefined;
             revision++;
@@ -918,11 +1083,8 @@ export function validateBuildSteps(
       error(at, "场景操作必须同时记录初始场景和场景集合，保证联动恢复");
     if ([...snapshots.values()].some((s) => s.build) && !submitted)
       error(at, "构建快照需要对应的提交步骤");
-    if (submitted && !platformCatalog.some((p) => p.id === c.platform))
-      error(at, "新标准平台尚无构建合同，仅支持配置操作");
-    if (submitted && target && Object.keys(target.fields).some((field) => allFields.has(field)))
-      error(at, "描述扩展的标准字段尚无任务参数合同，仅支持配置检查");
-    if (submitted && (!waited || !checked)) error(at, "提交后必须声明等待和结果断言");
+    if (submitted && (!waited || (!explicitVerification && !checked)))
+      error(at, "提交后必须声明等待；原有构建模式还须声明结果断言");
     let prefix = "projection";
     while (ids.has(prefix) || ids.has(prefix + "End")) prefix += "X";
     projections.push({
@@ -943,7 +1105,9 @@ export function validateBuildSteps(
       targets: doc.targets,
       cases: projections,
     });
-  return doc as unknown as BuildStepsDocument;
+  const document = doc as unknown as BuildStepsDocument;
+  const expanded = expandLegacyBuildVerification(document);
+  return expanded ? validateBuildSteps(expanded, validateV1) : document;
 }
 
 export function buildStepDependencies(c: BuildStepCase) {

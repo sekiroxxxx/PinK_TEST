@@ -1,6 +1,376 @@
 {
   "revision": "2026-10-21-qa-inputs-v1",
   "status": "QA 数据驱动用例；离线计划不代表实机或构建通过",
+  "targets": [
+    {
+      "id": "ohos",
+      "label": "鸿蒙",
+      "configurationTitle": "OHOS",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "HarmonyOS",
+            "OHOS"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "harmonyos-next",
+      "label": "鸿蒙 NEXT",
+      "configurationTitle": "HarmonyOS Next",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "HarmonyOS NEXT",
+            "HarmonyOS Next"
+          ],
+          "configurationTitles": [
+            "HarmonyOS NEXT"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "huawei-agc",
+      "label": "AppGallery Connect",
+      "configurationTitle": "华为 AppGallery Connect",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "HUAWEI AppGallery Connect"
+          ],
+          "configurationTitles": [
+            "HUAWEI AppGallery Connect"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "华为 AppGallery Connect"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "android",
+      "label": "安卓",
+      "configurationTitle": "Android",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "android",
+            "Android"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "web-desktop",
+      "label": "Web 桌面端",
+      "configurationTitle": "Web 桌面端",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Web Desktop"
+          ],
+          "configurationTitles": [
+            "Web Desktop"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "web-mobile",
+      "label": "Web 手机端",
+      "configurationTitle": "Web 手机端",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Web Mobile"
+          ],
+          "configurationTitles": [
+            "Web Mobile"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "ios",
+      "label": "iOS",
+      "configurationTitle": "iOS",
+      "fields": {
+        "iosDeveloperTeamChoice": {
+          "kind": "string",
+          "control": "enum",
+          "locator": {
+            "kind": "label",
+            "name": "开发者",
+            "aliases": [
+              "开发者团队",
+              "Developer team"
+            ],
+            "matchControl": true
+          }
+        },
+        "packages.ios.developerTeam": {
+          "kind": "string",
+          "control": "text",
+          "locator": {
+            "kind": "label",
+            "name": "开发者",
+            "aliases": [
+              "开发者团队",
+              "Developer team"
+            ],
+            "matchControl": true
+          }
+        }
+      },
+      "families": [
+        {
+          "parent": "iosDeveloperTeamChoice",
+          "enabled": "custom",
+          "children": [
+            "packages.ios.developerTeam"
+          ],
+          "allowHiddenChildren": true
+        }
+      ]
+    },
+    {
+      "id": "mac",
+      "label": "macOS",
+      "configurationTitle": "macOS",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Mac"
+          ],
+          "configurationTitles": [
+            "Mac"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "windows",
+      "label": "Windows",
+      "configurationTitle": "Windows",
+      "fields": {}
+    },
+    {
+      "id": "openpaas",
+      "label": "3000+ 平台",
+      "configurationTitle": "openpaas小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "3000+ Platforms"
+          ],
+          "configurationTitles": [
+            "3000+ Platforms",
+            "OpenPaaS Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "openpaas小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "wechatgame",
+      "label": "微信小游戏",
+      "configurationTitle": "微信小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "WeChat Mini Game"
+          ],
+          "configurationTitles": [
+            "WeChat Mini Game"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "bytedance-mini-game",
+      "label": "抖音小游戏",
+      "configurationTitle": "抖音小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Douyin Mini Game"
+          ],
+          "configurationTitles": [
+            "Douyin Mini Game",
+            "Douyin Microgame"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "alipay-mini-game",
+      "label": "支付宝",
+      "configurationTitle": "支付宝小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Alipay"
+          ],
+          "configurationTitles": [
+            "Alipay",
+            "Alipay Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "支付宝小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "oppo-mini-game",
+      "label": "OPPO",
+      "configurationTitle": "OPPO 小游戏",
+      "uiNames": {
+        "en": {
+          "configurationTitles": [
+            "OPPO",
+            "OPPO Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "OPPO 小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "vivo-mini-game",
+      "label": "vivo",
+      "configurationTitle": "vivo 小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "vivo"
+          ],
+          "configurationTitles": [
+            "vivo",
+            "vivo Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "vivo 小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "honor-mini-game",
+      "label": "荣耀",
+      "configurationTitle": "荣耀小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "HONOR"
+          ],
+          "configurationTitles": [
+            "HONOR",
+            "Honor Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "荣耀小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "huawei-quick-game",
+      "label": "华为快游戏",
+      "configurationTitle": "华为快游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "HUAWEI Quick Game"
+          ],
+          "configurationTitles": [
+            "HUAWEI Quick Game",
+            "Huawei Quick Game"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "taobao-mini-game",
+      "label": "淘宝",
+      "configurationTitle": "淘宝小游戏",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Taobao"
+          ],
+          "configurationTitles": [
+            "Taobao",
+            "Taobao Mini Game"
+          ]
+        },
+        "zh": {
+          "cardNames": [
+            "淘宝小游戏"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "fb-instant-games",
+      "label": "Facebook 即时游戏",
+      "configurationTitle": "Facebook Instant Games",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Facebook Instant Games"
+          ]
+        }
+      },
+      "fields": {}
+    },
+    {
+      "id": "google-play",
+      "label": "Google Play 商店",
+      "configurationTitle": "Google Play",
+      "uiNames": {
+        "en": {
+          "cardNames": [
+            "Google Play"
+          ]
+        }
+      },
+      "fields": {}
+    }
+  ],
   "sources": [
     {
       "label": "QA 总纲 · 测试组合",
@@ -1041,7 +1411,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -2172,7 +2541,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -2577,6 +2945,10 @@
           "id": "review.debug.huawei-agc",
           "template": "debug",
           "title": "组合二 · 调试",
+          "useCurrentIfMaterialMissing": [
+            "packages.huawei-agc.apiLevel",
+            "packages.huawei-agc.serviceConfigPath"
+          ],
           "values": {
             "name": "qa_huawei_agc_debug",
             "buildPath": "project://build",
@@ -3325,7 +3697,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -3785,6 +4156,7 @@
           "id": "review.debug.android",
           "template": "debug",
           "title": "组合二 · 调试",
+          "useCurrentIfMaterialMissing": ["packages.android.apiLevel", "packages.android.appABIs"],
           "values": {
             "name": "qa_android_debug",
             "buildPath": "project://build",
@@ -4597,7 +4969,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -5476,7 +5847,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -6222,7 +6592,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -6247,6 +6616,305 @@
         "startSceneAssetBundle"
       ],
       "pending": []
+    },
+    {
+      "id": "ios",
+      "label": "iOS",
+      "category": "X-Device",
+      "combinations": [
+        {
+          "id": "review.publish.ios",
+          "template": "publish",
+          "title": "组合一 · 发布",
+          "values": {
+            "name": "qa_ios_publish",
+            "buildPath": "project://build",
+            "outputName": "qa_ios_publish",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.ios.executableName": "PinkQAIOSPublish",
+            "packages.ios.packageName": "com.example.pinkqa.ios.publish",
+            "packages.ios.renderBackEnd.metal": true,
+            "packages.ios.targetVersion": "12.0",
+            "packages.ios.skipUpdateXcodeProject": false,
+            "packages.ios.osTarget.simulator": true,
+            "packages.ios.osTarget.iphoneos": false,
+            "packages.ios.orientation.portrait": false,
+            "packages.ios.orientation.upsideDown": false,
+            "packages.ios.orientation.landscapeLeft": true,
+            "packages.ios.orientation.landscapeRight": true
+          },
+          "materials": [],
+          "variants": [],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。"
+          ]
+        },
+        {
+          "id": "review.debug.ios",
+          "template": "debug",
+          "title": "组合二 · 调试",
+          "values": {
+            "name": "qa_ios_debug",
+            "buildPath": "project://build",
+            "outputName": "qa_ios_debug",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.ios.executableName": "PinkQAIOSDebug",
+            "packages.ios.packageName": "com.example.pinkqa.ios.debug",
+            "packages.ios.renderBackEnd.metal": true,
+            "packages.ios.targetVersion": "12.0",
+            "packages.ios.skipUpdateXcodeProject": false,
+            "packages.ios.osTarget.simulator": true,
+            "packages.ios.osTarget.iphoneos": false,
+            "packages.ios.orientation.portrait": true,
+            "packages.ios.orientation.upsideDown": false,
+            "packages.ios.orientation.landscapeLeft": false,
+            "packages.ios.orientation.landscapeRight": false
+          },
+          "materials": [],
+          "variants": [],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。"
+          ]
+        },
+        {
+          "id": "review.mixed.ios",
+          "template": "mixed",
+          "title": "组合三 · 混合",
+          "values": {
+            "name": "qa_ios_mixed",
+            "buildPath": "project://build",
+            "outputName": "qa_ios_mixed",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.ios.executableName": "PinkQAIOSMixed",
+            "packages.ios.packageName": "com.example.pinkqa.ios.mixed",
+            "packages.ios.renderBackEnd.metal": true,
+            "packages.ios.targetVersion": "12.0",
+            "packages.ios.skipUpdateXcodeProject": false,
+            "packages.ios.osTarget.simulator": true,
+            "packages.ios.osTarget.iphoneos": false,
+            "packages.ios.orientation.portrait": true,
+            "packages.ios.orientation.upsideDown": false,
+            "packages.ios.orientation.landscapeLeft": true,
+            "packages.ios.orientation.landscapeRight": false
+          },
+          "materials": [],
+          "variants": [
+            {
+              "title": "倒竖屏",
+              "values": {
+                "packages.ios.orientation.upsideDown": true,
+                "packages.ios.orientation.portrait": false,
+                "packages.ios.orientation.landscapeLeft": false,
+                "name": "qa_ios_mixed_upside_down",
+                "outputName": "qa_ios_mixed_upside_down"
+              }
+            }
+          ],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。",
+            "仅在工程和模块满足混合组适用条件时执行。"
+          ]
+        },
+        {
+          "id": "review.conditional.ios",
+          "template": "conditional",
+          "title": "组合四 · 条件与扩展",
+          "kind": "conditional",
+          "values": {},
+          "materials": [],
+          "variants": [],
+          "notes": ["按专项前提、检查点和验收终点执行。"],
+          "scenarioIds": [
+            "conditional.apple.identity",
+            "conditional.apple.xcode-option",
+            "conditional.apple.xcode-parameter",
+            "conditional.apple.metal-off",
+            "conditional.ios.orientation-empty",
+            "conditional.ios.target-empty",
+            "conditional.ios.device-team",
+            "conditional.apple.invalid-identifier",
+            "conditional.apple.invalid-name",
+            "conditional.apple.invalid-version"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mac",
+      "label": "macOS",
+      "category": "X-Device",
+      "combinations": [
+        {
+          "id": "review.publish.mac",
+          "template": "publish",
+          "title": "组合一 · 发布",
+          "values": {
+            "name": "qa_mac_publish",
+            "buildPath": "project://build",
+            "outputName": "qa_mac_publish",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.mac.executableName": "PinkQAMACPublish",
+            "packages.mac.packageName": "com.example.pinkqa.mac.publish",
+            "packages.mac.renderBackEnd.metal": true,
+            "packages.mac.targetVersion": "10.14",
+            "packages.mac.skipUpdateXcodeProject": false,
+            "packages.mac.supportM1": false,
+            "packages.mac.JobSystem": "none",
+            "packages.mac.encrypted": false,
+            "packages.mac.compressZip": false
+          },
+          "materials": [],
+          "variants": [],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。"
+          ]
+        },
+        {
+          "id": "review.debug.mac",
+          "template": "debug",
+          "title": "组合二 · 调试",
+          "values": {
+            "name": "qa_mac_debug",
+            "buildPath": "project://build",
+            "outputName": "qa_mac_debug",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.mac.executableName": "PinkQAMACDebug",
+            "packages.mac.packageName": "com.example.pinkqa.mac.debug",
+            "packages.mac.renderBackEnd.metal": true,
+            "packages.mac.targetVersion": "11.0",
+            "packages.mac.skipUpdateXcodeProject": false,
+            "packages.mac.supportM1": true,
+            "packages.mac.JobSystem": "none",
+            "packages.mac.encrypted": false,
+            "packages.mac.compressZip": false
+          },
+          "materials": [],
+          "variants": [],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。"
+          ]
+        },
+        {
+          "id": "review.mixed.mac",
+          "template": "mixed",
+          "title": "组合三 · 混合",
+          "values": {
+            "name": "qa_mac_mixed",
+            "buildPath": "project://build",
+            "outputName": "qa_mac_mixed",
+            "startScene": {
+              "$scene": "primary"
+            },
+            "scenes": [
+              {
+                "$scene": "primary"
+              }
+            ],
+            "mainBundleCompressionType": "none",
+            "mainBundleIsRemote": false,
+            "packages.mac.executableName": "PinkQAMACMixed",
+            "packages.mac.packageName": "com.example.pinkqa.mac.mixed",
+            "packages.mac.renderBackEnd.metal": true,
+            "packages.mac.targetVersion": "10.14",
+            "packages.mac.skipUpdateXcodeProject": false,
+            "packages.mac.supportM1": false,
+            "packages.mac.JobSystem": "none",
+            "packages.mac.encrypted": false,
+            "packages.mac.compressZip": false
+          },
+          "materials": [],
+          "variants": [
+            {
+              "title": "TBB",
+              "values": {
+                "packages.mac.JobSystem": "tbb",
+                "name": "qa_mac_mixed_tbb",
+                "outputName": "qa_mac_mixed_tbb"
+              }
+            },
+            {
+              "title": "TaskFlow",
+              "values": {
+                "packages.mac.JobSystem": "taskFlow",
+                "name": "qa_mac_mixed_taskflow",
+                "outputName": "qa_mac_mixed_taskflow"
+              }
+            }
+          ],
+          "notes": [
+            "核对表单回读、唯一任务 ID、入队参数与实际终态。缺完整 Xcode 时记录实际失败。",
+            "仅在工程和模块满足混合组适用条件时执行。"
+          ]
+        },
+        {
+          "id": "review.conditional.mac",
+          "template": "conditional",
+          "title": "组合四 · 条件与扩展",
+          "kind": "conditional",
+          "values": {},
+          "materials": [],
+          "variants": [],
+          "notes": ["按专项前提、检查点和验收终点执行。"],
+          "scenarioIds": [
+            "conditional.apple.identity",
+            "conditional.apple.xcode-option",
+            "conditional.apple.xcode-parameter",
+            "conditional.apple.metal-off",
+            "conditional.apple.invalid-identifier",
+            "conditional.apple.invalid-name",
+            "conditional.apple.invalid-version",
+            "conditional.mac.encryption",
+            "conditional.mac.encryption-empty",
+            "conditional.mac.architecture",
+            "conditional.mac.architecture-disabled"
+          ]
+        }
+      ]
     },
     {
       "id": "windows",
@@ -7191,7 +7859,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -8071,7 +8738,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -8985,7 +9651,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -9916,7 +10581,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -10717,7 +11381,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -11710,7 +12373,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -12641,7 +13303,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -12699,9 +13360,7 @@
             "packages.honor-mini-game.versionCode": "2",
             "packages.honor-mini-game.deviceOrientation": "landscape",
             "packages.honor-mini-game.useDebugKey": true,
-            "packages.honor-mini-game.minPlatformVersion": 1081,
-            "packages.honor-mini-game.fullScreen": false,
-            "packages.honor-mini-game.logLevel": "warn"
+            "packages.honor-mini-game.minPlatformVersion": 1081
           },
           "materials": [],
           "notes": [
@@ -12745,8 +13404,6 @@
             "packages.honor-mini-game.minPlatformVersion",
             "packages.honor-mini-game.deviceOrientation",
             "packages.honor-mini-game.useDebugKey",
-            "packages.honor-mini-game.fullScreen",
-            "packages.honor-mini-game.logLevel",
             "outputName"
           ],
           "notApplicable": [],
@@ -12955,14 +13612,14 @@
               "expected": "前三组仅保留默认资源、当前身份/版本或禁用值；第四组另有正向场景，不能在本组计修改覆盖。"
             },
             "packages.honor-mini-game.fullScreen": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.honor-mini-game.logLevel": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.localization-editor.targetLanguageMap": {
               "state": "retain",
@@ -13023,9 +13680,7 @@
             "packages.honor-mini-game.versionCode": "1",
             "packages.honor-mini-game.deviceOrientation": "portrait",
             "packages.honor-mini-game.useDebugKey": true,
-            "packages.honor-mini-game.minPlatformVersion": 1080,
-            "packages.honor-mini-game.fullScreen": true,
-            "packages.honor-mini-game.logLevel": "log"
+            "packages.honor-mini-game.minPlatformVersion": 1080
           },
           "materials": [],
           "notes": [
@@ -13069,8 +13724,6 @@
             "packages.honor-mini-game.minPlatformVersion",
             "packages.honor-mini-game.deviceOrientation",
             "packages.honor-mini-game.useDebugKey",
-            "packages.honor-mini-game.fullScreen",
-            "packages.honor-mini-game.logLevel",
             "outputName"
           ],
           "notApplicable": [],
@@ -13279,14 +13932,14 @@
               "expected": "前三组仅保留默认资源、当前身份/版本或禁用值；第四组另有正向场景，不能在本组计修改覆盖。"
             },
             "packages.honor-mini-game.fullScreen": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.honor-mini-game.logLevel": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.localization-editor.targetLanguageMap": {
               "state": "retain",
@@ -13347,9 +14000,7 @@
             "packages.honor-mini-game.versionCode": "3",
             "packages.honor-mini-game.deviceOrientation": "landscape",
             "packages.honor-mini-game.useDebugKey": true,
-            "packages.honor-mini-game.minPlatformVersion": 1081,
-            "packages.honor-mini-game.fullScreen": false,
-            "packages.honor-mini-game.logLevel": "warn"
+            "packages.honor-mini-game.minPlatformVersion": 1081
           },
           "materials": [],
           "notes": [
@@ -13394,8 +14045,6 @@
             "packages.honor-mini-game.minPlatformVersion",
             "packages.honor-mini-game.deviceOrientation",
             "packages.honor-mini-game.useDebugKey",
-            "packages.honor-mini-game.fullScreen",
-            "packages.honor-mini-game.logLevel",
             "outputName"
           ],
           "notApplicable": [],
@@ -13604,14 +14253,14 @@
               "expected": "前三组仅保留默认资源、当前身份/版本或禁用值；第四组另有正向场景，不能在本组计修改覆盖。"
             },
             "packages.honor-mini-game.fullScreen": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.honor-mini-game.logLevel": {
-              "state": "specified",
-              "condition": "当前实际控件可见/可编辑；条件控件按父项与模块前提判断。",
-              "expected": "目标值与最终 UI、对应任务参数匹配；同值只算目标确认，不算真实变化。"
+              "state": "pending",
+              "condition": "Mac 当前 SDK 0.2.0-beta.1 的荣耀配置未声明该字段。",
+              "expected": "待支持该字段的 SDK 提供配置入口后单独验证。"
             },
             "packages.localization-editor.targetLanguageMap": {
               "state": "retain",
@@ -13664,7 +14313,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -13690,7 +14338,9 @@
         }
       ],
       "notApplicable": [],
-      "pending": []
+      "pending": [
+        "当前 Mac SDK 0.2.0-beta.1 未提供荣耀全屏和日志等级配置，代表组合按已声明字段执行。"
+      ]
     },
     {
       "id": "huawei-quick-game",
@@ -14710,7 +15360,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -15591,7 +16240,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -16371,7 +17019,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -16828,6 +17475,10 @@
           "id": "review.debug.google-play",
           "template": "debug",
           "title": "组合二 · 调试",
+          "useCurrentIfMaterialMissing": [
+            "packages.google-play.apiLevel",
+            "packages.google-play.appABIs"
+          ],
           "values": {
             "name": "qa_google_play_debug",
             "buildPath": "project://build",
@@ -17652,7 +18303,6 @@
           ],
           "variants": [],
           "scenarioIds": [
-            "conditional.l10n.gate",
             "conditional.l10n.languages",
             "conditional.l10n.subset",
             "conditional.l10n.empty",
@@ -17682,84 +18332,413 @@
   ],
   "conditionalScenarios": [
     {
-      "id": "conditional.l10n.gate",
-      "title": "L10N 未启用 → 启用后的入口",
+      "id": "conditional.apple.xcode-option",
+      "title": "跳过更新 Xcode 工程 · 开关回读与恢复",
       "platforms": [
-        "ohos",
-        "harmonyos-next",
-        "huawei-agc",
-        "android",
-        "web-desktop",
-        "web-mobile",
-        "windows",
-        "openpaas",
-        "wechatgame",
-        "bytedance-mini-game",
-        "alipay-mini-game",
-        "oppo-mini-game",
-        "vivo-mini-game",
-        "honor-mini-game",
-        "huawei-quick-game",
-        "taobao-mini-game",
-        "fb-instant-games",
-        "google-play"
+        "ios",
+        "mac"
       ],
-      "representativePlatforms": ["web-desktop"],
-      "baseline": "publish",
-      "enableConditions": [
-        "使用可恢复的明确未启用初态；扩展已加载不等于项目已启用。",
-        "测试工程已有开发语言与 Catalog；启用动作及恢复须属于该用例允许修改的范围。"
+      "representativePlatforms": [
+        "ios",
+        "mac"
       ],
-      "inputs": {
-        "初态": "项目 L10N 未启用",
-        "启用后": "开发语言 zh-Hans；等待项目与附加区就绪"
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.skipUpdateXcodeProject": true
+        },
+        "mac": {
+          "packages.mac.skipUpdateXcodeProject": true
+        }
       },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
       "steps": [
         {
-          "action": "打开构建配置页，确认尚未启用 L10N 时的界面。",
-          "expected": "三个语言配置控件不存在；不记为定位失败，不写隐藏字段。"
-        },
-        {
-          "action": "通过正常 UI 启用 L10N，完成开发语言准备，等待就绪后重新进入/刷新构建页。",
-          "expected": "附加区出现；加载中、加载失败和不适用分别判定，不能只用固定延时。"
-        },
-        {
-          "action": "记录出现的语言候选和字段身份；按用例恢复原启用状态。",
-          "expected": "就绪后检查目标/默认/回退语言三个字段；恢复后不再误用旧控件。"
+          "action": "记录原值，开启后回读，恢复原值并复核。",
+          "expected": "核对目标值和恢复结果。"
         }
       ],
-      "checkpoints": [
-        "同时覆盖未启用的正确缺席与已启用的正确出现。",
-        "扩展激活、项目启用、项目/构建视图就绪分开判断。",
-        "已启用初态不能直接算“未启用 → 启用”通过；初态不符只阻塞该变化场景。",
-        "若 UI 能停留在已启用但开发语言尚未配置的状态，按未初始化/不适用检查，不强求可编辑语言控件；不可达时不通过改文件制造。"
+      "notes": [],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.apple.xcode-parameter",
+      "title": "跳过更新 Xcode 工程 · 构建任务参数",
+      "platforms": [
+        "ios",
+        "mac"
       ],
-      "endpoint": "UI 条件与入口，不提交构建",
-      "materials": [
-        "复用当前工程已有 zh-Hans.yaml / en.yaml 等有效 Catalog；已有准备工程也含这些文件。文件存在不等于 Catalog 与当前版本兼容，执行前只核对所选文件可用；不翻译、不重新收集、不改 Catalog 正文。"
+      "representativePlatforms": [
+        "ios",
+        "mac"
       ],
-      "valuesByPlatform": {},
-      "notes": [
-        "1958 下拉候选来自可用语言与已配置 map 键的并集，不随目标勾选收缩；取消目标只更新 map，不自动改默认/回退。"
-      ],
-      "fieldKeys": [
-        "packages.localization-editor.targetLanguageMap",
-        "packages.localization-editor.defaultLanguage",
-        "packages.localization-editor.fallbackLanguage"
-      ],
-      "sources": [
-        {
-          "label": "1958 随包 L10N 表单",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder-view.js"
+      "executionEndpoint": "build",
+      "executionOperation": "check-build-parameters",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.skipUpdateXcodeProject": true
         },
+        "mac": {
+          "packages.mac.skipUpdateXcodeProject": true
+        }
+      },
+      "materials": [],
+      "steps": [
         {
-          "label": "1958 随包 L10N 构建钩子",
-          "href": "C:/Users/Administrator/Downloads/PinK-win32-x64-2610191958-0.0.2.0/resources/app/extensions/SUD.pink-localization-editor/dist/builder/entry.js"
+          "action": "开启选项，回读后提交，核对入队参数，记录任务终态并恢复配置。",
+          "expected": "入队值为 true，报告记录 PinK 的实际终态。"
         }
       ],
-      "coverageState": "specified",
+      "notes": ["首次生成和缓存复用由 PinK 产品回归验证。"],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.apple.metal-off",
+      "title": "Metal 关闭",
+      "platforms": [
+        "ios",
+        "mac"
+      ],
+      "representativePlatforms": [
+        "ios",
+        "mac"
+      ],
       "executionEndpoint": "ui",
-      "retainedByPlatform": {}
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.renderBackEnd.metal": false
+        },
+        "mac": {
+          "packages.mac.renderBackEnd.metal": false
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包确认唯一渲染后端可否关闭以及提示触发阶段。",
+      "steps": [
+        {
+          "action": "核对开关是否允许关闭。记录实际回读、按钮状态和提示，再恢复。",
+          "expected": "待大包确认唯一渲染后端可否关闭以及提示触发阶段。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.ios.orientation-empty",
+      "title": "iOS 方向全不选",
+      "platforms": [
+        "ios"
+      ],
+      "representativePlatforms": [
+        "ios"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.orientation.portrait": false,
+          "packages.ios.orientation.upsideDown": false,
+          "packages.ios.orientation.landscapeLeft": false,
+          "packages.ios.orientation.landscapeRight": false
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包确认触发阶段，验证后恢复初态。",
+      "steps": [
+        {
+          "action": "从至少一个方向已选的初态逐项取消。记录是否拒绝最后一次取消、显示提示或在提交后校验。",
+          "expected": "待大包确认触发阶段，验证后恢复初态。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.ios.target-empty",
+      "title": "iOS 构建目标全不选",
+      "platforms": [
+        "ios"
+      ],
+      "representativePlatforms": [
+        "ios"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.osTarget.iphoneos": false,
+          "packages.ios.osTarget.simulator": false
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包确认最后一项的实际行为。",
+      "steps": [
+        {
+          "action": "从模拟器目标启用的初态取消最后一项，记录触发阶段并恢复。",
+          "expected": "待大包确认最后一项的实际行为。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.ios.device-team",
+      "title": "iOS 真机与开发者团队",
+      "platforms": [
+        "ios"
+      ],
+      "representativePlatforms": [
+        "ios"
+      ],
+      "executionEndpoint": "ui",
+      "executionOperation": "configure-and-restore",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.osTarget.iphoneos": true,
+          "packages.ios.osTarget.simulator": false,
+          "packages.ios.developerTeam": "QA00000001"
+        }
+      },
+      "materials": [],
+      "steps": [
+        {
+          "action": "开启真机并关闭模拟器，选择唯一可用团队。无可用团队时填写用例里的自定义值，再同时开启模拟器并复查。",
+          "expected": "两组构建目标均按预期回读，团队选择保持一致，最后恢复原配置。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.apple.invalid-identifier",
+      "title": "Bundle Identifier 空值与非法值",
+      "platforms": [
+        "ios",
+        "mac"
+      ],
+      "representativePlatforms": [
+        "ios",
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.packageName": "bad/name"
+        },
+        "mac": {
+          "packages.mac.packageName": "bad/name"
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包确认各样本的触发阶段与提示。",
+      "steps": [
+        {
+          "action": "分别输入空值和非法包名，记录校验触发阶段，恢复有效原值。",
+          "expected": "待大包确认各样本的触发阶段与提示。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.apple.invalid-name",
+      "title": "可执行文件名空值与非法值",
+      "platforms": [
+        "ios",
+        "mac"
+      ],
+      "representativePlatforms": [
+        "ios",
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.executableName": "bad/name"
+        },
+        "mac": {
+          "packages.mac.executableName": "bad/name"
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包确认空值回退与非法值触发阶段。",
+      "steps": [
+        {
+          "action": "分别检查空值与非法名称。空值允许时核对实际命名规则，非法值按实际阶段取证后恢复。",
+          "expected": "待大包确认空值回退与非法值触发阶段。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.apple.invalid-version",
+      "title": "目标系统版本空值与非法格式",
+      "platforms": [
+        "ios",
+        "mac"
+      ],
+      "representativePlatforms": [
+        "ios",
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.targetVersion": "bad.version"
+        },
+        "mac": {
+          "packages.mac.targetVersion": "bad.version"
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待大包核对版本校验触发时机与提示。",
+      "steps": [
+        {
+          "action": "分别输入空值、非法格式；iOS 另验证低于 SDK 当前支持边界的版本。记录实际校验阶段并恢复。",
+          "expected": "待大包核对版本校验触发时机与提示。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.mac.encryption",
+      "title": "macOS 加密、密钥和压缩联动",
+      "platforms": [
+        "mac"
+      ],
+      "representativePlatforms": [
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "mac": {
+          "packages.mac.encrypted": true,
+          "packages.mac.xxteaKey": {
+            "$material": "nativeEncryption.key"
+          },
+          "packages.mac.compressZip": true
+        }
+      },
+      "materials": [
+        "非生产脚本加密测试密钥"
+      ],
+      "executionOperation": "configure-and-restore",
+      "steps": [
+        {
+          "action": "先在非调试状态开启加密，再核对密钥和压缩控件。密钥回读脱敏。结束后恢复全部原值。",
+          "expected": "核对目标值和恢复结果。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.mac.encryption-empty",
+      "title": "macOS 空密钥与调试态联动",
+      "platforms": [
+        "mac"
+      ],
+      "representativePlatforms": [
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "mac": {
+          "packages.mac.encrypted": true,
+          "packages.mac.compressZip": false
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore",
+      "pendingQuestion": "待确认空密钥步骤与禁用／隐藏恢复的实际行为。",
+      "steps": [
+        {
+          "action": "非调试态开启加密后清空密钥并核对提示。单独核对关闭加密时的压缩重置，以及调试态禁用。恢复父子字段和 Debug 初态。",
+          "expected": "待确认空密钥步骤与禁用／隐藏恢复的实际行为。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "pending"
+    },
+    {
+      "id": "conditional.mac.architecture",
+      "title": "macOS Apple Silicon 支持开启 · 构建任务参数",
+      "platforms": [
+        "mac"
+      ],
+      "representativePlatforms": [
+        "mac"
+      ],
+      "executionEndpoint": "build",
+      "executionOperation": "check-build-parameters",
+      "valuesByPlatform": {
+        "mac": {
+          "packages.mac.supportM1": true
+        }
+      },
+      "materials": [],
+      "steps": [
+        {
+          "action": "开启选项，回读后提交，核对入队参数，记录任务终态并恢复配置。",
+          "expected": "入队值为 true，报告记录 PinK 的实际终态。"
+        }
+      ],
+      "notes": ["实际二进制架构由 PinK 产品回归验证。"],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.mac.architecture-disabled",
+      "title": "macOS Apple Silicon 支持关闭 · 构建任务参数",
+      "platforms": ["mac"],
+      "representativePlatforms": ["mac"],
+      "executionEndpoint": "build",
+      "executionOperation": "check-build-parameters",
+      "valuesByPlatform": {
+        "mac": {
+          "packages.mac.supportM1": false
+        }
+      },
+      "materials": [],
+      "steps": [
+        {
+          "action": "关闭选项，回读后提交，核对入队参数，记录任务终态并恢复配置。",
+          "expected": "入队值为 false，报告记录 PinK 的实际终态。"
+        }
+      ],
+      "notes": [],
+      "coverageState": "specified"
+    },
+    {
+      "id": "conditional.apple.identity",
+      "title": "Apple 原生应用标识与恢复",
+      "platforms": [
+        "ios",
+        "mac"
+      ],
+      "representativePlatforms": [
+        "ios",
+        "mac"
+      ],
+      "executionEndpoint": "ui",
+      "valuesByPlatform": {
+        "ios": {
+          "packages.ios.executableName": "PinkQAConfigIOS",
+          "packages.ios.packageName": "com.example.pinkqa.config.ios"
+        },
+        "mac": {
+          "packages.mac.executableName": "PinkQAConfigMAC",
+          "packages.mac.packageName": "com.example.pinkqa.config.mac"
+        }
+      },
+      "materials": [],
+      "executionOperation": "configure-and-restore"
     },
     {
       "id": "conditional.l10n.languages",
@@ -18096,6 +19075,7 @@
     },
     {
       "id": "conditional.l10n.subset",
+      "localizationAfterSelection": {"defaultLanguage": "en", "fallbackLanguage": "en", "disabled": false},
       "title": "L10N 缩减目标与手动设置默认/回退",
       "platforms": [
         "ohos",
@@ -18132,10 +19112,10 @@
       "steps": [
         {
           "action": "初态目标 zh-Hans/en、默认 en、回退 zh-Hans；取消目标 zh-Hans 并回读。",
-          "expected": "zh-Hans 的 value=false；默认仍 en、回退仍 zh-Hans，两个下拉仍保留这些候选，不要求自动修正。"
+          "expected": "zh-Hans 的 value=false。PinK 3.app 0.0.2.1 的默认和回退必须属于已选目标集合，均为 en。"
         },
         {
-          "action": "通过正常下拉明确将回退设为 en，确认默认 en；回读全部实际语言勾选。",
+          "action": "通过正常下拉确认默认和回退均为 en，回读全部实际语言勾选。",
           "expected": "最终仅 en 勾选，默认/回退均 en；显式取消项保持 false。"
         },
         {
@@ -18429,6 +19409,7 @@
     },
     {
       "id": "conditional.l10n.empty",
+      "localizationAfterSelection": {"defaultLanguage": "", "fallbackLanguage": "", "disabled": true},
       "title": "L10N 空选择与恢复",
       "platforms": [
         "ohos",
@@ -18464,11 +19445,11 @@
       "steps": [
         {
           "action": "以双语言、默认 en/回退 zh-Hans 为初态，取消全部实际目标语言并回读。",
-          "expected": "map 中实际候选逐项 value=false；默认 en/回退 zh-Hans 保持，两个下拉不因空选择禁用；不要求“无目标语言”说明。"
+          "expected": "map 中实际候选逐项 value=false。PinK 3.app 0.0.2.1 清空默认及回退语言，并禁用两个下拉。"
         },
         {
           "action": "重新选择 zh-Hans/en，并明确设置默认 en、回退 zh-Hans。",
-          "expected": "候选列表不是目标集合过滤结果；目标勾选和默认/回退恢复正确。"
+          "expected": "恢复目标集合后，核对默认与回退语言以及控件恢复。"
         }
       ],
       "checkpoints": [
@@ -20490,7 +21471,7 @@
       "steps": [
         {
           "action": "仅选 zh-Hans，并显式选择默认/回退 zh-Hans 后回读。",
-          "expected": "其他候选 value=false；默认/回退均 zh-Hans，但下拉仍可列出 en 等可用语言。"
+          "expected": "其他候选 value=false，默认与回退均为 zh-Hans。"
         },
         {
           "action": "直接构建并核对本次任务。",
@@ -20780,6 +21761,7 @@
     },
     {
       "id": "conditional.l10n.empty-build",
+      "localizationAfterSelection": {"defaultLanguage": "", "fallbackLanguage": "", "disabled": true},
       "title": "L10N 全取消的构建前规则（不提交）",
       "platforms": [
         "ohos",
@@ -20816,15 +21798,15 @@
       "steps": [
         {
           "action": "检查全 false map 和取消后的表单值，再恢复双语言基准。",
-          "expected": "默认/回退仍可编辑且保留旧值；本场景不提交。"
+          "expected": "默认与回退值为空且控件禁用，本场景不提交。"
         },
         {
           "action": "对照随包钩子区分提交配置与内部语言解析规则。",
-          "expected": "已启用项目仍进入 L10N；不在选中集合的默认/回退内部回退到开发语言。显式 false 的开发语言键不会由补齐逻辑重新加入；不能以此推断产物或任务已成功。"
+          "expected": "PinK 3.app 0.0.2.1 的构建钩子对明确提供且无勾选项的 map 关闭本地化。省略 map 时可初始化开发语言。此用例仅核对可见的配置行为。"
         }
       ],
       "checkpoints": [
-        "原“空目标跳过本地化”预期撤销；空对象与逐项 false 不能混同。",
+        "当前打包版的构建钩子将空对象和逐项 false 都视为显式空目标，省略 map 是不同输入。",
         "仅保留源码规则和恢复检查，不新增空目标构建义务；今后如要实际提交，单独确认该分支验收目标。"
       ],
       "endpoint": "源码规则与 UI 回读，不提交空目标任务",
@@ -21534,6 +22516,12 @@
       "fieldKeys": [],
       "coverageState": "pending",
       "pendingQuestion": "仅待材料绑定：匹配 PEM/keystore 与凭据。Android/Google 空项提示已明确；AGC 不套用相同提示；错误口令真实性不在本轮 UI 终点验证。",
+      "missingFieldPromptByPlatform": {
+        "android": "present",
+        "google-play": "present",
+        "huawei-agc": "none",
+        "vivo-mini-game": "present"
+      },
       "fieldKeysByPlatform": {
         "android": [
           "packages.android.useDebugKeystore",
@@ -21626,6 +22614,12 @@
       "fieldKeys": [],
       "coverageState": "pending",
       "pendingQuestion": "仅待本机候选绑定：A0/A1 与 ABI 实际可用列表；API 数字提交映射已明确，AGC 36→35 不是已确认的正常转换。",
+      "candidateChoiceFieldsByPlatform": {
+        "android": ["packages.android.apiLevel", "packages.android.appABIs"],
+        "google-play": ["packages.google-play.apiLevel", "packages.google-play.appABIs"],
+        "huawei-agc": ["packages.huawei-agc.apiLevel"],
+        "ohos": []
+      },
       "fieldKeysByPlatform": {
         "android": ["packages.android.apiLevel", "packages.android.appABIs"],
         "google-play": [
@@ -21699,6 +22693,28 @@
   "reviewItems": [],
   "schemaVersion": 1,
   "fieldTypes": {
+    "packages.ios.executableName": { "kind": "string" },
+    "packages.ios.packageName": { "kind": "string" },
+    "packages.mac.executableName": { "kind": "string" },
+    "packages.mac.packageName": { "kind": "string" },
+    "packages.ios.renderBackEnd.metal": {"kind": "boolean"},
+    "packages.ios.targetVersion": {"kind": "string"},
+    "packages.ios.skipUpdateXcodeProject": {"kind": "boolean"},
+    "packages.ios.osTarget.simulator": {"kind": "boolean"},
+    "packages.ios.osTarget.iphoneos": {"kind": "boolean"},
+    "packages.ios.orientation.portrait": {"kind": "boolean"},
+    "packages.ios.orientation.upsideDown": {"kind": "boolean"},
+    "packages.ios.orientation.landscapeLeft": {"kind": "boolean"},
+    "packages.ios.orientation.landscapeRight": {"kind": "boolean"},
+    "packages.mac.renderBackEnd.metal": {"kind": "boolean"},
+    "packages.mac.targetVersion": {"kind": "string"},
+    "packages.mac.skipUpdateXcodeProject": {"kind": "boolean"},
+    "packages.mac.supportM1": {"kind": "boolean"},
+    "packages.mac.JobSystem": {"kind": "string"},
+    "packages.mac.encrypted": {"kind": "boolean"},
+    "packages.mac.compressZip": {"kind": "boolean"},
+    "packages.ios.developerTeam": {"kind": "string"},
+    "packages.mac.xxteaKey": {"kind": "string", "sensitive": true},
     "binGroupConfig.enable": {
       "kind": "boolean"
     },

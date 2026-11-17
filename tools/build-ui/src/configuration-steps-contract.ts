@@ -12,7 +12,7 @@ import { configurationFamilies } from "./configuration-operations.js";
 import { platformCatalog } from "./platform-catalog.js";
 import { contentHash, valueHash } from "./plan-integrity.js";
 import { validateConfigurationTargets, type ConfigurationTarget } from "./configuration-targets.js";
-import { selectedStepCases, scheduledStepCases } from "./step-preflight.js";
+import { selectedStepCases, scheduledStepCases, type StepPreflightCase } from "./step-preflight.js";
 import { loadStepInputs, type StepInputs, type StepInputOptions } from "./step-inputs.js";
 import { stepObservationFields } from "./configuration-step-values.js";
 import { buildStepScheduling, buildStepGroups } from "./build-step-scheduling.js";
@@ -26,7 +26,7 @@ export type ConfigurationStep = { id: string } & (
       op: "assert";
       check: "prompt";
       field: string;
-      expected: { kind: "none" | "contains"; text?: string };
+      expected: { kind: "none" | "present" | "contains"; text?: string };
     }
   | {
       op: "assert";
@@ -129,7 +129,7 @@ function validateConfigurationStepsV1(
     if (caseIds.has(caseId)) fail(path, "caseId 重复");
     caseIds.add(caseId);
     const target = targets.find((p) => p.id === c.platform);
-    if (!platformCatalog.some((p) => p.id === c.platform) && !target)
+    if (!target && !platformCatalog.some((p) => p.id === c.platform))
       fail(path, "平台尚无现有适配或标准目标描述");
     const fieldTypes: Record<string, FieldType> = {
       ...supportedFieldTypes,
@@ -224,7 +224,7 @@ function validateConfigurationStepsV1(
                     (key === "packages.google-play.customIcon" &&
                       ["default", "custom"].includes(String(step.value))))
                 )
-              : !Object.hasOwn(target?.fields ?? {}, key)
+              : !Object.hasOwn(target?.fields ?? {}, key) && !(references && key === "bundleConfigs")
           )
             fail(at, "该字段需要尚未接入步骤格式的专用操作");
           literal(key, step.value, `${at}.value`);
@@ -262,13 +262,13 @@ function validateConfigurationStepsV1(
             if (step.check === "prompt") {
               keys(expected, ["kind", "text"], at);
               if (
-                expected.kind === "none"
+                (expected.kind === "none" || expected.kind === "present")
                   ? expected.text !== undefined
                   : expected.kind !== "contains" ||
                     typeof expected.text !== "string" ||
                     !expected.text.trim()
               )
-                fail(at, "提示预期需要 none 或 contains 加非空 text");
+                fail(at, "提示预期需要 none、present 或 contains 加非空 text");
             } else {
               keys(expected, ["visible", "disabled"], at);
               if (expected.visible === false)
@@ -321,7 +321,10 @@ export async function loadConfigurationSteps(
   };
 }
 
-export function configurationStepsPlan(loaded: LoadedConfigurationSteps) {
+export function configurationStepsPlan(
+  loaded: LoadedConfigurationSteps,
+  preflight: StepPreflightCase[] = selectedStepCases(loaded),
+) {
   const emptyCatalog =
     loaded.document.schemaVersion === 2 &&
     loaded.document.cases.length === 0 &&
@@ -341,7 +344,6 @@ export function configurationStepsPlan(loaded: LoadedConfigurationSteps) {
     throw new Error("已加载用例被修改，请重新加载文件");
   if (loaded.inputs && loaded.inputs.preview.documentSha256 !== loaded.documentSha256)
     throw new Error("材料/场景绑定不属于当前步骤文件，请重新加载");
-  const preflight = selectedStepCases(loaded);
   const readyIds = new Set(preflight.filter((c) => c.status === "ready").map((c) => c.caseId));
   const execution: { willSubmit: boolean } & Partial<
     typeof buildStepScheduling & {
@@ -374,7 +376,18 @@ export function configurationStepsPlan(loaded: LoadedConfigurationSteps) {
     preflight,
     sourceSha256: loaded.sourceSha256,
     documentSha256: loaded.documentSha256,
-    ...(loaded.catalog ? { catalog: structuredClone(loaded.catalog) } : {}),
+    ...(loaded.catalog
+      ? {
+          catalog: {
+            ...structuredClone(loaded.catalog),
+            cases: loaded.catalog.cases.map((entry, index) => ({
+              ...entry,
+              status: preflight[index].status,
+              gaps: preflight[index].gaps,
+            })),
+          },
+        }
+      : {}),
     ...(loaded.inputs ? { inputs: loaded.inputs.preview } : {}),
     targets: document.targets ?? [],
     cases:

@@ -28,11 +28,11 @@ const path = (name: string) =>
   fileURLToPath(new URL(`../fixtures/configuration-steps/${name}.json`, import.meta.url));
 const base = JSON.parse(await readFile(path("build-v2-basic"), "utf8")) as BuildStepsDocument;
 function loaded(document: BuildStepsDocument): LoadedConfigurationSteps {
-  validateConfigurationSteps(document);
+  const normalized = validateConfigurationSteps(document);
   return {
     path: "offline",
-    document,
-    documentSha256: valueHash(document),
+    document: normalized,
+    documentSha256: valueHash(normalized),
     sourceSha256: valueHash(document),
   };
 }
@@ -47,9 +47,15 @@ function fixture(
     | "ambiguous"
     | "restore-failure"
     | "lost-task" = "normal",
+  platform = "web-mobile",
 ) {
   const initial: Record<string, CaseValue> = {
     name: "Original",
+    buildPath: "project://build",
+    outputName: "mobile",
+    startScene: "scene-uuid",
+    scenes: ["scene-uuid"],
+    debug: false,
     "packages.web-mobile.orientation": "auto",
     "packages.web-mobile.embedWebDebugger": false,
   };
@@ -103,7 +109,7 @@ function fixture(
       if (mode === "lost-task") return undefined;
       const task = tasks.find((t) => t.id === id);
       return task && mode === "terminal-mismatch" && clicks === 1
-        ? { ...task, caseOptions: { ...task.caseOptions, name: "Changed at terminal" } }
+        ? { ...task, caseOptions: { ...task.caseOptions, name: "Changed at terminal", "settings.probe": "Changed at terminal" } }
         : task;
     },
     assertHealthy: () => {},
@@ -126,21 +132,27 @@ function fixture(
         fields: {},
       },
       values: Object.fromEntries(fields.map((k) => [k, values[k]])),
+      sceneCandidates: [{ uuid: "scene-uuid", path: "db://assets/scene.scene" }],
     }),
-    click: async (_operations, verify) => {
+    click: async (_operations, verify, onDispatch) => {
       await verify();
       clicks++;
       events.push("click");
       const at = Date.now();
+      onDispatch(at);
       const task: Task = {
         id: `task-${clicks}`,
-        platform: "web-mobile",
+        platform,
         outputName: "mobile",
         createdAt: at,
         progress: 1,
         state: mode === "terminal-failure" && clicks === 1 ? "failure" : "success",
         message: mode === "terminal-failure" ? "fixture compile failed" : undefined,
-        caseOptions: structuredClone(values),
+        caseOptions: {
+          ...structuredClone(values),
+          scenes: [{ uuid: "scene-uuid" }],
+          "settings.probe": values.qaVersion,
+        },
       };
       if (mode === "queued-mismatch" && clicks === 1) task.caseOptions!.name = "Wrong task name";
       tasks.push(task);
@@ -155,6 +167,7 @@ function fixture(
     },
   };
   return {
+    port,
     values,
     initial,
     events,
@@ -185,6 +198,45 @@ function fixture(
     },
   };
 }
+
+test("a declared team selector picks the unique candidate or fills custom and restores both modes", async () => {
+  const input = await loadConfigurationSteps(path("ios-team-config"));
+  const choice = "teamChoice";
+  const field = "packages.ios.developerTeam";
+  for (const teams of [[], ["team-a"], ["team-a", "team-b"]]) {
+    const f = fixture("normal", "ios");
+    f.port.ready = async () => {};
+    f.values[choice] = "custom";
+    f.values[field] = "original";
+    const originalInspect = f.port.inspect;
+    f.port.inspect = async (key) =>
+      key === field && f.values[choice] !== "custom" ? null : originalInspect(key);
+    f.port.fieldFamilies = () => [{ parent: choice, enabled: "custom", children: [field] }];
+    f.port.candidates = async () => ({
+      target: {
+        scopeReady: true, scopeComplete: true, matchCount: 1, presence: "present",
+        visible: true, readable: true, writable: true, control: "enum",
+      },
+      complete: true,
+      items: [...teams, "custom"].map((value) => ({ value, label: value, disabled: false })),
+    });
+    f.port.selectCandidate = async (key, match) => {
+      assert.equal(match.by, "value");
+      const changed = f.values[key] !== match.value;
+      await f.port.set(key, match.value);
+      return { changed, selected: { value: match.value, label: String(match.value) } };
+    };
+    const result = await runConfigurationSteps(input, f.env);
+    assert.equal(result.cases[0].outcome, teams.length <= 1 ? "passed" : "blocked", result.cases[0].failure?.reason);
+    const select = result.cases[0].steps.find((step) => step.stepId === "select-team")!;
+    if (teams.length <= 1)
+      assert.equal((select.output as { selection: string }).selection, teams.length ? "candidate" : "custom");
+    if (teams.length === 2) assert.ok(!f.events.some((event) => event.startsWith("set:")));
+    assert.equal(f.values[choice], "custom");
+    assert.equal(f.values[field], "original");
+    assert.equal(f.clicks(), 0);
+  }
+});
 
 test("runtime capability refusal closes the owned page before continuing, without writes or submission", async () => {
   const document = structuredClone(base);
@@ -224,10 +276,13 @@ test("runtime capability refusal closes the owned page before continuing, withou
 test("v2 JSON changes lifecycle and configuration order; real shared operations submit, collect and restore", async () => {
   const a = fixture(),
     b = fixture();
-  const ra = await runConfigurationSteps(
-    await loadConfigurationSteps(path("build-v2-basic")),
-    a.env,
-  );
+  const legacy = await loadConfigurationSteps(path("build-v2-basic"));
+  assert.equal(legacy.document.schemaVersion, 2);
+  const submit = legacy.document.cases[0].steps.find((step) => step.op === "build.submit");
+  assert.deepEqual(submit?.verification?.capturedParameters?.startScene, { comparison: "scene-identity" });
+  assert.equal(legacy.documentSha256, valueHash(legacy.document));
+  assert.notEqual(legacy.sourceSha256, legacy.documentSha256);
+  const ra = await runConfigurationSteps(legacy, a.env);
   const rb = await runConfigurationSteps(
     await loadConfigurationSteps(path("build-v2-edited")),
     b.env,
@@ -250,6 +305,92 @@ test("v2 JSON changes lifecycle and configuration order; real shared operations 
   ]);
   assert.equal(rb.cases[0].restoration, "passed");
   assert.equal(rb.cases[0].tasks?.[0].taskId, "task-1");
+});
+
+test("an authored platform can submit, observe failure, and opt into task parameter checks", async () => {
+  const platform = "qa-new-platform";
+  const doc: BuildStepsDocument = {
+    kind: "pink-configuration-steps",
+    schemaVersion: 2,
+    targets: [{
+      id: platform,
+      label: "New Platform",
+      configurationTitle: "New Config",
+      fields: { qaVersion: { kind: "string", control: "text" } },
+    }],
+    cases: [{
+      caseId: "qa.new",
+      platform,
+      steps: [
+        { id: "page", op: "config.open" },
+        { id: "original", op: "record", page: "page", fields: ["qaVersion"] },
+        { id: "set", op: "set", page: "page", field: "qaVersion", value: "1.0" },
+        { id: "snapshot", op: "read", page: "page", scope: "build", fields: ["qaVersion"] },
+        { id: "check", op: "assert", check: "values", snapshot: "snapshot", values: { qaVersion: "1.0" } },
+        { id: "submit", op: "build.submit", page: "page", snapshot: "snapshot", verification: {} },
+        { id: "wait", op: "build.wait", task: "submit" },
+      ],
+      finally: [
+        { id: "cleanup", op: "config.open" },
+        { id: "restore", op: "restore", page: "cleanup", record: "original" },
+        { id: "close", op: "config.close", page: "cleanup" },
+      ],
+    }],
+  };
+  for (const variant of ["observe", "expect-failure", "parameter-mismatch", "unexpected-success", "mapped-terminal-match", "mapped-terminal-mismatch"] as const) {
+    const input = structuredClone(doc);
+    const c = input.cases[0];
+    const submit = c.steps.find((step) => step.op === "build.submit")!;
+    assert.equal(submit.op, "build.submit");
+    if (variant === "parameter-mismatch") submit.verification = { parameters: { qaVersion: "name" } };
+    const mappedTerminal = variant === "mapped-terminal-match" || variant === "mapped-terminal-mismatch";
+    if (variant === "expect-failure" || mappedTerminal)
+      submit.verification = { parameters: { qaVersion: "settings.probe" } };
+    if (variant === "expect-failure" || variant === "unexpected-success")
+      c.steps.push({
+        id: "result", op: "assert", check: "build-result",
+        task: "submit", result: "wait", expected: { state: "failure" },
+      });
+    if (mappedTerminal)
+      c.steps.push({
+        id: "result", op: "assert", check: "build-result",
+        task: "submit", result: "wait", expected: { state: "success", parameters: true },
+      });
+    const f = fixture(variant === "mapped-terminal-mismatch" ? "terminal-mismatch" :
+      variant === "unexpected-success" || mappedTerminal ? "normal" : "terminal-failure", platform);
+    f.values.qaVersion = "original";
+    const result = await runConfigurationSteps(loaded(input), f.env);
+    assert.equal(result.outcome, ["parameter-mismatch", "unexpected-success", "mapped-terminal-mismatch"].includes(variant) ? "failed" : "passed");
+    if (variant === "mapped-terminal-mismatch")
+      assert.match(result.cases[0].failure?.reason ?? "", /终态任务参数与配置回读不一致/);
+    assert.equal(result.cases[0].tasks?.[0].taskId, "task-1");
+    assert.equal(result.cases[0].tasks?.[0].collected, true);
+    assert.equal(result.cases[0].tasks?.[0].state, variant === "unexpected-success" || mappedTerminal ? "success" : "failure");
+    assert.equal(result.cases[0].restoration, "passed");
+    assert.equal(f.values.qaVersion, "original");
+    assert.equal(f.clicks(), 1);
+  }
+});
+
+test("explicit build verification checks terminal parameters and the success card independently", async () => {
+  const doc = structuredClone(base);
+  const steps = doc.cases[0].steps;
+  const submit = steps.find((step) => step.op === "build.submit")!;
+  const result = steps.find((step) => step.op === "assert" && step.check === "build-result")!;
+  assert.equal(submit.op, "build.submit");
+  assert.ok(result.op === "assert" && result.check === "build-result");
+  submit.verification = { capturedParameters: { name: {} }, noNextStages: true };
+  result.expected = { state: "success", parameters: true, successCard: true };
+
+  for (const mode of ["normal", "queued-mismatch", "terminal-mismatch"] as const) {
+    const f = fixture(mode);
+    const report = await runConfigurationSteps(loaded(doc), f.env);
+    assert.equal(report.outcome, mode === "normal" ? "passed" : "failed");
+    assert.equal(report.cases[0].tasks?.[0].collected, true);
+    assert.equal(report.cases[0].restoration, "passed");
+    assert.equal(f.events.includes("card:task-1"), mode === "normal");
+    assert.equal(f.clicks(), 1);
+  }
 });
 
 test("v2 without record/restore retains build settings without reopening after collection", async () => {
@@ -291,8 +432,8 @@ test("progress observes running tasks and percentages before the case settles, t
     lines: string[] = [];
   const output = createProgressOutput((line) => lines.push(line));
   const click = f.env.build.click;
-  f.env.build.click = async (operations, verify) => {
-    const at = await click(operations, verify);
+  f.env.build.click = async (operations, verify, onDispatch) => {
+    const at = await click(operations, verify, onDispatch);
     f.tasks[0].state = "processing";
     f.tasks[0].progress = 0.2;
     return at;
@@ -491,6 +632,39 @@ test("restoration failure stops after terminal task and keeps cleanup failure ev
   );
 });
 
+test("a blocked button never records a dispatch and later cases can submit", async () => {
+  const doc = structuredClone(base);
+  doc.cases[0].onFailure = "continue";
+  doc.cases.push({ ...structuredClone(doc.cases[0]), caseId: "after-obstruction" });
+  const f = fixture();
+  const click = f.env.build.click;
+  let checked = false;
+  f.env.build.click = async (operations, verify, onDispatch) => {
+    if (!checked) {
+      checked = true;
+      throw new ConfigurationOperationError(
+        "precondition",
+        "构建按钮被工作台遮挡，未发出点击",
+        "blocked",
+      );
+    }
+    return click(operations, verify, onDispatch);
+  };
+  const result = await runConfigurationSteps(loaded(doc), f.env);
+  assert.deepEqual(
+    result.cases.map((c) => c.outcome),
+    ["blocked", "passed"],
+  );
+  assert.equal(result.cases[0].restoration, "passed");
+  assert.deepEqual(
+    result.cases[0].tasks?.map((task) => [task.attempted, task.taskId]),
+    [[false, undefined]],
+  );
+  assert.equal(f.clicks(), 1);
+  assert.equal(f.tasks.length, 1);
+  assert.ok("taskMayStillBeRunning" in result && !result.taskMayStillBeRunning);
+});
+
 test("shared submission handles no-task and uncertain delivery with one click; wait distinguishes timeout phases", async () => {
   for (const uncertain of [false, true]) {
     let clicks = 0;
@@ -501,7 +675,8 @@ test("shared submission handles no-task and uncertain delivery with one click; w
         platform: "web-mobile",
         outputName: "out",
         verify: async () => {},
-        click: async () => {
+        click: async (onDispatch) => {
+          onDispatch(Date.now());
           clicks++;
           if (uncertain) throw new Error("delivery unknown");
           return Date.now();
@@ -565,8 +740,8 @@ for (const phase of ["configuration", "owned-task", "restore-failure"] as const)
     doc.cases.push({ ...structuredClone(doc.cases[0]), caseId: "must-not-run" });
     if (phase === "owned-task") {
       const click = f.env.build.click;
-      f.env.build.click = async (operations, verify) => {
-        const at = await click(operations, verify);
+      f.env.build.click = async (operations, verify, onDispatch) => {
+        const at = await click(operations, verify, onDispatch);
         f.tasks[0].state = "processing";
         setTimeout(() => {
           f.tasks[0].state = "success";

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { contentHash, valueHash } from "./plan-integrity.js";
 
-export const executorCapabilityVersion = "5";
+export const executorCapabilityVersion = "6";
 
 export interface ExecutorIdentity {
   kind: "pink-build-executor-identity";
@@ -17,7 +17,7 @@ async function readIdentity(): Promise<ExecutorIdentity> {
   const directory = dirname(fileURLToPath(import.meta.url));
   const files: ExecutorIdentity["files"] = await Promise.all(
     (await readdir(directory))
-      .filter((name) => name.endsWith(".js") && !name.endsWith(".test.js"))
+      .filter((name) => (name.endsWith(".js") && !name.endsWith(".test.js")) || name === "platform-names.json")
       .sort()
       .map(async (name) => [name, contentHash(await readFile(join(directory, name)))]),
   );

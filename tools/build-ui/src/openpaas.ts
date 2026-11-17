@@ -1,3 +1,5 @@
+import { platformEntry } from "./platform-catalog.js";
+import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import assert from "node:assert/strict";
 import type { Builder } from "./builder.js";
 import type { FormView } from "./configuration-page.js";
@@ -45,7 +47,8 @@ export function readOpenpaasPage(document: Document) {
 
 type Check = (caseId: string, action: () => Promise<unknown>) => Promise<void>;
 const versionKey = "packages.openpaas.versionName";
-const platformLabel = "3000+ 平台";
+const platform = platformEntry("openpaas");
+const cardNames = platformCardNames(platform);
 
 function version(view: FormView): string {
   const field = view.fields.find((field) => field.key === versionKey);
@@ -63,12 +66,12 @@ function versionErrors(view: FormView) {
 
 /** Ordinary build preparation reuses the selected existing game; no persistence/negative checks. */
 export async function prepareOpenpaasBuild(builder: Builder, initialView?: FormView) {
-  const view = initialView ?? (await builder.openConfigurationPage(platformLabel));
+  const view = initialView ?? (await builder.openConfigurationPage(cardNames));
   return assertOpenpaasBuildReady(view, await builder.openpaasPage());
 }
 
 export function assertOpenpaasBuildReady(view: FormView, games: OpenpaasPageState) {
-  assert.equal(view.title, "openpaas小游戏", "OpenPaaS配置页身份不一致");
+  assert.ok(platformConfigurationTitles(platform).includes(view.title), "OpenPaaS配置页身份不一致");
   const versionName = version(view);
   assert.ok(versionName.trim(), "OpenPaaS游戏版本名必填");
   assert.ok(games.ids.includes(games.id), "请先在配置页选定已有游戏；工具不新建游戏或替换已选游戏");
@@ -180,7 +183,7 @@ export async function checkOpenpaasConfiguration(
       versionEdited = true;
       await builder.setSpecialField({ key: versionKey, type: "string", expected: "" });
       await builder.closeConfiguration();
-      const empty = await builder.openConfigurationPage(platformLabel);
+      const empty = await builder.openConfigurationPage(cardNames);
       assert.equal(version(empty), "", "版本名清空后回读不一致");
       const errors = versionErrors(empty);
       assert.ok(
@@ -204,7 +207,7 @@ export async function checkOpenpaasConfiguration(
         });
         if (gameEdited && originalGame) await builder.selectOpenpaasGame(originalGame);
         await builder.closeConfiguration();
-        const final = await builder.openConfigurationPage(platformLabel);
+        const final = await builder.openConfigurationPage(cardNames);
         assert.equal(version(final), originalVersion, "原版本名恢复后回读不一致");
         assert.equal(versionErrors(final).length, 0, "恢复有效版本名后仍有必填提示");
         const readback = await builder.openpaasPage();

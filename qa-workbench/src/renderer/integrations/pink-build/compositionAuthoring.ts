@@ -151,8 +151,6 @@ export function compositionAuthoring(
       { ...capabilities, composition: description },
       doc as unknown as Obj,
     );
-  const platformReferences = (doc: CaseComposition) =>
-    platformOptions(doc).map((option) => option.value);
   const fragmentTitle = (id: string, doc: CaseComposition) =>
     templates.find((t) =>
       t.definition.fragments.some(
@@ -363,9 +361,9 @@ export function compositionAuthoring(
                 additionalProperties: false,
                 properties: { platform: platformParameter.schema },
               },
-              initial: { platform: platformReferences(doc)[0] || "" },
+              initial: { platform: platformOptions(doc)[0]?.value || "" },
               labels: nativeLabels,
-              references: { "platform-description": platformReferences(doc) },
+              references: { "platform-description": platformOptions(doc) },
               help: "选择或输入测试对象，再按顺序添加工具操作和收尾。可使用当前用例声明的新对象。",
             },
           ]
@@ -749,7 +747,7 @@ export function compositionAuthoring(
                 ...targetHint.schema,
                 "x-reference": "platform-description",
               },
-              references: { "platform-description": platformReferences(doc) },
+              references: { "platform-description": platformOptions(doc) },
               help: targetField.help,
             };
           result.fields = [
@@ -920,6 +918,7 @@ export function compositionAuthoring(
           result.fields = [
             ...new Set([
               ...(schema?.required || []),
+              ...(node.operationId === "read" && properties.scope ? ["scope"] : []),
               ...Object.keys(node.inputs),
             ]),
           ].map((name): EditField => {
@@ -1007,6 +1006,18 @@ export function compositionAuthoring(
                 control: "readonly",
                 display: "由片段参数或前序输出提供",
                 help: "请在外层实例调整参数，引用关系保持工具模板定义。",
+              };
+            if (node.operationId === "read" && name === "scope" && properties.scope)
+              return {
+                key: key("read-purpose", name),
+                label: "回读用途",
+                value: value === "build" ? "build" : "configuration",
+                control: "select",
+                options: [
+                  { value: "configuration", label: "配置核验" },
+                  { value: "build", label: "构建快照" },
+                ],
+                help: "构建快照可以作为提交构建的前序输出。",
               };
             return {
               key: key("input", name),
@@ -1381,6 +1392,10 @@ export function compositionAuthoring(
             else n[kind]![name] = command.value;
           } else if (kind === "binding" && n.kind === "action") {
             n.inputs[name] = JSON.parse(String(command.value));
+          } else if (kind === "read-purpose" && n.kind === "action" && n.operationId === "read") {
+            if (command.value === "build") n.inputs.scope = "build";
+            else if (command.value === "configuration") delete n.inputs.scope;
+            else throw new Error("请选择有效的回读用途。");
           } else if (kind === "input" && n.kind === "action") {
             n.inputs[name] = command.value;
           } else if (
@@ -1442,7 +1457,7 @@ export function compositionAuthoring(
             CompositionActionNode,
             { kind: "action" }
           >["operationId"],
-          inputs: choice.check ? { check: choice.check } : {},
+          inputs: choice.check ? { check: choice.check } : choice.op === "build.submit" ? { verification: {} } : {},
         };
         (section.flow[section.phase] ||= []).push(action);
         const path = [...section.path, action.id];

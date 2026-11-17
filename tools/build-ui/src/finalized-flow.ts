@@ -422,8 +422,8 @@ async function runScenarioBefore(
   if (c.scenario.startsWith("conditional.l10n.")) {
     if (c.scenario === "conditional.l10n.gate")
       throw new CasePrerequisiteError(
-        "ui-adapter",
-        "项目启用/停用属于构建页之外的 L10N 入口；该转换操作尚未适配，不能以现有启用状态冒充变化通过",
+        "not-applicable",
+        "旧版目录中的 L10N 项目启用已移出构建用例，归启动配置与构建联合验收",
       );
     for (const name of ["targetLanguageMap", "defaultLanguage", "fallbackLanguage"]) {
       const control = await form.inspect(prefix + name);

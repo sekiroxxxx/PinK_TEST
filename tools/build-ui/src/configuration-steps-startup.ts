@@ -1,9 +1,10 @@
+import { selectedStepCases } from "./step-preflight.js";
 import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { readFile, realpath, stat, mkdir, writeFile } from "node:fs/promises";
 import { type ExecutionStop, checkExecutionStop } from "./execution-stop.js";
 import { ConfigurationRunSession } from "./configuration-run-session.js";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Builder } from "./builder.js";
 import { BuilderConfiguration } from "./configuration-runtime.js";
@@ -13,14 +14,15 @@ import {
   type LoadedConfigurationSteps,
 } from "./configuration-steps-contract.js";
 import { runConfigurationSteps, type ConfigurationStepCaseResult } from "./configuration-steps.js";
-import { pinkExecutable } from "./offline-plan.js";
+import { resolvePinkInstallation } from "./pink-installation.js";
 import { sealPlan, valueHash, contentHash } from "./plan-integrity.js";
 import { startSession, findWindow, engineSelection } from "./session.js";
 import { assertWindowIdentity } from "./workspace-identity.js";
 import { type Options } from "./common.js";
 import { readForm, type FormView } from "./configuration-page.js";
 import { createResultCheckpoint, type CheckpointWriteError } from "./result-checkpoint.js";
-import { platformCatalog, platformEntry } from "./platform-catalog.js";
+import { platformEntry } from "./platform-catalog.js";
+import { platformCardNames } from "./platform-ui-names.js";
 import { catalogStepResults } from "./catalog-steps-loader.js";
 import { configurationErrorDetail } from "./configuration-diagnostics.js";
 import { buildRunProgress, createProgressOutput } from "./run-progress.js";
@@ -28,9 +30,48 @@ import { readBuilderHome, type BuilderTarget } from "./builder-checks.js";
 import { getExecutorIdentity, verifyExecutorIdentity } from "./executor-identity.js";
 import {
   discoverBuilderRoutes,
-  resolvePlatformRoute,
+  platformRouteScope,
   type DiscoveredBuilder,
 } from "./builder-routing.js";
+
+const appleTargets = new Set(["ios", "mac"]);
+
+function hostPreflight(loaded: LoadedConfigurationSteps) {
+  const host = process.platform;
+  const rows = selectedStepCases(loaded);
+  if (loaded.document.schemaVersion !== 2) return rows;
+  const windowsDialogCases = new Set(
+    loaded.document.cases
+      .filter((item) =>
+        [...item.steps, ...item.finally].some((step) => step.op === "input.cancel-file"),
+      )
+      .map((item) => item.caseId),
+  );
+  return rows.map((row) => {
+    const platform = row.platform ?? row.target?.representativePlatform;
+    const requiredHost =
+      platform && appleTargets.has(platform)
+        ? "darwin"
+        : platform === "windows"
+          ? "win32"
+          : undefined;
+    if (requiredHost && host !== requiredHost) {
+      const name = requiredHost === "darwin" ? "macOS" : "Windows";
+      return {
+        ...row,
+        status: "not-applicable" as const,
+        gaps: [{ kind: "host-os", reason: `目标 ${platform} 适用于 ${name} 宿主` }],
+      };
+    }
+    if (row.status === "ready" && host !== "win32" && windowsDialogCases.has(row.caseId))
+      return {
+        ...row,
+        status: "blocked" as const,
+        gaps: [{ kind: "host-operation", reason: "文件选择器取消操作目前仅适配 Windows 宿主" }],
+      };
+    return row;
+  });
+}
 
 export async function configurationStepsLaunchPlan(
   loaded: LoadedConfigurationSteps,
@@ -39,10 +80,12 @@ export async function configurationStepsLaunchPlan(
     project: string;
     port: number;
     configurationTimeoutMs: number;
+    timeoutMs?: number;
+    queueTimeoutMs?: number;
     resultsRoot: string;
   },
 ) {
-  const steps = configurationStepsPlan(loaded);
+  const steps = configurationStepsPlan(loaded, hostPreflight(loaded));
   const readyIds = new Set(
     steps.preflight.filter((c) => c.status === "ready").map((c) => c.caseId),
   );
@@ -52,36 +95,44 @@ export async function configurationStepsLaunchPlan(
   )
     throw new Error("v1 步骤启动一次仅操作一个平台；跨平台调度请使用 v2");
   if (
-    loaded.document.cases.some(
+    loaded.document.schemaVersion === 1 && loaded.document.cases.some(
       (c) =>
         readyIds.has(c.caseId) &&
-        !("target" in c && c.target?.kind === "builder") &&
-        !["web-desktop", "web-mobile"].includes(c.platform!) &&
-        !(
-          loaded.document.schemaVersion === 2 && platformCatalog.some((p) => p.id === c.platform)
-        ) &&
+        !["web-desktop", "web-mobile"].includes(c.platform) &&
         !loaded.document.targets?.some((target) => target.id === c.platform),
     )
   )
     throw new Error("步骤启动需要已适配平台或文件中声明的新标准平台");
+  const timeoutMs = input.timeoutMs ?? 600_000;
+  const queueTimeoutMs = input.queueTimeoutMs ?? 1_800_000;
   if (
     !Number.isInteger(input.port) ||
     input.port < 1024 ||
     input.port > 65535 ||
-    !Number.isFinite(input.configurationTimeoutMs) ||
-    input.configurationTimeoutMs < 1000
+    [input.configurationTimeoutMs, timeoutMs, queueTimeoutMs].some(
+      (value) => !Number.isFinite(value) || value < 1000,
+    )
   )
-    throw new Error("端口或配置超时无效");
-  const pink = await pinkExecutable(input.pink),
+    throw new Error("端口或配置、排队、构建超时无效");
+  const { executable: pink, productFile } = await resolvePinkInstallation(input.pink),
     project = await realpath(resolve(input.project));
   const projectPackage = JSON.parse(await readFile(join(project, "package.json"), "utf8"));
   if (!projectPackage || typeof projectPackage !== "object" || Array.isArray(projectPackage))
     throw new Error("工程缺少有效 package.json");
-  const productBytes = await readFile(join(dirname(pink), "resources/app/product.json"));
+  const productBytes = await readFile(productFile);
   const product = JSON.parse(productBytes.toString("utf8"));
   if (loaded.inputs?.preview.project && loaded.inputs.preview.project !== project)
     throw new Error("步骤场景与启动工程不一致，请重新加载步骤文件");
   if (!(await stat(project)).isDirectory()) throw new Error("工程路径不是目录");
+  const platforms = [...new Set(
+    loaded.document.cases.flatMap((c) => {
+      if (!readyIds.has(c.caseId)) return [];
+      const platform = "target" in c && c.target ? c.target.representativePlatform : c.platform;
+      return platform ? [platform] : [];
+    }),
+  )].map((id) =>
+    loaded.document.targets?.find((target) => target.id === id) ?? platformEntry(id),
+  );
   return sealPlan({
     kind: "pink-configuration-steps-launch-plan",
     schemaVersion: 1,
@@ -92,14 +143,18 @@ export async function configurationStepsLaunchPlan(
     startup: {
       pink,
       project,
+      hostPlatform: process.platform,
       port: input.port,
       configurationTimeoutMs: input.configurationTimeoutMs,
+      timeoutMs,
+      queueTimeoutMs,
       resultsRoot: resolve(input.resultsRoot),
       productSha256: contentHash(productBytes),
       version: product.pinkVersion as string | undefined,
       commit: product.commit as string | undefined,
     },
     steps,
+    platforms,
   });
 }
 type LaunchPlan = Awaited<ReturnType<typeof configurationStepsLaunchPlan>>;
@@ -159,14 +214,15 @@ export async function runConfigurationStepsFromStartup(
     plan.steps.preflight.filter((c) => c.status === "ready").map((c) => c.caseId),
   );
   const readyCases = loaded.document.cases.filter((c) => readyIds.has(c.caseId));
+  let executionPreflight = plan.steps.preflight;
   let buildRuntime: Awaited<ReturnType<typeof createStepBuildPort>> | undefined;
   const options: Options = {
     pink: plan.startup.pink,
     project: plan.startup.project,
     port: plan.startup.port,
     configurationTimeoutMs: plan.startup.configurationTimeoutMs,
-    timeoutMs: 600_000,
-    queueTimeoutMs: 1_800_000,
+    timeoutMs: plan.startup.timeoutMs,
+    queueTimeoutMs: plan.startup.queueTimeoutMs,
     resultsRoot: plan.startup.resultsRoot,
   };
   const directory = join(
@@ -177,6 +233,7 @@ export async function runConfigurationStepsFromStartup(
   await writeFile(join(directory, "plan.json"), JSON.stringify(plan, null, 2));
   let builder: Builder | undefined, session: ExecutionContext | undefined;
   let baseline: ReturnType<typeof formValues> | undefined;
+  let legacyConfiguration: BuilderConfiguration | undefined;
   const warnings: string[] = [];
   const protectedFiles = {
     tasks: join(options.project, "temp/pink-builder/tasks.json"),
@@ -204,20 +261,21 @@ export async function runConfigurationStepsFromStartup(
     executorFiles: plan.executor.files,
     planSha256: plan.integrity.sha256,
     project: options.project,
+    hostPlatform: plan.startup.hostPlatform,
     pink: { path: options.pink, version: plan.startup.version, commit: plan.startup.commit },
     configuredEngine,
     evidenceKind: "runtime",
     buildSubmitted: false,
     buildAttempted: false,
     preflight: plan.steps.preflight,
-    ...(loaded.catalog ? { catalog: loaded.catalog } : {}),
+    ...(plan.steps.catalog ? { catalog: plan.steps.catalog } : {}),
     startedAt: new Date().toISOString(),
     outcome: "incomplete",
     lifecycle: "running",
     phase: "preflight",
     processes: { workerPid: process.pid, supervisorPid: process.ppid },
     warnings,
-    cases: catalogStepResults(loaded, []),
+    cases: catalogStepResults(loaded, [], plan.steps.preflight),
   };
   const checkpointWarning = (error: CheckpointWriteError) => {
     if (!warnings.includes("运行检查点写出失败")) warnings.push("运行检查点写出失败");
@@ -232,7 +290,7 @@ export async function runConfigurationStepsFromStartup(
   const outputProgress = createProgressOutput();
   let sequence = 0;
   const publish = async (render = false) => {
-    const progress = buildRunProgress(loaded, data, ++sequence);
+    const progress = buildRunProgress(loaded, data, ++sequence, executionPreflight);
     data.progress = progress;
     await checkpoint.publish(data, render);
     outputProgress(progress);
@@ -274,8 +332,12 @@ export async function runConfigurationStepsFromStartup(
       assertWindowIdentity(page, options.project, options.pink),
     );
     run.ownContext(session);
-    const descriptor = (platform: string) =>
-      loaded.document.targets?.find((p) => p.id === platform) ?? platformEntry(platform);
+    const platformDefinitions = new Map(plan.platforms.map((definition) => [definition.id, definition]));
+    const descriptor = (platform: string) => {
+      const definition = platformDefinitions.get(platform);
+      if (!definition) throw new Error(`计划缺少平台定义：${platform}`);
+      return definition;
+    };
     data.phase = "connecting";
     await publish();
     const observations = new Map<string, unknown>();
@@ -285,6 +347,7 @@ export async function runConfigurationStepsFromStartup(
       session,
       run.workSignal,
       options.configurationTimeoutMs,
+      plan.platforms,
       async (binding) => {
         builder = binding.builder;
         run.ownBuilder(binding.entry.key, binding.builder);
@@ -294,26 +357,19 @@ export async function runConfigurationStepsFromStartup(
       },
       run.cleanupSignal,
     );
-    const routes = new Map<string, ReturnType<typeof resolvePlatformRoute>>();
+    const routes = new Map<string, ReturnType<typeof discovery.resolve>>();
     const probeScopes = new Map<string, DiscoveredBuilder>();
     const unsupported = new Map<string, ConfigurationOperationError>();
-    const selectedPlatforms = [
-      ...new Set(
-        readyCases.flatMap((c) =>
-          "target" in c && c.target
-            ? [c.target.representativePlatform]
-            : c.platform
-              ? [c.platform]
-              : [],
-        ),
-      ),
-    ];
-    for (const platform of selectedPlatforms) {
+    for (const definition of plan.platforms) {
+      const platform = definition.id;
       try {
-        routes.set(platform, resolvePlatformRoute(discovery.bindings, descriptor(platform)));
+        routes.set(platform, discovery.resolve(definition));
       } catch (error) {
         if (!(error instanceof ConfigurationOperationError) || error.disposition !== "blocked")
           throw error;
+        unsupported.set(platform, error);
+        // An incomplete entry cannot prove that a platform is absent.
+        if (error.diagnostic?.phase !== "runtime-capability") continue;
         const target = loaded.document.targets?.find((target) => target.id === platform);
         const platformCases = readyCases.filter((c) => c.platform === platform);
         const onlyProbe =
@@ -324,7 +380,7 @@ export async function runConfigurationStepsFromStartup(
         const readyLabels = target?.homeScope?.readyLabels;
         const scopes =
           onlyProbe && readyLabels?.length
-            ? discovery.bindings.filter(
+            ? platformRouteScope(discovery.bindings, target?.categoryId).filter(
                 (binding) =>
                   binding.home.complete &&
                   readyLabels.every(
@@ -333,21 +389,46 @@ export async function runConfigurationStepsFromStartup(
                   ),
               )
             : [];
-        if (scopes.length === 1) {
-          probeScopes.set(platform, scopes[0]);
-          continue;
-        }
-        unsupported.set(platform, error);
+        if (scopes.length === 1) probeScopes.set(platform, scopes[0]);
       }
     }
-    data.runtimeCapabilities = [...selectedPlatforms].map((platform) => ({
-      platform,
-      kind: "execution-support",
-      status: unsupported.has(platform) ? "blocked" : "ready",
-      ...(unsupported.has(platform)
-        ? { reason: unsupported.get(platform)!.message }
-        : { entry: (routes.get(platform)?.binding ?? probeScopes.get(platform))!.entry }),
-    }));
+    data.runtimeCapabilities = plan.platforms.map(({ id: platform }) => {
+      const binding = routes.get(platform)?.binding ?? probeScopes.get(platform);
+      const error = unsupported.get(platform);
+      return {
+        platform,
+        kind: "execution-support",
+        status: binding ? "ready" : "blocked",
+        ...(binding
+          ? { entry: binding.entry }
+          : { reason: error?.message, diagnostic: error?.diagnostic }),
+      };
+    });
+    if (v2) {
+      executionPreflight = plan.steps.preflight.map((row) => {
+        const platform = row.target?.representativePlatform ?? row.platform;
+        if (row.status !== "ready" || !platform || (!row.target && probeScopes.has(platform)))
+          return row;
+        const error = unsupported.get(platform);
+        if (!error) return row;
+        return {
+          ...row,
+          status: "blocked",
+          gaps: [
+            {
+              kind: error.diagnostic?.phase === "entry-readiness"
+                ? "runtime-readiness"
+                : "execution-support",
+              reason: error.message,
+            },
+          ],
+        };
+      });
+    }
+    const executableIds = new Set(
+      executionPreflight.filter((row) => row.status === "ready").map((row) => row.caseId),
+    );
+    const executableCases = readyCases.filter((c) => executableIds.has(c.caseId));
     await publish();
     const routeFor = (platform: string) => {
       const route = routes.get(platform);
@@ -364,18 +445,23 @@ export async function runConfigurationStepsFromStartup(
     };
     // A negative probe's absence scope cannot stand in for a public target's actual card.
     const publicBinding = (target: BuilderTarget) =>
-      resolvePlatformRoute(discovery.bindings, descriptor(target.representativePlatform)).binding;
+      routeFor(target.representativePlatform).binding;
     if (
       v2 &&
-      readyCases.some((c) =>
+      executableCases.some((c) =>
         c.steps.some((s) => s.op === "build.submit" || s.op.startsWith("stage.")),
       )
     ) {
-      const keys = readyCases.flatMap((c) =>
-        c.steps.flatMap((s) => ("fields" in s ? s.fields : "field" in s ? [s.field] : [])),
-      );
+      const keys = executableCases.flatMap((c) => {
+        const submit = c.steps.find((step) => step.op === "build.submit");
+        if (submit?.op !== "build.submit") return [];
+        return [
+          ...Object.values(submit.verification?.parameters ?? {}),
+          ...Object.keys(submit.verification?.capturedParameters ?? {}),
+        ];
+      });
       const observedPlatforms = new Set(
-        readyCases.flatMap((c) =>
+        executableCases.flatMap((c) =>
           c.platform && c.steps.some((s) => s.op === "build.submit" || s.op.startsWith("stage."))
             ? [c.platform]
             : [],
@@ -396,10 +482,12 @@ export async function runConfigurationStepsFromStartup(
         options.project,
         keys,
         run.cleanupSignal,
+        undefined,
+        options,
       );
       run.ownTaskObserver(buildRuntime);
       data.taskObservationInitialization = buildRuntime.initialization;
-    } else if (v2 && readyCases.some((c) => c.platform === "openpaas")) {
+    } else if (v2 && executableCases.some((c) => c.platform === "openpaas")) {
       if (routes.has("openpaas")) {
         const binding = routeFor("openpaas").binding;
         await activateBinding(binding);
@@ -408,7 +496,7 @@ export async function runConfigurationStepsFromStartup(
     }
     if (v2) {
       const physicsPlatforms = new Set(
-        readyCases.flatMap((c) =>
+        executableCases.flatMap((c) =>
           c.platform &&
           c.steps.some(
             (s) =>
@@ -434,12 +522,15 @@ export async function runConfigurationStepsFromStartup(
     const result = await runConfigurationSteps(loaded, {
       stopSignal: stop.signal,
       onProgress: async (progress) => {
-        Object.assign(data, progress, { cases: catalogStepResults(loaded, progress.cases) });
+        Object.assign(data, progress, {
+          cases: catalogStepResults(loaded, progress.cases, executionPreflight),
+        });
         await publish().catch(() => {}); // Keep recovery running; the publisher retains diagnostics.
       },
       session,
       verifySource: loaded.verifySource,
       evidenceKind: "runtime",
+      preflight: executionPreflight,
       build: buildRuntime?.port,
       checkCapabilities: async (operations, steps) => {
         if (!(operations instanceof BuilderConfiguration))
@@ -483,17 +574,19 @@ export async function runConfigurationStepsFromStartup(
       },
       probePlatform: async (platform) => {
         await session!.verify();
-        if ((await builder!.caseDom(readForm)).state !== "awaiting-dialog")
-          throw new ConfigurationOperationError("context", "平台探查不能接管已有配置页", "stop");
         const route = routes.get(platform);
         await activateBinding(
           route?.binding ?? probeScopes.get(platform) ?? routeFor(platform).binding,
         );
         await builder!.home(() => session!.verify());
         const target = loaded.document.targets?.find((t) => t.id === platform);
+        const definition = descriptor(platform);
         const observed = await builder!.probePlatform(
-          route?.card.label ?? descriptor(platform).label,
+          route?.card.label ?? definition.label,
           target?.homeScope?.readyLabels,
+          target?.categoryId === undefined
+            ? undefined
+            : { categoryId: target.categoryId, id: platform, names: platformCardNames(definition) },
         );
         await session!.verify();
         return observed;
@@ -533,13 +626,10 @@ export async function runConfigurationStepsFromStartup(
       },
       openConfiguration: async (platform) => {
         console.log(`[steps] 打开配置：${platform}`);
-        if (v2 && (await builder!.caseDom(readForm)).state === "form")
-          throw new ConfigurationOperationError(
-            "context",
-            "已有未归属配置页，拒绝隐式关闭或接管",
-            "stop",
-          );
         const route = routeFor(platform);
+        const previous = legacyConfiguration;
+        legacyConfiguration = undefined;
+        await previous?.close();
         await activateBinding(route.binding);
         const target = loaded.document.targets?.find((p) => p.id === platform);
         const form = await BuilderConfiguration.open(
@@ -548,9 +638,11 @@ export async function runConfigurationStepsFromStartup(
           platform,
           run.cleanupSignal,
           target,
-          route.card.label,
+          route.target,
+          descriptor(platform),
         );
         if (v2) return form;
+        legacyConfiguration = form;
         const current = formValues(await builder!.configurationPage());
         if (!baseline) {
           baseline = current;
@@ -562,8 +654,8 @@ export async function runConfigurationStepsFromStartup(
     });
     Object.assign(data, result);
     if (loaded.catalog) {
-      data.catalog = loaded.catalog;
-      data.cases = catalogStepResults(loaded, result.cases);
+      data.catalog = plan.steps.catalog;
+      data.cases = catalogStepResults(loaded, result.cases, executionPreflight);
       data.outcome = (data.cases as ConfigurationStepCaseResult[]).every(
         (c) => c.outcome === "passed" || c.outcome === "not-applicable",
       )
@@ -581,8 +673,8 @@ export async function runConfigurationStepsFromStartup(
       if (recorded.length)
         data.configurationRestored = recorded.every((c) => c.restoration === "passed");
     }
-    if (!v2 && safe && baseline) {
-      await session.verify();
+    if (!v2 && safe && baseline && legacyConfiguration) {
+      await legacyConfiguration.context.verify();
       const after = formValues(await builder!.configurationPage());
       data.configurationAfter = after;
       data.configurationRestored = valueHash(baseline) === valueHash(after);
@@ -596,7 +688,7 @@ export async function runConfigurationStepsFromStartup(
         c.screenshotOmittedReason = "配置步骤未截图断言瞬间；最终恢复现场为同目录 restored.png";
       // A policy stop after successful recovery is safe to close; hard failures retain the page.
       if (!result.stopped || cases.some((c) => c.stopReason?.code === "case-policy"))
-        await builder!.closeConfiguration(() => session!.verify());
+        await legacyConfiguration.close();
     }
   } catch (error) {
     data.fatal = error instanceof Error ? error.message : "步骤启动或收尾失败";

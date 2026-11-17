@@ -1,20 +1,21 @@
 import type { Page } from "playwright-core";
 import { Builder } from "./builder.js";
 import { readForm } from "./configuration-page.js";
-import { waitFor } from "./common.js";
+import { WaitTimeoutError, waitFor } from "./common.js";
 import { ConfigurationOperationError, type ExecutionContext } from "./configuration-context.js";
-import { builderUiLabels } from "./builder-ui-labels.js";
+import { platformCardNames, type PlatformUiNames } from "./platform-ui-names.js";
 import {
   activateBuilderEntry,
+  builderCategoryEntryKey,
   readBuilderEntries,
   uniqueBuilderEntries,
   type BuilderEntry,
+  type PlatformCardTarget,
 } from "./builder-entries.js";
 
-export interface PlatformIdentity {
+export interface PlatformIdentity extends PlatformUiNames {
   id: string;
-  label: string;
-  configurationTitle?: string;
+  categoryId?: string;
 }
 export interface DiscoveredBuilder {
   entry: BuilderEntry;
@@ -22,15 +23,31 @@ export interface DiscoveredBuilder {
   home: Awaited<ReturnType<Builder["discoverHome"]>>;
 }
 
-/** Card names are existing case locators, not a version-to-category map. */
+/** A declared category scopes discovery and the existing absence probe. */
+export function platformRouteScope(entries: DiscoveredBuilder[], categoryId?: string) {
+  if (categoryId === undefined) return entries;
+  const scoped = entries.filter(({ home }) => home.categoryId === categoryId);
+  if (scoped.length > 1)
+    throw new ConfigurationOperationError(
+      "context",
+      `构建分类 ${categoryId} 对应多个入口，停止导航`,
+      "stop",
+      {
+        diagnostic: {
+          phase: "entry-discovery",
+          observations: { categoryId, entries: scoped.map(({ entry }) => entry) },
+        },
+      },
+    );
+  return scoped;
+}
+
 export function resolvePlatformRoute(entries: DiscoveredBuilder[], platform: PlatformIdentity) {
-  const labels = new Set([
-    ...builderUiLabels("platform", platform.label),
-    ...(platform.configurationTitle ? [platform.configurationTitle] : []),
-  ]);
-  const matches = entries.flatMap((binding) =>
+  const names = platformCardNames(platform);
+  const scoped = platformRouteScope(entries, platform.categoryId);
+  const matches = scoped.flatMap((binding) =>
     binding.home.cards
-      .filter((card) => (card.platform ? card.platform === platform.id : labels.has(card.label)))
+      .filter((card) => (card.platform ? card.platform === platform.id : names.includes(card.label)))
       .map((card) => ({ binding, card })),
   );
   if (matches.length > 1)
@@ -43,8 +60,11 @@ export function resolvePlatformRoute(entries: DiscoveredBuilder[], platform: Pla
           phase: "entry-discovery",
           observations: {
             platform: platform.id,
+            categoryId: platform.categoryId,
+            expectedCardNames: names,
             entries: matches.map(({ binding, card }) => ({
               entry: binding.entry,
+              categoryId: binding.home.categoryId,
               label: card.label,
             })),
           },
@@ -54,7 +74,11 @@ export function resolvePlatformRoute(entries: DiscoveredBuilder[], platform: Pla
   if (!matches.length)
     throw new ConfigurationOperationError(
       "precondition",
-      `执行能力不足：当前构建入口没有唯一可识别的平台卡片 ${platform.id}`,
+      platform.categoryId === undefined
+        ? `执行能力不足：当前构建入口没有唯一可识别的平台卡片 ${platform.id}`
+        : scoped.length
+          ? `执行能力不足：构建分类 ${platform.categoryId} 中未找到平台卡片 ${platform.id}`
+          : `执行能力不足：未发现指定构建分类 ${platform.categoryId}`,
       "blocked",
       {
         diagnostic: {
@@ -62,8 +86,11 @@ export function resolvePlatformRoute(entries: DiscoveredBuilder[], platform: Pla
           observations: {
             kind: "execution-support",
             platform: platform.id,
+            categoryId: platform.categoryId,
+            expectedCardNames: names,
             entries: entries.map(({ entry, home }) => ({
               entry,
+              categoryId: home.categoryId,
               complete: home.complete,
               cards: home.cards,
             })),
@@ -71,7 +98,14 @@ export function resolvePlatformRoute(entries: DiscoveredBuilder[], platform: Pla
         },
       },
     );
-  return matches[0];
+  const { binding, card } = matches[0];
+  const target: PlatformCardTarget = {
+    categoryId: binding.home.categoryId,
+    id: platform.id,
+    names,
+    observed: card,
+  };
+  return { binding, card, target };
 }
 
 export async function discoverBuilderRoutes(
@@ -80,18 +114,26 @@ export async function discoverBuilderRoutes(
   session: ExecutionContext,
   signal: AbortSignal,
   timeoutMs: number,
+  platforms: readonly PlatformIdentity[],
   register: (binding: DiscoveredBuilder) => Promise<void>,
   cleanupSignal: AbortSignal = signal,
 ) {
   let observedTabs: Array<{ label: string | null }> = [];
   let entries: BuilderEntry[];
+  const categories = new Set(platforms.map(({ categoryId }) => categoryId));
+  const requiredKeys = categories.has(undefined)
+    ? undefined
+    : new Set([...categories].map((categoryId) => builderCategoryEntryKey(categoryId!)));
   try {
     entries = await waitFor(
       "当前实例的构建入口标识",
       async () => {
         await session.verify();
-        const found = uniqueBuilderEntries(await page.evaluate(readBuilderEntries, undefined));
-        if (found.length) return found;
+        const found = await page.evaluate(readBuilderEntries, undefined);
+        if (found.length)
+          return uniqueBuilderEntries(
+            requiredKeys ? found.filter((entry) => requiredKeys.has(entry.key)) : found,
+          );
         observedTabs = await page
           .getByRole("tab")
           .evaluateAll((tabs) => tabs.map((tab) => ({ label: tab.getAttribute("aria-label") })));
@@ -116,17 +158,39 @@ export async function discoverBuilderRoutes(
     );
   }
   const bindings: DiscoveredBuilder[] = [];
+  const unready = new Map<string, ConfigurationOperationError>();
+  const recordUnready = (entry: BuilderEntry, cause: unknown, home?: DiscoveredBuilder["home"]) => {
+    unready.set(
+      entry.key,
+      new ConfigurationOperationError(
+        "precondition",
+        `构建入口 ${entry.label || entry.key} 的平台列表尚未完整就绪`,
+        "blocked",
+        {
+          cause,
+          diagnostic: {
+            phase: "entry-readiness",
+            observations: { kind: "runtime-readiness", entry, home },
+          },
+        },
+      ),
+    );
+  };
   for (const entry of entries) {
     await session.verify();
-    const builder = await Builder.open(
-      page,
-      endpoint,
-      signal,
-      entry,
-      timeoutMs,
-      true,
-      cleanupSignal,
-    );
+    let builder: Builder;
+    try {
+      builder = await Builder.open(page, endpoint, signal, entry, timeoutMs, true, cleanupSignal);
+    } catch (cause) {
+      const readinessTimeout =
+        cause instanceof WaitTimeoutError ||
+        (cause instanceof ConfigurationOperationError &&
+          cause.diagnostic?.phase === "builder-readiness" &&
+          cause.cause instanceof WaitTimeoutError);
+      if (signal.aborted || !readinessTimeout) throw cause;
+      recordUnready(entry, cause);
+      continue;
+    }
     const binding: DiscoveredBuilder = {
       entry,
       builder,
@@ -140,7 +204,6 @@ export async function discoverBuilderRoutes(
       },
     };
     // Own the connection immediately, including when a later readiness check fails.
-    bindings.push(binding);
     await register(binding);
     if ((await builder.caseDom(readForm)).state !== "awaiting-dialog")
       throw new ConfigurationOperationError(
@@ -170,24 +233,22 @@ export async function discoverBuilderRoutes(
         signal,
       );
     } catch (cause) {
-      if (signal.aborted) throw cause;
-      throw new ConfigurationOperationError(
-        "precondition",
-        "构建首页的平台列表尚未完整就绪，未判定平台缺失",
-        "blocked",
-        {
-          cause,
-          diagnostic: {
-            phase: "entry-readiness",
-            observations: { kind: "runtime-readiness", entry, home: binding.home },
-          },
-        },
-      );
+      if (signal.aborted || !(cause instanceof WaitTimeoutError)) throw cause;
+      recordUnready(entry, cause, binding.home);
+      continue;
     }
+    bindings.push(binding);
     await register(binding);
   }
   return {
     bindings,
+    resolve(platform: PlatformIdentity) {
+      const unavailable = platform.categoryId === undefined
+        ? unready.values().next().value
+        : unready.get(builderCategoryEntryKey(platform.categoryId));
+      if (unavailable) throw unavailable;
+      return resolvePlatformRoute(bindings, platform);
+    },
     activate: async (binding: DiscoveredBuilder) => {
       await session.verify();
       await activateBuilderEntry(page, binding.entry, cleanupSignal);

@@ -34,6 +34,7 @@ export function catalogReferenceEntries(catalog: CatalogDocument) {
   for (const group of ["publish", "debug", "mixed"])
     for (const [pi, platform] of catalog.platforms.entries()) {
       const ci = platform.combinations.findIndex((c) => c.template === group);
+      if (ci < 0) continue;
       const combo = platform.combinations[ci];
       const sourcePath = ["platforms", pi, "combinations", ci];
       entries.push({

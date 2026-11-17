@@ -19,6 +19,7 @@ import {
   type SpecialFieldContract,
 } from "./profiles.js";
 import { platformEntry } from "./platform-catalog.js";
+import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import { fieldFingerprint } from "./existing-platforms.js";
 import { readOpenpaasPage, assertExistingGameSelectable, type OpenpaasGame } from "./openpaas.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
@@ -27,6 +28,7 @@ import {
   activateBuilderEntry,
   readBuilderHomeScope,
   type BuilderEntry,
+  type PlatformCardTarget,
 } from "./builder-entries.js";
 
 interface Probe {
@@ -56,6 +58,14 @@ export interface ConfigurationReadiness {
   states: Array<{ at: number; state: string; missingField?: string; optionCount?: number }>;
 }
 
+interface PlatformClickEvidence {
+  x: number;
+  y: number;
+  hit: string;
+  scroll: Array<{ tag: string; left: number; top: number }>;
+  at: number;
+}
+
 export class ConfigurationReadinessError extends Error {
   constructor(
     message: string,
@@ -73,7 +83,7 @@ export class Builder {
   private probeDocument?: number;
   private probePhase = "not-installed";
   private readiness?: ConfigurationReadiness;
-  private expectedConfigurationTitle?: string;
+  private expectedConfigurationTitles?: string[];
   private revealedBatchLabel?: string;
   private readonly historyPlatformTitles = new Map<string, string>();
   private lastCardEvidence?: {
@@ -260,10 +270,18 @@ export class Builder {
     uiLabel?: string,
     choiceLabel?: string,
     safeEdges = false,
+    cardTarget?: string[] | PlatformCardTarget,
   ) {
+    const platformTarget = Array.isArray(cardTarget) ? undefined : cardTarget;
     return this.cdp.evaluate(
-      (kind, label, uiLabel, choiceLabel, safeEdges, acceptedLabels) => {
-        const matches: Array<{ element: HTMLElement; chain: HTMLIFrameElement[] }> = [];
+      (kind, label, uiLabel, choiceLabel, safeEdges, acceptedLabels, platformTarget) => {
+        const matches: Array<{
+          element: HTMLElement;
+          chain: HTMLIFrameElement[];
+          label: string;
+          platformId?: string;
+          clickable: boolean;
+        }> = [];
         function scan(doc: Document, chain: HTMLIFrameElement[]) {
           const selectors = {
             button: "button",
@@ -330,18 +348,23 @@ export class Builder {
                         .querySelector(".platform-card-title, .pk-card-foot")
                         ?.textContent?.trim()
                     : label;
-            if (!acceptedLabels.includes(text ?? "") || element.getClientRects().length === 0)
-              continue;
+            const platformId = platformTarget
+              ? (element.getAttribute("data-platform-id") ?? element.getAttribute("data-platform")) ||
+                undefined
+              : undefined;
+            const matched = platformId
+              ? platformId === platformTarget?.id
+              : acceptedLabels.includes(text ?? "");
+            if (!matched || !element.getClientRects().length) continue;
             const style = doc.defaultView!.getComputedStyle(element);
-            if (style.visibility !== "visible" || style.pointerEvents === "none") continue;
-            if (
-              kind !== "case-hover" &&
-              element instanceof doc.defaultView!.HTMLButtonElement &&
-              element.disabled
-            )
-              continue;
-            if (kind !== "case-hover" && element.getAttribute("aria-disabled") === "true") continue;
-            matches.push({ element, chain });
+            if (style.visibility !== "visible") continue;
+            const clickable =
+              style.pointerEvents !== "none" &&
+              (kind === "case-hover" ||
+                (!(element instanceof doc.defaultView!.HTMLButtonElement && element.disabled) &&
+                  element.getAttribute("aria-disabled") !== "true"));
+            if (platformTarget || clickable)
+              matches.push({ element, chain, label: text ?? "", platformId, clickable });
           }
           for (const frame of doc.querySelectorAll<HTMLIFrameElement>("iframe")) {
             if (frame.getClientRects().length === 0) continue;
@@ -351,10 +374,32 @@ export class Builder {
             scan(frame.contentDocument, [...chain, frame]);
           }
         }
-        scan(document, []);
+        if (platformTarget) {
+          const frame = document.querySelector<HTMLIFrameElement>("#active-frame");
+          const content = frame?.contentDocument;
+          const window = content?.defaultView as
+            | (Window & { __pink__?: { category?: unknown } })
+            | undefined;
+          if (
+            !frame ||
+            !content ||
+            !frame.getClientRects().length ||
+            (platformTarget.categoryId !== undefined &&
+              window?.__pink__?.category !== platformTarget.categoryId)
+          )
+            throw new Error(`当前构建分类与已核对入口不一致：${platformTarget.categoryId ?? label}`);
+          scan(content, [frame]);
+        } else scan(document, []);
         if (matches.length > 1) throw new Error(`UI 目标不唯一：${label}`);
         const match = matches[0];
         if (!match) return null;
+        if (
+          platformTarget &&
+          (match.platformId !== (platformTarget.observed.platform || undefined) ||
+            (!match.platformId && match.label !== platformTarget.observed.label))
+        )
+          throw new Error(`平台卡片身份已变化：${label}`);
+        if (!match.clickable) return null;
         match.element.scrollIntoView({ block: "center", inline: "center" });
         const rect = match.element.getBoundingClientRect();
         const candidates = safeEdges
@@ -381,7 +426,26 @@ export class Builder {
               break;
             }
           }
-          if (!covered) return { x, y };
+          if (!covered) {
+            if (kind !== "platform") return { x, y };
+            const scroll = [];
+            for (
+              let element: HTMLElement | null = match.element;
+              element;
+              element = element.parentElement
+            ) {
+              if (
+                element.scrollHeight > element.clientHeight ||
+                element.scrollWidth > element.clientWidth
+              )
+                scroll.push({
+                  tag: element.tagName,
+                  left: element.scrollLeft,
+                  top: element.scrollTop,
+                });
+            }
+            return { x, y, platform: { hit: hit.tagName, scroll } };
+          }
         }
         return null;
       },
@@ -390,7 +454,8 @@ export class Builder {
       uiLabel,
       choiceLabel,
       safeEdges,
-      builderUiLabels(kind, label),
+      Array.isArray(cardTarget) ? cardTarget : platformTarget?.names ?? builderUiLabels(kind, label),
+      platformTarget,
     );
   }
 
@@ -416,12 +481,15 @@ export class Builder {
     choiceLabel?: string,
     beforeInput?: () => Promise<void>,
     safeEdges = false,
+    recordPlatformClick?: (evidence: PlatformClickEvidence) => void,
+    onDispatch?: (at: number) => void,
+    cardTarget?: string[] | PlatformCardTarget,
   ): Promise<number> {
     let previousPoint: { x: number; y: number } | undefined;
     const point = await waitFor(
       `可点击的 ${label}`,
       async () => {
-        const current = await this.point(kind, label, uiLabel, choiceLabel, safeEdges);
+        const current = await this.point(kind, label, uiLabel, choiceLabel, safeEdges, cardTarget);
         if (kind !== "platform") return current ?? undefined;
         const stable =
           current &&
@@ -434,6 +502,7 @@ export class Builder {
       30_000,
       this.signal,
     );
+    await beforeInput?.();
     const host = this.page.locator(`iframe[name="${this.hostName}"]`);
     const box = await host.boundingBox();
     if (!box) throw new Error("Builder Frame 不可见");
@@ -446,13 +515,40 @@ export class Builder {
       },
       { x, y, name: this.hostName },
     );
-    if (!hit) throw new Error(`工作台覆盖了目标控件：${label}`);
+    if (!hit) {
+      const message = `工作台覆盖了目标控件：${label}`;
+      if (onDispatch)
+        throw new ConfigurationOperationError(
+          "precondition",
+          "构建按钮被工作台遮挡，未发出点击",
+          "blocked",
+          {
+            cause: new Error(message),
+            diagnostic: { phase: "build-before-click", observations: { x, y } },
+          },
+        );
+      throw new Error(message);
+    }
+    if (kind === "platform" && cardTarget && !Array.isArray(cardTarget)) {
+      const current = await this.point(kind, label, uiLabel, choiceLabel, safeEdges, cardTarget);
+      if (!current || Math.abs(current.x - point.x) >= 1 || Math.abs(current.y - point.y) >= 1)
+        throw new ConfigurationOperationError(
+          "context",
+          `平台卡片在点击前发生变化：${label}`,
+          "stop",
+        );
+    }
     this.signal.throwIfAborted();
-    await beforeInput?.();
     const clickedAt = Date.now();
+    if (point.platform) recordPlatformClick?.({ x, y, ...point.platform, at: clickedAt });
     // A write is performed exactly once, without a retry after uncertain delivery.
+    onDispatch?.(clickedAt);
     await this.page.mouse.click(x, y);
     return clickedAt;
+  }
+
+  async clickBuild(verify: () => Promise<void>, onDispatch: (at: number) => void) {
+    return this.click("button", "构建", undefined, undefined, verify, false, undefined, onDispatch);
   }
 
   async installProbe(
@@ -631,7 +727,7 @@ export class Builder {
                 let value: unknown = task.options;
                 for (const part of path.split("."))
                   value =
-                    value && typeof value === "object"
+                    value && typeof value === "object" && Object.hasOwn(value, part)
                       ? (value as Record<string, unknown>)[part]
                       : undefined;
                 return [path, value];
@@ -917,10 +1013,21 @@ export class Builder {
     return snapshot;
   }
 
+  private async verifyNavigation(beforeInput?: () => Promise<void>): Promise<void> {
+    await beforeInput?.();
+    if ((await this.caseDom(readForm)).state !== "awaiting-dialog")
+      throw new ConfigurationOperationError(
+        "context",
+        "构建入口已有未归属配置页，保留原页面并停止导航",
+        "stop",
+      );
+  }
+
   async home(beforeInput?: () => Promise<void>): Promise<void> {
-    await this.closeConfiguration(beforeInput);
+    const verify = () => this.verifyNavigation(beforeInput);
+    await verify();
     if (await this.point("button", "编译与打包结果"))
-      await this.click("button", "编译与打包结果", undefined, undefined, beforeInput);
+      await this.click("button", "编译与打包结果", undefined, undefined, verify);
   }
 
   async historySnapshot(readOnly = false): Promise<TaskSnapshot> {
@@ -938,7 +1045,7 @@ export class Builder {
     await this.home(() => this.checkProbe("history.before-home-input"));
     await this.checkProbe("history.before-open");
     const openedAt = await this.click("button", "查看构建记录", undefined, undefined, () =>
-      this.checkProbe("history.before-open-input"),
+      this.verifyNavigation(() => this.checkProbe("history.before-open-input")),
     );
     await this.checkProbe("history.after-open");
     return waitFor("历史页面的任务基线", () => this.latestSnapshot(openedAt), 30_000, this.signal);
@@ -963,10 +1070,12 @@ export class Builder {
   ): Promise<Configuration> {
     await this.home();
     await this.beginConfigurationObservation();
-    this.expectedConfigurationTitle = platformEntry(
-      platform?.id ?? "web-desktop",
-    ).configurationTitle;
-    const openedAt = await this.click("platform", platform?.label ?? "Web 桌面端");
+    const definition = platformEntry(platform?.id ?? "web-desktop");
+    this.expectedConfigurationTitles = platformConfigurationTitles(definition);
+    const openedAt = await this.click(
+      "platform", definition.label, undefined, undefined, undefined, false, undefined, undefined,
+      platformCardNames(definition),
+    );
     const configuration = await this.readConfiguration(fieldKeys, openedAt, onState);
     this.bindHistoryPlatformTitle(
       platform?.id ?? "web-desktop",
@@ -975,16 +1084,51 @@ export class Builder {
     return configuration;
   }
 
-  async openConfigurationPage(label: string, beforeInput?: () => Promise<void>): Promise<FormView> {
+  async openConfigurationPage(
+    target: string | string[] | PlatformCardTarget,
+    beforeInput?: () => Promise<void>,
+  ): Promise<FormView> {
     await this.home(beforeInput);
     await this.beginConfigurationObservation();
-    await this.click("platform", label, undefined, undefined, beforeInput);
-    return this.configurationPage();
+    this.expectedConfigurationTitles = undefined;
+    const cardTarget = typeof target === "string" ? [target] : target;
+    const label = Array.isArray(cardTarget)
+      ? cardTarget.join(" / ")
+      : cardTarget.observed.label || cardTarget.id;
+    let click: PlatformClickEvidence | undefined;
+    let firstState: FormView["state"] | undefined;
+    let lastState: FormView["state"] | undefined;
+    try {
+      await this.click(
+        "platform", label, undefined, undefined, () => this.verifyNavigation(beforeInput), false,
+        (evidence) => { click = evidence; }, undefined, cardTarget,
+      );
+      return await this.configurationPage((state) => {
+        firstState ??= state;
+        lastState = state;
+      });
+    } catch (cause) {
+      if (!click || this.signal.aborted) throw cause;
+      throw new ConfigurationOperationError("context", "配置页未能确认，停止后续输入", "stop", {
+        cause,
+        diagnostic: {
+          phase: "configuration-open",
+          observations: { platform: label, click, firstState, lastState },
+        },
+      });
+    }
   }
 
-  async probePlatform(label: string, readyLabels: string[] = []) {
-    return this.caseDom(
-      (document, label, readyLabels) => {
+  async probePlatform(
+    label: string,
+    readyLabels: string[] = [],
+    target?: Omit<PlatformCardTarget, "observed">,
+  ) {
+    const observation = await this.caseDom(
+      (document, label, readyLabels, target) => {
+        const window = document.defaultView as Window & { __pink__?: { category?: unknown } };
+        if (target?.categoryId !== undefined && window.__pink__?.category !== target.categoryId)
+          return null;
         const visible = (el: Element) =>
           (el as HTMLElement).getClientRects().length > 0 &&
           el.ownerDocument.defaultView!.getComputedStyle(el).visibility === "visible";
@@ -1027,13 +1171,15 @@ export class Builder {
           .map((doc) => [...doc.querySelectorAll(".platform-card,.pk-card")])
           .filter((cards) => cards.length);
         const all = homes.flat();
-        const named = (name: string) =>
-          all.filter(
-            (card) =>
-              card.querySelector(".platform-card-title,.pk-card-foot")?.textContent?.trim() ===
-              name,
-          );
-        const cards = named(label);
+        const title = (card: Element) =>
+          card.querySelector(".platform-card-title,.pk-card-foot")?.textContent?.trim() ?? "";
+        const named = (name: string) => all.filter((card) => title(card) === name);
+        const cards = target
+          ? all.filter((card) => {
+              const id = card.getAttribute("data-platform-id") ?? card.getAttribute("data-platform");
+              return id ? id === target.id : target.names.includes(title(card));
+            })
+          : named(label);
         const complete =
           ready &&
           homes.length === 1 &&
@@ -1069,20 +1215,29 @@ export class Builder {
       },
       label,
       readyLabels,
+      target,
     );
+    if (!observation)
+      throw new ConfigurationOperationError(
+        "context",
+        `当前构建分类与平台探查范围不一致：${target?.categoryId}`,
+        "stop",
+      );
+    return observation;
   }
 
   async discoverHome() {
     return this.caseDom(readBuilderHomeScope);
   }
 
-  async configurationPage(): Promise<FormView> {
+  async configurationPage(observeState?: (state: FormView["state"]) => void): Promise<FormView> {
     let previous = "";
     let stableAt = Date.now();
     return waitFor(
       "配置页字段加载稳定（允许校验提示和禁用的构建按钮）",
       async () => {
         const view = await this.cdp.dom(readForm);
+        observeState?.(view.state);
         if (view.state === "no-options") throw new Error("配置加载失败：该平台暂无可配置参数");
         if (view.state !== "form") {
           previous = "";
@@ -1245,14 +1400,14 @@ export class Builder {
       async () => {
         try {
           const snapshot = await this.cdp.dom(
-            (document, fieldKeys, expectedTitle, purpose) => {
+            (document, fieldKeys, expectedTitles, purpose) => {
               const close = document.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
               const modal = close?.parentElement?.parentElement;
               if (!modal || modal.getClientRects().length === 0)
                 return { state: "awaiting-dialog" };
               const title = close!.parentElement?.querySelector("span")?.textContent?.trim();
-              if (expectedTitle && title && title !== expectedTitle)
-                throw new Error(`配置页平台身份不一致：预期${expectedTitle}，实际${title}`);
+              if (expectedTitles && (!title || !expectedTitles.includes(title)))
+                throw new Error(`配置页平台身份不一致，预期 ${expectedTitles.join(" / ")}，实际 ${title || "（空）"}`);
               const hasPrompt = (texts: string[]) =>
                 Array.from(modal.querySelectorAll<HTMLElement>("div")).some(
                   (element) =>
@@ -1338,7 +1493,7 @@ export class Builder {
               };
             },
             fieldKeys,
-            this.expectedConfigurationTitle,
+            this.expectedConfigurationTitles,
             purpose,
           );
           if (snapshot.state !== "form" || !snapshot.configuration) {
@@ -1350,7 +1505,7 @@ export class Builder {
               throw new Error("构建配置存在校验提示，停止提交");
             return undefined;
           }
-          if (!(await this.point("button", "构建"))) {
+          if (purpose === "build" && !(await this.point("button", "构建"))) {
             record("controls-disabled", "构建", snapshot.optionCount);
             last = "";
             return undefined;
@@ -1388,9 +1543,15 @@ export class Builder {
   }
 
   async closeConfiguration(beforeInput?: () => Promise<void>): Promise<void> {
-    this.configurationGenerationValue++;
-    if (!(await this.point("close", "Close"))) return;
-    await this.click("close", "Close", undefined, undefined, beforeInput);
+    if (!beforeInput && !(await this.point("close", "Close"))) {
+      this.configurationGenerationValue++;
+      return;
+    }
+    try {
+      await this.click("close", "Close", undefined, undefined, beforeInput);
+    } finally {
+      this.configurationGenerationValue++;
+    }
     await waitFor(
       "关闭配置弹窗",
       () =>
@@ -1495,13 +1656,16 @@ export class Builder {
   }
 
   async expandSection(label: string, beforeInput?: () => Promise<void>): Promise<void> {
-    const expanded = await this.cdp.dom((document, label) => {
-      const headers = Array.from(
-        document.querySelectorAll<HTMLElement>('[role="button"][tabindex]'),
-      ).filter((el) => el.innerText.trim() === label && el.getClientRects().length > 0);
-      if (headers.length !== 1) throw new Error(`折叠分组不唯一：${label}`);
-      return Boolean(headers[0].parentElement?.querySelector("input"));
-    }, label);
+    const expanded = await this.cdp.dom(
+      (document, labels) => {
+        const headers = Array.from(
+          document.querySelectorAll<HTMLElement>('[role="button"][tabindex]'),
+        ).filter((el) => labels.includes(el.innerText.trim()) && el.getClientRects().length > 0);
+        if (headers.length !== 1) throw new Error(`折叠分组不唯一：${labels[0]}`);
+        return Boolean(headers[0].parentElement?.querySelector("input"));
+      },
+      builderUiLabels("section", label),
+    );
     if (!expanded) await this.click("section", label, undefined, undefined, beforeInput);
   }
 
@@ -2045,7 +2209,46 @@ export class Builder {
     selector: string,
     index: number,
     beforeInput?: () => Promise<void>,
+    expectedValue?: string,
   ): Promise<void> {
+    if (process.platform === "darwin") {
+      if (expectedValue === undefined) throw new Error("原生下拉缺少预期机器值");
+      await beforeInput?.();
+      this.signal.throwIfAborted();
+      await this.cdp.dom(
+        (document, selector, index, expectedValue) => {
+          const elements = document.querySelectorAll(selector);
+          const select = elements[0] as HTMLSelectElement | undefined;
+          if (
+            elements.length !== 1 ||
+            select?.tagName !== "SELECT" ||
+            !select.getClientRects().length ||
+            document.defaultView!.getComputedStyle(select).visibility !== "visible" ||
+            select.matches(":disabled") ||
+            select.multiple
+          )
+            throw new Error("原生下拉失效、不可见或不可编辑");
+          const option = select.options[index];
+          if (
+            !option ||
+            option.hidden ||
+            option.matches(":disabled") ||
+            option.value !== expectedValue ||
+            Array.from(select.options).filter((item) => item.value === option.value).length !== 1
+          )
+            throw new Error("原生下拉候选已变化、禁用或不唯一");
+          if (select.value !== option.value) {
+            select.value = option.value;
+            select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        },
+        selector,
+        index,
+        expectedValue,
+      );
+      return;
+    }
     await this.click("case-control", selector, undefined, undefined, beforeInput);
     await this.assertCaseKeyboardFocus(selector);
     await beforeInput?.();

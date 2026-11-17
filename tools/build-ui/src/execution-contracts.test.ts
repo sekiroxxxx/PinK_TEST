@@ -260,9 +260,10 @@ test("plan hash binds source, private material changes, files, target, scope and
 
 test("real CLI and PowerShell entry verify a plan offline and reject stale execution before launch", async (t) => {
   const f = await fixture(t),
-    plan = await createOfflinePlan(f.options),
     expected = join(f.root, "plan.json");
-  await writeFile(expected, JSON.stringify(plan));
+  await exec(process.execPath, [
+    cli, "--run-config", f.runConfig, "--preview", "--preview-file", expected,
+  ]);
   const args = ["--plan", "four-groups", "--run-config", f.runConfig, "--expected-plan", expected];
   const checked = JSON.parse((await exec(process.execPath, [cli, ...args, "--check-plan"])).stdout);
   assert.equal(checked.state, "matched");
@@ -294,7 +295,7 @@ test("real CLI and PowerShell entry verify a plan offline and reject stale execu
   assert.equal(caps.kind, "pink-build-field-capabilities");
   await writeFile(f.casesFile, (await readFile(f.casesFile, "utf8")) + "\n");
   await assert.rejects(exec(process.execPath, [cli, ...args]), (error: unknown) => {
-    assert.match(String((error as { stderr: string }).stderr), /计划哈希不匹配/);
+    assert.match(String((error as { stderr: string }).stderr), /预览计划不符/);
     return true;
   });
   delete config.expectedPlan;

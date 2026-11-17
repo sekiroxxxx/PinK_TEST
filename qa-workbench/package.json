@@ -14,7 +14,7 @@
     "format:check": "prettier --check src scripts *.json *.ts *.html README.md",
     "dev:web": "vite",
     "dev:web:live": "tsc -p tsconfig.node.json && node scripts/dev-web-live.mjs",
-    "package:trial": "npm run build && node scripts/package-trial.mjs"
+    "package:trial": "npm --prefix ../tools/build-ui run build && npm run build && node scripts/package-trial.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

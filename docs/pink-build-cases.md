@@ -25,6 +25,6 @@ AGC 文件选择与构建前 JSON 解析分开；三组均主动填匹配包名�
 - [form-validation-design.json](../tools/case-catalog/form-validation-design.json)：第四组反向校验的展示设计，公共部分由代表平台覆盖，平台差异分别列明；不加入执行清单。
 - [generate.mjs](../tools/case-catalog/generate.mjs) 与 [page-shell.html](../tools/case-catalog/page-shell.html)：只生成只读单文件 HTML，不连接 PinK、不设置引擎、不运行自动化。字段绑定复用 1958 包已采集的真实配置页；不取观察值冒充预期。
 
-生成页面：`node tools/case-catalog/generate.mjs`。本轮将定稿同步到 `four-groups` 入口，并重新生成页面；仅做类型/工具编译与静态格式/语法检查，未运行自动化入口、单元测试、PinK 或产品构建。命令、材料及 L10N 跨页启用的操作适配受阻见[工具说明](../tools/build-ui/README.md#四组定稿入口)。
+运行 `node tools/case-catalog/generate.mjs` 可从四组用例定义重新生成页面。启动命令、材料和 L10N 启用分工见[工具说明](../tools/build-ui/README.md#四组定稿入口)。
 
 </details>

@@ -13,7 +13,7 @@ import { ConfigurationOperations, type ConfigurationPort } from "./configuration
 import { ExecutionContext } from "./configuration-context.js";
 import type { BuildStepsDocument, BuildStepCase } from "./build-steps-contract.js";
 import type { CaseValues } from "./finalized-cases.js";
-import { catalogToSteps } from "./catalog-to-steps.js";
+import { catalogToSteps, compileCatalogDocument } from "./catalog-to-steps.js";
 import { valueHash } from "./plan-integrity.js";
 import type { CatalogDocument } from "./case-contract.js";
 
@@ -354,7 +354,7 @@ test("catalog conversion preserves four-group identity and blockers; a simple su
       import.meta.url,
     ).pathname.replace(/^\/(\w:)/, "$1");
     const result = await catalogToSteps(path, { project: w.root });
-    assert.equal(new Set(result.cases.map((c) => c.platform)).size, 18);
+    assert.equal(new Set(result.cases.map((c) => c.platform)).size, 20);
     assert.deepEqual([...new Set(result.cases.map((c) => c.group))].sort(), [
       "conditional",
       "debug",
@@ -377,11 +377,61 @@ test("catalog conversion preserves four-group identity and blockers; a simple su
     )!;
     assert.equal(taobaoUi.status, "ready");
     assert.ok(!taobaoUi.document!.cases[0].steps.some((s) => s.op === "build.submit"));
-    assert.ok(
-      result.cases
-        .filter((c) => c.sourceCaseIds?.some((id) => id.startsWith("conditional.l10n.")))
-        .every((c) => !c.document),
+    const localization = result.cases.filter((c) => c.caseId.startsWith("conditional.l10n."));
+    assert.equal(localization.length, 6);
+    for (const entry of localization) {
+      assert.equal(entry.status, "ready", JSON.stringify(entry.gaps));
+      const [testCase] = entry.document!.cases;
+      assert.ok(testCase.steps.some((step) => step.op === "config.require"));
+      assert.equal(testCase.steps.some((step) => step.op === "build.submit"), entry.endpoint === "build");
+      assert.ok(testCase.finally.some((step) => step.op === "restore"));
+    }
+    const persisted = localization.find((c) => c.caseId.endsWith(".default-switch"))!.document!.cases[0];
+    const persistSubmit = persisted.steps.find((step) => step.op === "build.submit")!;
+    assert.equal(persistSubmit.page, "persist-open");
+    assert.ok(persisted.steps.some((step) => step.op === "config.close" && step.page === "open"));
+    assert.ok(!persisted.steps.some((step) => step.op === "set" && step.field.endsWith(".targetLanguageMap")));
+    const packaging = result.cases.find((c) => c.caseId === "conditional.engine.packaging")!;
+    assert.equal(packaging.status, "ready", JSON.stringify(packaging.gaps));
+    const packagingSteps = packaging.document!.cases[0].steps;
+    assert.deepEqual(packagingSteps.flatMap((step) =>
+      step.op === "set" && step.field === "nativeCodeBundleMode" ? [step.value] : [],
+    ).slice(0, 4), ["wasm", "both", "asmjs", "both"]);
+    assert.ok(packagingSteps.some((step) => step.op === "assert" && step.check === "hidden" && step.field === "wasmCompressionMode"));
+    const appleBoundaries = result.cases.filter(({ caseId }) =>
+      /^conditional\.(apple\.(metal-off|invalid-)|ios\.(orientation-empty|target-empty)$|mac\.encryption-empty$)/.test(caseId),
     );
+    assert.equal(appleBoundaries.length, 11);
+    for (const item of appleBoundaries) {
+      assert.equal(item.status, "ready", JSON.stringify(item.gaps));
+      const [testCase] = item.document!.cases;
+      assert.ok(testCase.steps.some((step) => step.op === "read" && step.observeState));
+      assert.ok(!testCase.steps.some((step) => step.op === "build.submit"));
+      assert.ok(testCase.finally.some((step) => step.op === "restore"));
+    }
+    const orientation = appleBoundaries.find((item) => item.caseId === "conditional.ios.orientation-empty")!;
+    assert.ok(orientation.document!.cases[0].steps.some((step) =>
+      step.op === "config.require" && step.expected.anyNonEmpty?.length === 4,
+    ));
+    const migrated = result.cases.filter((c) =>
+      /^conditional\.validation\.(web-numbers|aspect\.|quick-version\.|open-timeout|android-identity|windows-identity)/.test(c.caseId),
+    );
+    assert.equal(migrated.length, 11);
+    for (const entry of migrated) {
+      assert.equal(entry.status, "ready", JSON.stringify(entry.gaps));
+      const [testCase] = entry.document!.cases;
+      assert.ok(testCase.steps.some((step) => step.op === "set"));
+      assert.ok(testCase.steps.some((step) => step.op === "assert" && step.check === "values"));
+      assert.ok(!testCase.steps.some((step) => step.op === "build.submit"));
+      assert.deepEqual(testCase.finally.map((step) => step.op), ["config.open", "restore", "config.close"]);
+    }
+    const aspectPrompts = (platform: string) =>
+      migrated.find((entry) => entry.caseId === `conditional.validation.aspect.${platform}`)!
+        .document!.cases[0].steps.flatMap((step) =>
+          step.op === "assert" && step.check === "prompt" ? [step.expected.kind] : [],
+        );
+    assert.deepEqual(aspectPrompts("android"), Array(4).fill("present"));
+    assert.deepEqual(aspectPrompts("huawei-agc"), Array(5).fill("none"));
     const raw = JSON.parse(await readFile(path, "utf8")) as CatalogDocument;
     const publish = raw.platforms
       .find((p) => p.id === "web-desktop")!
@@ -403,6 +453,59 @@ test("catalog conversion preserves four-group identity and blockers; a simple su
     validateConfigurationSteps(compiled.cases[0].document);
     assert.ok(compiled.cases[0].document!.cases[0].steps.some((s) => s.op === "build.submit"));
     assert.equal(compiled.buildSubmitted, false);
+  } finally {
+    await w.dispose();
+  }
+});
+
+test("migrated conditional cases preserve bound samples, Bundle identities and preset return checks", async () => {
+  const w = await workspace();
+  try {
+    const c = JSON.parse(
+      await readFile(new URL("../../case-catalog/public-combinations.json", import.meta.url), "utf8"),
+    ) as CatalogDocument;
+    const cases = [
+      "conditional.resources.bundles",
+      "conditional.engine.presets",
+      "conditional.validation.agc-json",
+      "conditional.validation.signing.android",
+    ];
+    for (const platform of c.platforms) {
+      const publish = platform.combinations.find((combo) => combo.template === "publish")!;
+      publish.values = { name: "coverage-plan-fixture" };
+      publish.fieldCoverage = {};
+      publish.variants = [];
+      publish.configurationOrder = [];
+      publish.excludedFields = Object.keys(c.templates.find((template) => template.id === "publish")!.values);
+    }
+    const materials = join(w.root, "conditional-materials.json");
+    await writeFile(join(w.root, "invalid.json"), "{");
+    await writeFile(join(w.root, "empty.json"), "{}");
+    await writeFile(materials, JSON.stringify({
+      bindings: { signing: { fixture: "offline-test-sample" } },
+      scenarios: {
+        [cases[0]]: { bundles: [{ name: "B0", root: "assets/b0" }, { name: "B1", root: "assets/b1", uuid: "fixture-b1" }] },
+        [cases[1]]: { presetIds: ["defaultConfig", "other"], values: { "overwriteProjectSettings.includeModules.physics": "physics-cannon" } },
+        [cases[2]]: { invalidJson: ["invalid.json", "empty.json"] },
+        [cases[3]]: { wrongPasswordRef: "signing.fixture" },
+      },
+    }));
+    const compile = () => compileCatalogDocument(c, { cases: cases.join(","), materials, project: w.root });
+    const plan = await compile();
+    assert.equal(plan.document?.cases.length, cases.length, JSON.stringify(plan.cases.map((item) => item.gaps)));
+    const bundle = plan.document.cases.find((item) => item.caseId === cases[0])!;
+    const submit = bundle.steps.find((step) => step.op === "build.submit")!;
+    assert.equal(submit.verification?.capturedParameters?.bundleConfigs.bundles?.[2].uuid, "fixture-b1");
+    const preset = plan.document.cases.find((item) => item.caseId === cases[1])!;
+    assert.ok(preset.steps.some((step) => step.op === "assert" && step.check === "unchanged" && step.ifVisible));
+    const signing = plan.document.cases.find((item) => item.caseId === cases[3])!;
+    assert.equal(signing.steps.filter((step) => step.op === "restore.fields").length, 4);
+    assert.ok(!JSON.stringify(plan).includes("offline-test-sample"));
+    assert.ok(plan.inputs.files.every((file) => file.sha256));
+    await writeFile(join(w.root, "invalid.json"), "{}");
+    const changed = await compile();
+    assert.equal(changed.cases.find((item) => item.caseId === cases[2])!.status, "blocked");
+    assert.equal(changed.document?.cases.length, 3);
   } finally {
     await w.dispose();
   }

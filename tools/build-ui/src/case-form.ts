@@ -2,6 +2,7 @@ import { cancelPinkFileDialog } from "./windows-file-dialog.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import { isDeepStrictEqual } from "node:util";
 import type { Builder } from "./builder.js";
+import type { PlatformCardTarget } from "./builder-entries.js";
 import { waitFor } from "./common.js";
 import { existingFields } from "./existing-platforms.js";
 import {
@@ -16,7 +17,8 @@ import { platformEntry, platformCatalog } from "./platform-catalog.js";
 import type { ConfigurationTarget } from "./configuration-targets.js";
 import { readStageUi, changeStageUi } from "./stage-ui.js";
 import type { StageView } from "./configuration-stages.js";
-import { configurationUiTitles } from "./builder-ui-labels.js";
+import { builderUiLabels } from "./builder-ui-labels.js";
+import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import { StandardFields, type CandidateMatch } from "./standard-fields.js";
 import { configurationFamilies } from "./configuration-operations.js";
 import { supportedFieldTypes } from "./supported-field-types.js";
@@ -48,6 +50,8 @@ export class CaseForm {
     private readonly beforeInput?: () => Promise<void>,
     private readonly verifySession?: () => Promise<void>,
     private readonly target?: ConfigurationTarget,
+    private readonly cardTarget?: string[] | PlatformCardTarget,
+    private readonly configurationTitles?: string[],
   ) {}
 
   private standard() {
@@ -189,7 +193,10 @@ export class CaseForm {
   fieldFamilies(fields: string[]) {
     return configurationFamilies(
       fields,
-      this.target?.families?.map((family) => ({ ...family, requiresReadableOriginals: true })),
+      this.target?.families?.map(({ allowHiddenChildren, ...family }) => ({
+        ...family,
+        requiresReadableOriginals: !allowHiddenChildren,
+      })),
     );
   }
   probe(field: string) {
@@ -210,8 +217,8 @@ export class CaseForm {
     return this.builder.caseText(selector, value, this.beforeInput);
   }
 
-  private select(selector: string, index: number): Promise<void> {
-    return this.builder.caseSelect(selector, index, this.beforeInput);
+  private select(selector: string, index: number, value: string): Promise<void> {
+    return this.builder.caseSelect(selector, index, this.beforeInput, value);
   }
 
   private hint(key: string): Partial<SpecialFieldContract> {
@@ -242,19 +249,34 @@ export class CaseForm {
       globalAdapter: "globalThis 全局变量适配",
       globalVariable: "全局变量",
       apiLevel: this.platform === "google-play" ? "Target API Level" : "API Level",
-      JobSystem: this.platform === "windows" ? "Job System" : "任务调度系统",
+      JobSystem: ["windows", "mac"].includes(this.platform) ? "Job System" : "任务调度系统",
       keystorePath: "密钥库路径",
       keystorePassword: "密钥库密码",
       keystoreAlias: "密钥库别名",
       keystoreAliasPassword: "密钥库别名密码",
     };
-    if (this.platform === "vivo-mini-game") {
+    if (this.platform === "alipay-mini-game") {
+      labels.deviceOrientation = "设备方向";
+      labels.wasmSubpackage = "引擎 asm.js 分包";
+    }
+    if (
+      ["oppo-mini-game", "vivo-mini-game", "honor-mini-game", "huawei-quick-game"].includes(
+        this.platform,
+      )
+    ) {
       Object.assign(labels, {
         package: "游戏包名",
         deviceOrientation: "屏幕方向",
         useDebugKey: "使用调试秘钥库",
         privatePemPath: "private.pem 路径",
         certificatePemPath: "certificate.pem 路径",
+      });
+    }
+    if (this.platform === "huawei-quick-game") {
+      Object.assign(labels, {
+        logLevel: "日志等级",
+        separateEngine: "分离引擎",
+        minPlatformVersion: "支持的最小平台版本号",
       });
     }
     if (key === "packages.google-play.orientation.upsideDown")
@@ -282,7 +304,7 @@ export class CaseForm {
     }
     const hint = this.hint(key);
     const control = await this.builder.caseDom(
-      (document, key, hint) => {
+      (document, key, hint, fieldLabels, choiceLabels) => {
         const visible = (el: Element) => (el as HTMLElement).getClientRects().length > 0;
         const path = (el: Element): string => {
           const pieces: string[] = [];
@@ -300,11 +322,11 @@ export class CaseForm {
           ...document.querySelectorAll<HTMLElement>(`[data-option-key="${CSS.escape(key)}"]`),
         ];
         if (!rows.length && hint.uiLabel)
-          rows = [...document.querySelectorAll<HTMLElement>('[data-slot="field"]')].filter(
-            (r) =>
-              r.querySelector(':scope > [data-slot="field-label"]')?.textContent?.trim() ===
-              hint.uiLabel,
-          );
+          rows = [...document.querySelectorAll<HTMLElement>('[data-slot="field"]')].filter((r) => {
+            const label =
+              r.querySelector(':scope > [data-slot="field-label"]')?.textContent?.trim() ?? "";
+            return fieldLabels.includes(label) || fieldLabels.includes(label.replace(/^\*\s*/, ""));
+          });
         rows = rows.filter(visible);
         if (rows.length > 1) throw new Error(`用例字段不唯一：${key}`);
         let row = rows[0];
@@ -314,8 +336,8 @@ export class CaseForm {
           row = document.querySelector<HTMLElement>('[data-option-key="buildPath"]')!;
         if (!row) return null;
         if (hint.choiceLabel) {
-          const choices = [...row.querySelectorAll("label")].filter(
-            (l) => l.textContent?.trim() === hint.choiceLabel,
+          const choices = [...row.querySelectorAll("label")].filter((l) =>
+            choiceLabels.includes(l.textContent?.trim() ?? ""),
           );
           if (!choices.length && key === "packages.google-play.renderBackEnd.gles2") {
             const parent = [...row.querySelectorAll("label")]
@@ -496,15 +518,20 @@ export class CaseForm {
         }
         const input = key === "outputName" ? inputs[1] : inputs[0];
         if (!input) return null;
+        // The Huawei SDK stores this number input's event.target.value as a string.
+        const numeric =
+          input.type === "number" && key !== "packages.huawei-quick-game.minPlatformVersion";
         return {
-          kind: input.type === "number" ? ("number" as const) : ("string" as const),
-          value: input.type === "number" && input.value !== "" ? Number(input.value) : input.value,
+          kind: numeric ? ("number" as const) : ("string" as const),
+          value: numeric && input.value !== "" ? Number(input.value) : input.value,
           selector: path(input),
           disabled: disabled(input),
         };
       },
       key,
       hint,
+      hint.uiLabel ? builderUiLabels("field", hint.uiLabel) : [],
+      hint.choiceLabel ? builderUiLabels("field", hint.choiceLabel) : [],
     );
     return control;
   }
@@ -630,15 +657,21 @@ export class CaseForm {
   }
 
   async reopen(): Promise<void> {
-    const platform = this.target ?? platformEntry(this.platform);
+    const platform = this.target ??
+      (!this.cardTarget || !this.configurationTitles ? platformEntry(this.platform) : undefined);
+    await this.builder.closeConfiguration(this.beforeInput ?? this.verifySession);
     await this.verifySession?.();
-    await this.builder.closeConfiguration(this.verifySession);
-    await this.verifySession?.();
-    const view = await this.builder.openConfigurationPage(platform.label, this.verifySession);
-    const titles = this.target
-      ? [platform.configurationTitle!]
-      : configurationUiTitles(this.platform, platform.configurationTitle!);
-    if (!titles.includes(view.title)) throw new Error("重开后平台身份不一致");
+    const view = await this.builder.openConfigurationPage(
+      this.cardTarget ?? platformCardNames(platform!),
+      this.verifySession,
+    );
+    const titles = this.configurationTitles ?? platformConfigurationTitles(platform!);
+    if (!titles.includes(view.title))
+      throw new ConfigurationOperationError(
+        "context",
+        `重开后平台身份不一致，预期 ${titles.join(" / ")}，实际 ${view.title || "（空）"}`,
+        "stop",
+      );
   }
 
   async restoreControl(key: string, original: CaseControl): Promise<void> {
@@ -668,7 +701,7 @@ export class CaseForm {
       const index =
         original.choices?.findIndex((choice) => choice.value === String(original.value)) ?? -1;
       if (index < 0) throw new Error("原比例模式不在已记录候选中");
-      await this.select(selector, index);
+      await this.select(selector, index, String(original.value));
       await waitFor(
         "恢复比例选择模式",
         async () => {
@@ -847,7 +880,7 @@ export class CaseForm {
       return this.standard().set(
         key,
         this.target.fields[key],
-        target as string | number | boolean,
+        target,
         input,
       );
     let current = await this.read(key);
@@ -889,6 +922,31 @@ export class CaseForm {
       return isDeepStrictEqual(actual, target);
     };
     const initiallyMatched = matches(current.value);
+    if (
+      key.endsWith(".apiLevel") &&
+      current.kind === "select" &&
+      (current.disabled ||
+        !current.choices?.some((choice) => choice.value === String(target) && !choice.disabled))
+    )
+      throw new ConfigurationOperationError(
+        "precondition",
+        `PinK 未提供可选的 API Level：${key} / ${String(target)}`,
+        "blocked",
+      );
+    if (key.endsWith(".appABIs") && current.kind === "array" && Array.isArray(target)) {
+      const unavailable = target.find(
+        (value) =>
+          !current.choices?.some(
+            (choice) => choice.value === value && (!choice.disabled || choice.checked),
+          ),
+      );
+      if (unavailable !== undefined)
+        throw new ConfigurationOperationError(
+          "precondition",
+          `PinK 未提供可选的 ABI：${key} / ${String(unavailable)}`,
+          "blocked",
+        );
+    }
     const commitApi =
       key.endsWith(".apiLevel") &&
       current.kind === "select" &&
@@ -926,7 +984,7 @@ export class CaseForm {
         const alternate = current.choices!.findIndex(
           (o) => o.value !== String(target) && !o.disabled,
         );
-        await this.select(current.selector, alternate);
+        await this.select(current.selector, alternate, current.choices![alternate].value);
         const alternateValue = Number(current.choices![alternate].value);
         await waitFor(
           `API 候选切换回读：${key}`,
@@ -939,13 +997,13 @@ export class CaseForm {
       if (index < 0 && key.endsWith(".maxAspectRatio")) {
         index = current.choices!.findIndex((o) => o.value === "custom");
         if (index >= 0) {
-          await this.select(current.selector, index);
+          await this.select(current.selector, index, current.choices![index].value);
           current = await this.read(key);
           await this.text(current.selector, input ?? String(target));
         }
       } else {
         if (index < 0) throw new Error(`原生候选不存在：${key}`);
-        await this.select(current.selector, index);
+        await this.select(current.selector, index, current.choices![index].value);
       }
     } else if (
       current.kind === "enum" &&
@@ -974,6 +1032,13 @@ export class CaseForm {
           enumLabel = labels[String(target)] ?? String(target);
         }
       }
+      const optionLabels =
+        key === "overwriteProjectSettings.macroConfig.cleanupImageCache" ||
+        key === "mainBundleCompressionType" ||
+        key === "overwriteProjectSettings.includeModules.gfx-webgl2" ||
+        key === "overwriteProjectSettings.includeModules.physics-2d"
+          ? builderUiLabels("enum", enumLabel)
+          : [enumLabel];
       try {
         await this.click("case-control", current.selector);
         const actual = key === "sourceMaps" && target !== "inline" ? target === "true" : target;
@@ -981,7 +1046,7 @@ export class CaseForm {
           `下拉候选就绪：${key}/${String(target)}`,
           () =>
             this.builder.caseDom(
-              (document, value, enumLabel) => {
+              (document, value, labels) => {
                 const all = [...document.querySelectorAll<HTMLElement>('[role="option"]')].filter(
                   (el) => el.getClientRects().length > 0,
                 );
@@ -989,7 +1054,7 @@ export class CaseForm {
                   (el) =>
                     el.getAttribute("data-pink-enum-value") === JSON.stringify(value) ||
                     el.getAttribute("data-value") === String(value) ||
-                    (enumLabel !== undefined && el.textContent?.trim() === enumLabel),
+                    labels.includes(el.textContent?.trim() ?? ""),
                 );
                 if (choices.length > 1) throw new Error("下拉候选无法唯一对应目标");
                 if (!choices.length) return undefined;
@@ -999,7 +1064,7 @@ export class CaseForm {
                 return el.textContent?.trim() || undefined;
               },
               actual,
-              enumLabel,
+              optionLabels,
             ),
           15_000,
           this.signal,
@@ -1010,26 +1075,37 @@ export class CaseForm {
           throw error;
         try {
           await this.beforeInput?.();
-          const expanded = await this.builder.caseDom((document, selector) => {
+          const listId = await this.builder.caseDom((document, selector) => {
             const control = document.querySelector(selector);
             if (!control || control.getAttribute("role") !== "combobox")
               throw new Error("原下拉控件已失效，不能清理弹层");
-            return control.getAttribute("aria-expanded") === "true";
+            if (control.getAttribute("aria-expanded") !== "true") return undefined;
+            const id = control.getAttribute("aria-controls");
+            if (!id) throw new Error("无法确认原候选弹层");
+            return id;
           }, current.selector);
-          // Close only this still-owned dropdown; never select a substitute value or retry input.
-          if (expanded) await this.click("case-control", current.selector);
+          const value = (await this.read(key)).value;
+          if (listId)
+            await this.builder.caseDismissSelect(current.selector, listId, this.beforeInput);
           await waitFor(
             "失败下拉弹层关闭",
-            () =>
-              this.builder.caseDom((document, selector) => {
-                const control = document.querySelector(selector);
-                const listId = control?.getAttribute("aria-controls");
-                const list = listId ? document.getElementById(listId) : null;
-                return control?.getAttribute("aria-expanded") === "false" &&
-                  !list?.getClientRects().length
-                  ? true
-                  : undefined;
-              }, current.selector),
+            async () => {
+              if (!isDeepStrictEqual((await this.read(key)).value, value))
+                throw new Error("关闭弹层时配置值发生变化");
+              return this.builder.caseDom(
+                (document, selector, id) => {
+                  const control = document.querySelector(selector);
+                  const list = id ? document.getElementById(id) : null;
+                  return control?.getAttribute("aria-expanded") === "false" &&
+                    (!list?.getClientRects().length ||
+                      document.defaultView!.getComputedStyle(list).visibility === "hidden")
+                    ? true
+                    : undefined;
+                },
+                current.selector,
+                listId,
+              );
+            },
             3000,
             this.signal,
           );

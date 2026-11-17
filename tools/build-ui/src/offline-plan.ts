@@ -1,7 +1,8 @@
-import { readFile, stat, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolvePinkInstallation } from "./pink-installation.js";
 import { caseContract } from "./case-contract.js";
 import { publicValues } from "./case-inputs.js";
 import { readFinalMaterials, selectFinalizedCases } from "./finalized-cases.js";
@@ -80,11 +81,7 @@ export async function readRunConfiguration(file: string): Promise<RunConfigurati
   return value;
 }
 export async function pinkExecutable(path: string): Promise<string> {
-  const absolute = resolve(path);
-  const info = await stat(absolute);
-  const executable = info.isDirectory() ? join(absolute, "PinK.exe") : absolute;
-  if (!(await stat(executable)).isFile()) throw new Error("未找到指定 PinK.exe");
-  return realpath(executable);
+  return (await resolvePinkInstallation(path)).executable;
 }
 
 export async function createOfflinePlan(options: {
@@ -140,10 +137,8 @@ export async function createOfflinePlan(options: {
   }
   if (options.pink) {
     try {
-      const path = await pinkExecutable(options.pink);
-      const product = JSON.parse(
-        await readFile(join(dirname(path), "resources/app/product.json"), "utf8"),
-      );
+      const { executable: path, productFile } = await resolvePinkInstallation(options.pink);
+      const product = JSON.parse(await readFile(productFile, "utf8"));
       startup.pink = {
         path,
         version: typeof product.pinkVersion === "string" ? product.pinkVersion : undefined,

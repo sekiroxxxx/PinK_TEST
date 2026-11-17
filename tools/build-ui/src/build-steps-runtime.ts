@@ -1,15 +1,16 @@
 import type { Builder } from "./builder.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
-import { configurationEqual } from "./configuration-operations.js";
 import { discoverScenes } from "./case-inputs.js";
 import { TaskObserver } from "./task-observer.js";
 import { waitFor } from "./common.js";
 import { fieldFingerprint } from "./existing-platforms.js";
 import { sensitiveConfigurationField } from "./configuration-steps-contract.js";
 import type { BuildStepsPort } from "./build-steps.js";
-import { stepObservationFields, platformBuildFields } from "./configuration-step-values.js";
+import { stepObservationFields } from "./configuration-step-values.js";
 import { assertBuildOnly } from "./configuration-stages.js";
 import { readStageUi } from "./stage-ui.js";
+import { readForm } from "./configuration-page.js";
+import { readBuildPreferences } from "./build-preferences.js";
 
 export interface StepBuilderBinding {
   builder: Builder;
@@ -25,6 +26,10 @@ export async function createStepBuildPort(
   fields: string[],
   signal: AbortSignal,
   platform?: string,
+  timeouts: { timeoutMs: number; queueTimeoutMs: number } = {
+    timeoutMs: 600_000,
+    queueTimeoutMs: 1_800_000,
+  },
 ) {
   if (Array.isArray(builder) && !builder.length) throw new Error("缺少构建分类适配");
   const bindings = Array.isArray(builder)
@@ -46,16 +51,6 @@ export async function createStepBuildPort(
       throw new ConfigurationOperationError("context", "目标平台缺少构建分类适配", "stop");
     return selected;
   };
-  const required = ["name", "buildPath", "outputName", "startScene", "scenes", "debug"];
-  const keys = [
-    ...new Set([
-      ...required,
-      ...fields,
-      ...(platformBuilders.size
-        ? [...platformBuilders.keys()].flatMap(platformBuildFields)
-        : [...platformBuildFields("openpaas"), ...platformBuildFields("huawei-agc")]),
-    ]),
-  ];
   const scenes = await discoverScenes(project);
   await session.verify();
   const baselineIds = new Set<string>();
@@ -96,7 +91,7 @@ export async function createStepBuildPort(
     await session.verify();
     await prepare(binding, "activate", async () => binding.activate?.());
     await prepare(binding, "install", () =>
-      binding.builder.installProbe([], binding.platforms.includes("openpaas"), keys),
+      binding.builder.installProbe([], binding.platforms.includes("openpaas"), [...new Set(fields)]),
     );
     const baseline = await prepare(binding, "baseline", () => binding.builder.baseline(true));
     const ids = JSON.stringify(baseline.map((t) => t.id).sort());
@@ -115,17 +110,26 @@ export async function createStepBuildPort(
     source: observer,
     baselineIds,
     signal,
-    queueTimeoutMs: 1_800_000,
-    buildTimeoutMs: 600_000,
-    capture: async (operations, selectedFields, supplement) => {
+    queueTimeoutMs: timeouts.queueTimeoutMs,
+    buildTimeoutMs: timeouts.timeoutMs,
+    readSavedOutputName: async (platform) => {
+      await session.verify();
+      const preferences = await readBuildPreferences(project, true);
+      const value = Object.hasOwn(preferences, platform)
+        ? preferences[platform].outputName
+        : undefined;
+      if (value !== undefined && typeof value !== "string")
+        throw new Error("PinK 保存的输出名称不是文本");
+      await session.verify();
+      // PinK treats an absent name and an empty name as the same unset preference.
+      return value ?? "";
+    },
+    capture: async (operations, selectedFields, supplement, verification) => {
       await operations.context.verify();
       const builder = forPlatform(operations.platform);
       const stages = await builder.caseDom(readStageUi);
       assertBuildOnly(stages);
-      const configuration = await builder.readConfiguration(["debug"]);
-      const snapshot = await operations.snapshot([
-        ...new Set([...required, ...platformBuildFields(operations.platform), ...selectedFields]),
-      ]);
+      const snapshot = await operations.snapshot([...new Set(["outputName", ...selectedFields])]);
       const values = Object.fromEntries(
         Object.entries(snapshot.fields)
           .filter(([key]) => !Object.hasOwn(stepObservationFields, key) || key === "bundleConfigs")
@@ -150,49 +154,37 @@ export async function createStepBuildPort(
             sensitiveConfigurationField(key) && typeof value === "string"
               ? fieldFingerprint(value)
               : structuredClone(value);
-      const selected = values.scenes;
-      if (!Array.isArray(selected) || !selected.length)
-        throw new ConfigurationOperationError("precondition", "没有可提交的场景", "blocked");
-      values.scenes = selected.map((value) => {
-        const candidate = scenes.candidates.find((s) => s.path === value || s.uuid === value);
-        if (!candidate)
-          throw new ConfigurationOperationError(
-            "precondition",
-            "UI 场景不能对应到当前工程资源",
-            "blocked",
-          );
-        return candidate.uuid;
-      });
-      const initial = scenes.candidates.find(
-        (scene) =>
-          scene.uuid === configuration.startSceneId || scene.path === configuration.startSceneId,
-      );
-      if (!initial || !(values.scenes as string[]).includes(initial.uuid))
-        throw new ConfigurationOperationError(
-          "precondition",
-          "初始场景无法对应到当前工程的已选资源",
-          "blocked",
-        );
-      values.startScene = initial.uuid;
       await operations.assertSnapshotCurrent(snapshot);
-      if (!configurationEqual(configuration, await builder.readConfiguration(["debug"])))
-        throw new ConfigurationOperationError("snapshot", "配置身份在回读期间发生变化", "stop");
       builder.bindHistoryPlatformTitle(operations.platform, operations.context.title);
+      const resolveScenes = Object.values(verification?.capturedParameters ?? {})
+        .some(({ comparison }) => comparison === "scene-identity" || comparison === "scene-selection");
+      const outputName = values.outputName;
+      if (typeof outputName !== "string" || !outputName.trim())
+        throw new ConfigurationOperationError("precondition", "无法读取用于关联任务的输出名", "blocked");
       return {
-        configuration,
+        configuration: { outputName },
         values,
-        sceneCandidates: structuredClone(scenes.candidates),
+        ...(resolveScenes ? { sceneCandidates: structuredClone(scenes.candidates) } : {}),
         stages: stages.groups,
         ...(supplement ? { preserved: supplement.preserved } : {}),
       };
     },
-    click: (operations, verify) => {
+    click: async (operations, verify, onDispatch) => {
       const builder = forPlatform(operations.platform);
-      return builder.click("button", "构建", undefined, undefined, async () => {
-        await verify();
+      if (!(await operations.primaryBuildEnabled())) {
+        const view = await builder.caseDom(readForm);
+        throw new ConfigurationOperationError(
+          "precondition",
+          "PinK 禁用了构建按钮，未提交任务",
+          "blocked",
+          { diagnostic: { phase: "build-before-click", observations: { alerts: view.alerts } } },
+        );
+      }
+      return builder.clickBuild(async () => {
         await observer.poll();
         assertBuildOnly(await builder.caseDom(readStageUi));
-      });
+        await verify();
+      }, onDispatch);
     },
     assertCard: async (task) => {
       await session.verify();

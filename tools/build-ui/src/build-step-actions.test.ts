@@ -260,6 +260,8 @@ async function observe(
   );
   const build = {
     ...runtime.port,
+    // This fixture models a form whose saved output name always matches its displayed name.
+    readSavedOutputName: async () => String(values.outputName),
     source: {
       tasks: () => tasks,
       assertHealthy: () => {},
@@ -270,8 +272,14 @@ async function observe(
           : t;
       },
     },
-    click: async (_: ConfigurationOperations, verify: () => Promise<void>) => {
+    click: async (
+      _: ConfigurationOperations,
+      verify: () => Promise<void>,
+      onDispatch: (at: number) => void,
+    ) => {
       await verify();
+      const at = Date.now();
+      onDispatch(at);
       events.push("click");
       opened = false;
       // External SDK task fixture follows the product contract, not capture.values or the compiled plan.
@@ -279,7 +287,7 @@ async function observe(
         id: `task-${tasks.length + 1}`,
         platform,
         outputName: "fixture",
-        createdAt: Date.now(),
+        createdAt: at,
         state: "success",
         progress: 1,
         caseOptions: {
@@ -807,7 +815,7 @@ test("AGC rejects package mismatch and changed service bytes before submission; 
       }
       const missingGuard = structuredClone(doc);
       missingGuard.cases[0].steps = missingGuard.cases[0].steps.filter((s) => s.id !== "agc");
-      assert.throws(() => validateConfigurationSteps(missingGuard), /AGC/);
+      assert.doesNotThrow(() => validateConfigurationSteps(missingGuard));
     }
   } finally {
     await w.dispose();
@@ -836,15 +844,62 @@ test("catalog uses retained, dynamic and platform operations without skipping re
       assert.ok(!c.steps.some((s) => s.op === "record"), c.caseId);
       assert.ok(!c.finally.some((s) => s.op === "restore"), c.caseId);
     }
-    const raw = JSON.parse(await readFile(path, "utf8"));
-    // Keep source prerequisites: do not turn unrelated fourth-group assertions into basic builds.
-    const conditional = await catalogToSteps(path, {
+    for (const [platform, fields] of [
+      ["android", ["apiLevel", "appABIs"]],
+      ["google-play", ["apiLevel", "appABIs"]],
+      ["huawei-agc", ["apiLevel", "serviceConfigPath"]],
+    ] as const) {
+      const representative = plan.cases.find((c) => c.caseId === `review.debug.${platform}`)!;
+      assert.equal(representative.status, "ready", JSON.stringify(representative.gaps));
+      const steps = representative.document!.cases[0].steps;
+      const snapshot = steps.find((s) => s.op === "read" && s.scope === "build");
+      assert.ok(snapshot?.op === "read");
+      for (const field of fields) {
+        const key = `packages.${platform}.${field}`;
+        assert.ok(snapshot.fields.includes(key));
+        assert.ok(!steps.some((s) => s.op === "set" && s.field === key));
+      }
+      assert.ok(steps.some((s) => s.op === "build.submit"));
+      assert.ok(!steps.some((s) => s.op === "assert" && s.check === "agc-material"));
+      if (platform === "huawei-agc")
+        assert.ok(steps.some((s) =>
+          s.op === "config.prepare" && s.field === "packages.huawei-agc.apiLevel" && s.value === undefined,
+        ));
+    }
+    const releaseAgc = plan.cases.find((c) => c.caseId === "review.publish.huawei-agc")!;
+    assert.equal(releaseAgc.status, "blocked");
+    assert.ok(releaseAgc.gaps.some((gap) => gap.reason.includes("agcServices.path")));
+    assert.ok(releaseAgc.gaps.every((gap) => gap.kind === "material"));
+    await writeFile(w.agc, "invalid JSON passed to PinK");
+    await writeFile(
+      w.materials,
+      JSON.stringify({
+        bindings: { agcServices: { path: w.agc }, android: { debug: { apiLevel: 28 } } },
+      }),
+    );
+    const explicit = await catalogToSteps(path, {
       project: w.root,
-      groups: "conditional",
-      cases: "conditional.l10n.gate",
+      materials: w.materials,
+      cases: "review.debug.huawei-agc,review.debug.android",
     });
-    assert.ok(conditional.cases.every((c) => c.status === "blocked" && !c.document));
-    assert.equal(new Set(raw.platforms.map((p: { id: string }) => p.id)).size, 18);
+    for (const [platform, field] of [
+      ["huawei-agc", "serviceConfigPath"],
+      ["android", "apiLevel"],
+    ] as const) {
+      const item = explicit.cases.find((c) => c.platform === platform)!;
+      assert.equal(item.status, "ready", JSON.stringify(item.gaps));
+      assert.ok(
+        item.document!.cases[0].steps.some(
+          (s) => s.op === "set" && s.field === `packages.${platform}.${field}`,
+        ),
+      );
+    }
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    await assert.rejects(
+      catalogToSteps(path, { project: w.root, groups: "conditional", cases: "conditional.l10n.gate" }),
+      /cases 须来自所选四组/,
+    );
+    assert.equal(new Set(raw.platforms.map((p: { id: string }) => p.id)).size, 20);
   } finally {
     await w.dispose();
   }

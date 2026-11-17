@@ -31,6 +31,7 @@ export function hiddenCondition(field: string): { field: string; value: CaseValu
 }
 
 export function preparationFields(field: string, target?: CaseValue): string[] | undefined {
+  if (field === "packages.huawei-agc.apiLevel" && target === undefined) return [field];
   if (field === "nativeCodeBundleMode")
     return target === undefined || typeof target === "object" || target === "asmjs"
       ? [field, "wasmCompressionMode"]
@@ -43,7 +44,7 @@ export function preparationFields(field: string, target?: CaseValue): string[] |
 export async function prepareConfigurationWrite(
   operations: ConfigurationOperations,
   field: string,
-  value: CaseValue,
+  value: CaseValue | undefined,
   write: (field: string, value: CaseValue) => Promise<unknown> = (key, target) =>
     operations.set(key, target),
 ) {
@@ -56,6 +57,16 @@ export async function prepareConfigurationWrite(
   const current = await operations.inspect(field);
   if (!current)
     throw new ConfigurationOperationError("precondition", `准备字段未显示：${field}`, "blocked");
+  if (field === "packages.huawei-agc.apiLevel" && value === undefined) {
+    if (
+      current.kind !== "select" ||
+      typeof current.value !== "number" ||
+      !Number.isInteger(current.value)
+    )
+      throw new ConfigurationOperationError("precondition", "无法回读 AGC 当前 API Level", "blocked");
+    await write(field, current.value);
+    return { changed, selected: current.value };
+  }
   if (field.endsWith(".encrypted")) {
     if (current.disabled && !configurationEqual(current.value, value)) await set("debug", false);
   } else if (field === "nativeCodeBundleMode") {

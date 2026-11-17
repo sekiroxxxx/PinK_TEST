@@ -1,4 +1,5 @@
 import type { Builder } from "./builder.js";
+import type { CaseValue } from "./finalized-cases.js";
 import type { CaseControl } from "./case-form.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
 import type { ConfigurationScalar, StandardFieldTarget } from "./configuration-targets.js";
@@ -23,12 +24,12 @@ export interface CandidateObservation {
   items: Array<{ value?: ConfigurationScalar; label: string; disabled: boolean }>;
 }
 interface StandardObservation extends TargetObservation {
-  value?: ConfigurationScalar;
+  value?: ConfigurationScalar | string[];
   valueKind?: string;
   selector?: string;
   listOpen?: boolean;
   listId?: string;
-  candidates?: Array<CandidateObservation["items"][number] & { selector?: string; index?: number }>;
+  candidates?: Array<CandidateObservation["items"][number] & { selector?: string; index?: number; checked?: boolean; nativeValue?: string }>;
   candidatesComplete?: boolean;
 }
 export interface ProbeExpected {
@@ -202,11 +203,12 @@ export function observeStandardField(
   let rows: Element[];
   let direct = false;
   if (locator.kind === "option-key") rows = keyed(locator.key);
-  else if (locator.kind === "label")
+  else if (locator.kind === "label") {
+    const labels = [locator.name, ...(locator.aliases ?? [])];
     rows = [...root.querySelectorAll('[data-slot="field"]')].filter(
-      (row) => label(row) === locator.name,
+      (row) => labels.some((name) => label(row) === name),
     );
-  else {
+  } else {
     const selectors = {
       textbox:
         'input:not([type="hidden"]):not([type="checkbox"]):not([type="number"]),textarea,[role="textbox"]',
@@ -279,21 +281,59 @@ export function observeStandardField(
             el.matches('[role="checkbox"],[role="combobox"]'),
         )
         .filter((el) => !proxyInput(el));
-  if (controls.length !== 1) return { ...result, reason: "unsupported" };
-  const el = controls[0] as HTMLInputElement;
+  const disabled = (element: Element) =>
+    element.getAttribute("aria-disabled") === "true" ||
+    element.hasAttribute("data-disabled") ||
+    (element as HTMLInputElement).disabled === true ||
+    (element as HTMLInputElement).readOnly === true ||
+    element.matches(":disabled");
+  if (target.control === "checkbox-group") {
+    const choices = controls.map((element) => {
+      const role = element.getAttribute("role");
+      const input = element as HTMLInputElement;
+      if (role !== "checkbox" && (element.tagName !== "INPUT" || input.type !== "checkbox")) return;
+      const state = role === "checkbox" ? element.getAttribute("aria-checked") : String(input.checked);
+      const name = (element.getAttribute("aria-label") ??
+        element.closest("label")?.textContent ??
+        (input.labels?.length === 1 ? input.labels[0].textContent : ""))?.trim();
+      if (!visible(element) || !name || (state !== "true" && state !== "false")) return;
+      return { value: name, label: name, checked: state === "true", disabled: disabled(element), selector: path(element) };
+    });
+    if (!choices.length || choices.some((item) => !item))
+      return { ...result, reason: "unsupported" };
+    const candidates = choices.filter((item) => item !== undefined);
+    if (new Set(candidates.map((item) => item.value)).size !== candidates.length)
+      return { ...result, reason: "ambiguous" };
+    return {
+      ...result, control: "checkbox-group", value: candidates.filter((item) => item.checked).map((item) => item.value).sort(),
+      selector: path(row), readable: true, writable: !disabled(row) && candidates.some((item) => !item.disabled),
+      candidates, candidatesComplete: true,
+    };
+  }
+  const controlKind = (el: HTMLInputElement) => {
+    const role = el.getAttribute("role");
+    if (role === "checkbox" || el.type === "checkbox") return "boolean";
+    if (role === "combobox" || el.tagName === "SELECT") return "enum";
+    if (el.type === "number" || role === "spinbutton") return "number";
+    if (
+      el.tagName === "TEXTAREA" ||
+      ["text", "url", "email", "search", "tel"].includes(el.type) ||
+      role === "textbox"
+    ) return "text";
+    return "unsupported";
+  };
+  const matchControl = locator.kind === "label" && locator.matchControl === true;
+  const candidates = (controls as HTMLInputElement[]).filter((el) =>
+    !matchControl || (el.closest('[data-slot="field"]') === row && controlKind(el) === target.control),
+  );
+  if (matchControl && candidates.length === 0 && controls.length > 0)
+    return { ...result, visible: false };
+  if (candidates.length !== 1)
+    return { ...result, reason: matchControl && candidates.length > 1 ? "ambiguous" : "unsupported" };
+  const [el] = candidates;
+  if (matchControl && !visible(el)) return { ...result, reason: "unsupported" };
   const role = el.getAttribute("role");
-  const kind =
-    role === "checkbox" || el.type === "checkbox"
-      ? "boolean"
-      : role === "combobox" || el.tagName === "SELECT"
-        ? "enum"
-        : el.type === "number" || role === "spinbutton"
-          ? "number"
-          : el.tagName === "TEXTAREA" ||
-              ["text", "url", "email", "search", "tel"].includes(el.type) ||
-              role === "textbox"
-            ? "text"
-            : "unsupported";
+  const kind = controlKind(el);
   result.control = kind;
   if (kind !== target.control) return { ...result, reason: "unsupported" };
   const fieldRow = direct
@@ -318,12 +358,6 @@ export function observeStandardField(
       return;
     }
   };
-  const disabled = (element: Element) =>
-    element.getAttribute("aria-disabled") === "true" ||
-    element.hasAttribute("data-disabled") ||
-    (element as HTMLInputElement).disabled === true ||
-    (element as HTMLInputElement).readOnly === true ||
-    element.matches(":disabled");
   if (
     kind === "boolean" &&
     role === "checkbox" &&
@@ -348,10 +382,18 @@ export function observeStandardField(
   if (kind === "enum") {
     if (el.tagName === "SELECT") {
       const select = el as unknown as HTMLSelectElement;
+      const nativeValue = (option: HTMLOptionElement) => {
+        if (option.hasAttribute("data-pink-enum-value")) return encoded(option);
+        if (target.kind !== "number") return option.value;
+        if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(option.value)) return undefined;
+        const number = Number(option.value);
+        return Number.isFinite(number) ? number : undefined;
+      };
       const selected = select.selectedOptions[0];
-      value = selected ? (encoded(selected) ?? selected.value) : select.value;
+      value = selected ? nativeValue(selected) : undefined;
       result.candidates = [...select.options].map((option, index) => ({
-        value: encoded(option) ?? option.value,
+        value: nativeValue(option),
+        nativeValue: option.value,
         label: option.label,
         disabled:
           option.disabled ||
@@ -454,7 +496,9 @@ export class StandardFields {
       value: value.value!,
       selector: value.selector,
       kind:
-        value.control === "text"
+        value.control === "checkbox-group"
+          ? "array"
+          : value.control === "text"
           ? "string"
           : value.control === "boolean"
             ? "boolean"
@@ -462,6 +506,13 @@ export class StandardFields {
               ? "number"
               : "enum",
       disabled: !value.writable,
+      ...(value.candidatesComplete && value.candidates
+        ? { choices: value.candidates.flatMap((item) =>
+            item.value === undefined ? [] : [{
+              value: String(item.value), selector: item.selector ?? "", disabled: item.disabled, checked: item.checked,
+            }],
+          ) }
+        : {}),
     };
   }
   private block(reason: string) {
@@ -511,6 +562,8 @@ export class StandardFields {
     action: (view: StandardObservation) => Promise<T>,
   ): Promise<T> {
     let view = await this.observe(field, target);
+    if (view.readable && view.control === "checkbox-group" && view.candidatesComplete)
+      return action(view);
     if (!view.readable || view.control !== "enum" || !view.selector)
       throw this.unreadable(view, target);
     const opened = view.candidates === undefined && !view.listOpen;
@@ -600,6 +653,7 @@ export class StandardFields {
   }
   async select(field: string, target: StandardFieldTarget, match: CandidateMatch) {
     return this.withCandidates(field, target, async (view) => {
+      if (view.control !== "enum") throw this.block("unsupported");
       const matches = matchCandidates(view.candidates!, match);
       if (
         matches.length !== 1 ||
@@ -618,12 +672,18 @@ export class StandardFields {
       if (changed) {
         const verify = this.guard(field, target, view, { by: "value", value: candidate.value! });
         if (candidate.index !== undefined)
-          await this.builder.caseSelect(view.selector!, candidate.index, async () => {
-            await verify();
-            const current = await this.observe(field, target);
-            if (current.candidates?.[candidate.index!]?.value !== candidate.value)
-              throw new ConfigurationOperationError("snapshot", "原生候选顺序已变化", "stop");
-          });
+          await this.builder.caseSelect(
+            view.selector!,
+            candidate.index,
+            async () => {
+              await verify();
+              const current = await this.observe(field, target);
+              const observed = current.candidates?.[candidate.index!];
+              if (observed?.value !== candidate.value || observed?.nativeValue !== candidate.nativeValue)
+                throw new ConfigurationOperationError("snapshot", "原生候选顺序已变化", "stop");
+            },
+            candidate.nativeValue ?? String(candidate.value),
+          );
         else
           await this.builder.click(
             "case-control",
@@ -650,12 +710,52 @@ export class StandardFields {
       return { changed, selected: { value: candidate.value, label: candidate.label } };
     });
   }
+  private async setCheckboxGroup(field: string, target: StandardFieldTarget, value: CaseValue) {
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string") || new Set(value).size !== value.length)
+      throw this.block("invalid-checkbox-selection");
+    const required = new Set(value);
+    const before = await this.observe(field, target);
+    if (!before.readable || !before.candidatesComplete) throw this.unreadable(before, target);
+    const candidates = before.candidates!;
+    if (value.some((selected) => !candidates.some((item) => item.value === selected)))
+      throw this.block("unavailable-candidate");
+    const changes = candidates.filter((item) => item.checked !== required.has(item.value as string));
+    if (changes.some((item) => item.disabled) || (changes.length && !before.writable))
+      throw this.block("unavailable-candidate");
+
+    // Select replacements first so a nonempty-to-nonempty change does not transiently clear the group.
+    changes.sort((a, b) => Number(a.checked) - Number(b.checked));
+    let expected = before.value as string[];
+    for (const item of changes) {
+      const destination = item.value as string;
+      const next = item.checked
+        ? expected.filter((entry) => entry !== destination)
+        : [...expected, destination].sort();
+      await this.builder.click("case-control", item.selector!, undefined, undefined, async () => {
+        const current = await this.observe(field, target);
+        const candidate = current.candidates?.find((entry) => entry.value === destination);
+        if (!current.writable || !current.candidatesComplete || current.selector !== before.selector ||
+            JSON.stringify(current.value) !== JSON.stringify(expected) || !candidate ||
+            candidate.disabled || candidate.selector !== item.selector)
+          throw new ConfigurationOperationError("snapshot", "复选框组输入前目标或候选状态已变化", "stop");
+      });
+      await waitFor("复选框组回读", async () => {
+        const actual = await this.observe(field, target);
+        return actual.readable && JSON.stringify(actual.value) === JSON.stringify(next) ? true : undefined;
+      }, 15_000, this.signal);
+      expected = next;
+    }
+    return changes.length > 0;
+  }
+
   async set(
     field: string,
     target: StandardFieldTarget,
-    value: ConfigurationScalar,
+    value: CaseValue,
     input?: string,
   ) {
+    if (target.control === "checkbox-group") return this.setCheckboxGroup(field, target, value);
+    if (typeof value === "object") throw this.block("value-type");
     if (target.control === "enum")
       return (await this.select(field, target, { by: "value", value })).changed;
     const before = await this.observe(field, target);

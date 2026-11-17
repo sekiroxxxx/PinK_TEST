@@ -433,24 +433,39 @@ export async function loadModule(context?: {
       const groups = doc.platforms.map((p) => ({
         id: JSON.stringify(["platform", p.id]),
         title: p.label,
-        units: p.combinations
-          .filter((c) => c.template !== "conditional")
-          .flatMap((c) => [
-            nodes.get(JSON.stringify(["combo", p.id, c.id]))!,
-            ...c.variants.map((_, i) =>
-              nodes.get(JSON.stringify(["variant", p.id, c.id, i]))!,
+        units: [
+          ...p.combinations
+            .filter((c) => c.template !== "conditional")
+            .flatMap((c) => [
+              nodes.get(JSON.stringify(["combo", p.id, c.id]))!,
+              ...c.variants.map((_, i) =>
+                nodes.get(JSON.stringify(["variant", p.id, c.id, i]))!,
+              ),
+            ])
+            .map((node) =>
+              unit(node, "按该组合的配置与执行侧规则核验。", [
+                "value:debug",
+                "value:sourceMaps",
+                "value:mainBundleCompressionType",
+                ...(p.id === "web-mobile"
+                  ? ["value:packages.web-mobile.orientation"]
+                  : []),
+              ]),
             ),
-          ])
-          .map((node) =>
-            unit(node, "按该组合的配置与执行侧规则核验。", [
-              "value:debug",
-              "value:sourceMaps",
-              "value:mainBundleCompressionType",
-              ...(p.id === "web-mobile"
-                ? ["value:packages.web-mobile.orientation"]
-                : []),
-            ]),
-          ),
+          ...doc.conditionalScenarios.flatMap((scenario) => {
+            const node = nodes.get(
+              JSON.stringify(["scenario-platform", scenario.id, p.id]),
+            );
+            if (!node?.selectable || !node.definitionId) return [];
+            return [
+              unit(
+                { ...node, title: scenario.title },
+                "按该场景的执行终点和预检结果核验。",
+                [],
+              ),
+            ];
+          }),
+        ],
       }));
       for (const group of doc.formValidation?.cases || []) {
         const samples = group.samples.filter(

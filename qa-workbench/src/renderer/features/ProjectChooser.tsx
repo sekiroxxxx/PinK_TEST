@@ -95,7 +95,7 @@ export function ProjectChooser({
     setPicker("editor");
     setError("");
     try {
-      const path = await window.qa.pickPath("file");
+      const path = await window.qa.pickPath("editor");
       if (
         path &&
         normalized(path) !== normalized(environment?.softwarePath || "")
@@ -319,7 +319,7 @@ export function ProjectChooser({
               编辑器程序位置
               <input
                 value={environment?.softwarePath || ""}
-                placeholder="例如 D:\Tools\PinK\PinK.exe"
+                placeholder="输入编辑器 .app 或 .exe 的绝对路径"
                 onChange={(e) => {
                   setEditingPath(true);
                   updateEditor(e.target.value);

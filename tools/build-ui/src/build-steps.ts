@@ -14,7 +14,7 @@ import {
   observedBuildTask,
   type TaskSource,
 } from "./build-operations.js";
-import { assertBuildTaskValues } from "./build-task-values.js";
+import { assertCapturedTaskParameters } from "./build-task-values.js";
 import { isTerminal, taskTimeout } from "./task-observer.js";
 import { buildStepGroups, buildStepScheduling } from "./build-step-scheduling.js";
 import { stepPreflight, scheduledStepCases } from "./step-preflight.js";
@@ -22,9 +22,10 @@ import type { Configuration, Task } from "./common.js";
 import type { CaseValues } from "./finalized-cases.js";
 import type { SceneCandidate } from "./case-inputs.js";
 import { stepNeedsInputs, type StepInputs } from "./step-inputs.js";
-import type { BuildStepsDocument, BuildStep, BuildStepCase } from "./build-steps-contract.js";
+import type { BuildStepsDocument, BuildStep, BuildStepCase, BuildVerification } from "./build-steps-contract.js";
 import { sensitiveConfigurationField } from "./configuration-steps-contract.js";
 import { readFile } from "node:fs/promises";
+import { waitFor } from "./common.js";
 import { contentHash } from "./plan-integrity.js";
 import { assertExistingGameSelectable } from "./openpaas.js";
 import { requireInitial, cancelFile, clearScenes } from "./configuration-input-actions.js";
@@ -33,6 +34,7 @@ import { assertBuilderHome, type BuilderHomeObservation } from "./builder-checks
 import {
   assertTargetObservation,
   assertCandidateObservation,
+  matchCandidates,
   type TargetObservation,
   type CandidateObservation,
 } from "./standard-fields.js";
@@ -51,7 +53,7 @@ import type {
 } from "./configuration-steps.js";
 
 export interface BuildCapture {
-  configuration: Configuration;
+  configuration: Configuration | Pick<Configuration, "outputName">;
   values: CaseValues;
   preserved?: string[];
   stages?: string[][];
@@ -68,12 +70,18 @@ export interface BuildStepsPort {
   signal: AbortSignal;
   queueTimeoutMs: number;
   buildTimeoutMs: number;
+  readSavedOutputName?(platform: string): Promise<string>;
   capture(
     operations: ConfigurationOperations,
     fields: string[],
     supplement?: BuildSupplement,
+    verification?: BuildVerification,
   ): Promise<BuildCapture>;
-  click(operations: ConfigurationOperations, verify: () => Promise<void>): Promise<number>;
+  click(
+    operations: ConfigurationOperations,
+    verify: () => Promise<void>,
+    onDispatch: (at: number) => void,
+  ): Promise<number>;
   assertCard(task: Task): Promise<void>;
 }
 interface Submission {
@@ -81,24 +89,52 @@ interface Submission {
   submittedAt?: number;
   task?: Task;
   capture: BuildCapture;
+  verification: BuildVerification;
   terminal?: Task;
-  checked: boolean;
   queuedBehindOwned?: boolean;
   collectionAttempted?: boolean;
 }
 
-function assertParameters(task: Task, platform: string, capture: BuildCapture) {
+function assertMappedTaskParameters(
+  task: Task,
+  capture: BuildCapture,
+  mapping: BuildVerification["parameters"],
+  phase: "入队" | "终态",
+) {
+  for (const [field, path] of Object.entries(mapping ?? {})) {
+    const options = task.caseOptions;
+    if (
+      !options || !Object.hasOwn(options, path) ||
+      options[path] === undefined ||
+      !Object.hasOwn(capture.values, field) ||
+      !configurationEqual(options[path], capture.values[field])
+    )
+      throw new ConfigurationOperationError(
+        "assertion",
+        `${phase}任务参数与配置回读不一致：${field} → ${path}`,
+        "failed",
+        {
+          diagnostic: {
+            phase: phase === "入队" ? "build-submission-parameters" : "build-terminal-parameters",
+            observations: {
+              field,
+              path,
+              ...(typeof capture.values[field] === "number" ? { expected: capture.values[field] } : {}),
+              ...(typeof options?.[path] === "number" ? { actual: options[path] } : {}),
+            },
+          },
+        },
+      );
+  }
+}
+
+function assertTaskIdentity(task: Task, platform: string, capture: BuildCapture) {
   if (task.platform !== platform || task.outputName !== capture.configuration.outputName)
     throw new ConfigurationOperationError(
       "assertion",
       "任务平台或输出名称与提交快照不一致",
       "failed",
     );
-  assertBuildTaskValues(task, {
-    values: capture.values,
-    preserved: capture.preserved ?? [],
-    sceneCandidates: capture.sceneCandidates,
-  });
 }
 
 export async function runBuildSteps(
@@ -106,7 +142,9 @@ export async function runBuildSteps(
   env: ConfigurationStepsEnvironment,
   inputs?: StepInputs,
 ) {
-  const preflight = new Map(stepPreflight(document, inputs?.preview).map((c) => [c.caseId, c]));
+  const preflight = new Map(
+    (env.preflight ?? stepPreflight(document, inputs?.preview)).map((c) => [c.caseId, c]),
+  );
   const ready = document.cases.filter((c) => preflight.get(c.caseId)!.status === "ready");
   if (ready.some((c) => c.steps.some((s) => s.op === "config.open")) && !env.closeConfiguration)
     throw new Error("v2 缺少配置页关闭适配");
@@ -345,6 +383,13 @@ export async function runBuildSteps(
     };
     let active: { id: string; operations: ConfigurationOperations } | undefined;
     let original: ConfigurationRecord | undefined;
+    const readSavedOutputName =
+      c.steps.some((step) => step.op === "build.submit") &&
+      c.finally.some((step) => step.op === "restore")
+        ? env.build?.readSavedOutputName
+        : undefined;
+    let savedOutputName: string | undefined;
+    let verifySavedOutputNameOnClose = false;
     let stageOriginal: StageRecord | undefined;
     const stageSnapshots = new Map<string, StageSnapshot>();
     const observations = new Map<
@@ -408,10 +453,14 @@ export async function runBuildSteps(
         );
       }
       for (const check of guards.values()) await check(operations);
+      const submit = c.steps.find(
+        (action) => action.op === "build.submit" && action.snapshot === step.id,
+      );
       return env.build!.capture(
         operations,
         step.fields.filter((field) => !Object.hasOwn(supplemental.values, field)),
         supplemental,
+        submit?.op === "build.submit" ? submit.verification : undefined,
       );
     };
     const failure = async (out: ConfigurationStepResult, error: unknown) => {
@@ -441,7 +490,7 @@ export async function runBuildSteps(
       if (c.onFailure === "stop") result.stopFollowingCases = true;
       if (typed && ["context", "submission", "task"].includes(typed.code))
         unsafe = unsafeContext = true;
-      if (out.operation === "restore" || out.operation === "stage.restore") {
+      if (out.operation === "restore" || out.operation === "stage.restore" || typed?.code === "restore") {
         result.restoration = "failed";
         unsafe = true;
         unsafeContext = true;
@@ -547,13 +596,44 @@ export async function runBuildSteps(
             out.output = value;
             break;
           }
-          case "config.select":
-            out.output = await page(step.page).selectCandidate(step.field, step.candidate);
+          case "config.select": {
+            const operations = page(step.page);
+            if (!step.fallback) {
+              out.output = await operations.selectCandidate(step.field, step.candidate!);
+              break;
+            }
+            const { field, value, mode } = step.fallback;
+            const resolved = caseInputs ? (await caseInputs.resolve(field, value, operations)).value : value;
+            if (typeof resolved !== "string" || !resolved.trim())
+              throw new ConfigurationOperationError("precondition", "用例需填写自定义文本", "blocked");
+            const observed = await operations.candidates(step.field);
+            if (!observed.complete || observed.items.some((item) => !item.disabled && item.value === undefined))
+              throw new ConfigurationOperationError("precondition", "候选观察不完整或缺少实际候选值", "blocked");
+            const real = observed.items.filter((item) => item.value !== undefined && item.value !== mode);
+            const matches = step.candidate
+              ? matchCandidates(real, step.candidate)
+              : real.filter((item) => !item.disabled);
+            if (matches.length > 1)
+              throw new ConfigurationOperationError("precondition", "有多个匹配候选，请显式指定", "blocked");
+            const [team] = matches;
+            if (team && !team.disabled) {
+              const selection = await operations.selectCandidate(step.field, { by: "value", value: team.value! });
+              out.output = { selection: "candidate", ...selection as object };
+              break;
+            }
+
+            const custom = await operations.selectCandidate(step.field, { by: "value", value: mode });
+            const changed = await operations.set(field, resolved);
+            operations.check("custom-readback", field, configurationEqual((await operations.read(field)).value, resolved));
+            out.output = { selection: "custom", ...custom as object, field, textChanged: changed };
             break;
+          }
           case "config.open": {
             if (!cleanup) {
               await env.verifySource?.();
               await inputs?.verify();
+              if (readSavedOutputName && savedOutputName === undefined)
+                savedOutputName = await readSavedOutputName(requirePlatform());
             }
             if (active) {
               if (!cleanup)
@@ -604,6 +684,29 @@ export async function runBuildSteps(
             }
             operations.context.invalidate();
             active = undefined;
+            if (verifySavedOutputNameOnClose) {
+              try {
+                await waitFor(
+                  "原输出名称保存",
+                  async () =>
+                    (await readSavedOutputName!(requirePlatform())) === savedOutputName
+                      ? true
+                      : undefined,
+                  10_000,
+                  env.build!.signal,
+                );
+              } catch (cause) {
+                throw new ConfigurationOperationError(
+                  "restore",
+                  "关闭配置页后原输出名称落盘校验失败",
+                  "stop",
+                  { cause, recovery: { phase: "verify-saved-output-name", field: "outputName" } },
+                );
+              }
+              verifySavedOutputNameOnClose = false;
+              result.restoration = "passed";
+              out.output = { savedOutputName: "matched" };
+            }
             break;
           }
           case "record":
@@ -669,16 +772,32 @@ export async function runBuildSteps(
             const operations = page(step.page),
               expected = structuredClone(step.expected);
             if (caseInputs) {
-              for (const [field, value] of Object.entries(expected.differs ?? {}))
-                expected.differs![field] = (
-                  await caseInputs.resolve(field, value, operations)
-                ).value;
+              for (const checks of [expected.matches, expected.differs]) {
+                if (!checks) continue;
+                for (const [field, value] of Object.entries(checks))
+                  checks[field] = (await caseInputs.resolve(field, value, operations)).value;
+              }
               for (const condition of expected.emptyWhen ?? [])
                 condition.value = (
                   await caseInputs.resolve(condition.field, condition.value, operations)
                 ).value;
             }
             out.output = await requireInitial(operations, expected);
+            break;
+          }
+          case "restore.fields": {
+            const operations = page(step.page);
+            for (const field of step.fields) {
+              const value = original?.initial.get(field);
+              if (!value)
+                throw new ConfigurationOperationError("precondition", `缺少已记录原值：${field}`, "blocked");
+              await operations.restoreControl(field, value);
+              operations.check(
+                "restore-field", field,
+                configurationEqual((await operations.read(field)).value, value.value),
+              );
+            }
+            out.output = { restored: step.fields };
             break;
           }
           case "input.cancel-file":
@@ -710,7 +829,7 @@ export async function runBuildSteps(
             break;
           case "config.prepare": {
             const operations = page(step.page);
-            const target = caseInputs
+            const target = caseInputs && step.value !== undefined
               ? (await caseInputs.resolve(step.field, step.value, operations)).value
               : step.value;
             out.output = await prepareConfigurationWrite(operations, step.field, target);
@@ -839,9 +958,21 @@ export async function runBuildSteps(
             const ui = await operations.snapshot([...new Set([...step.fields, ...extraFields])]);
             const buildCapture =
               step.scope === "build" ? await capture(operations, step) : undefined;
+            const observation = step.observeState
+              ? {
+                  buildEnabled: ui.button,
+                  fields: Object.fromEntries(await Promise.all(step.fields.map(async (field) => {
+                    const control = ui.fields[field];
+                    return [field, control
+                      ? { visible: true, disabled: control.disabled, promptPresent: (await operations.alerts(field)).length > 0 }
+                      : { visible: false }];
+                  }))),
+                }
+              : undefined;
             await operations.assertSnapshotCurrent(ui);
             snapshots.set(step.id, { ui, capture: buildCapture, definition: step });
             out.output = {
+              ...(observation ? { observation } : {}),
               snapshot: step.id,
               scope: step.scope ?? "configuration",
               fields: Object.fromEntries(
@@ -859,7 +990,7 @@ export async function runBuildSteps(
             const submission: Submission = {
               attempted: false,
               capture: structuredClone(snapshot.capture!),
-              checked: false,
+              verification: step.verification!,
             };
             submissions.set(step.id, submission);
             const verify = async () => {
@@ -875,6 +1006,7 @@ export async function runBuildSteps(
                   "提交前配置身份或选项发生变化",
                   "stop",
                 );
+              checkTasks();
             };
             const accepted = await submitBuild({
               source: env.build!.source,
@@ -882,13 +1014,13 @@ export async function runBuildSteps(
               platform: requirePlatform(),
               outputName: submission.capture.configuration.outputName,
               verify,
-              click: () => env.build!.click(operations, verify),
+              click: (onDispatch) => env.build!.click(operations, verify, onDispatch),
               signal: env.build!.signal,
-              onAttempt: async (at) => {
+              onAttempt: (at) => {
                 attempted = true;
                 submission.attempted = true;
                 submission.submittedAt = at;
-                await publish();
+                void publish().catch(() => {});
               },
             });
             // Retain ownership before parameter assertions so failed cases still collect this task.
@@ -909,7 +1041,17 @@ export async function runBuildSteps(
             };
             operations.context.invalidate();
             active = undefined;
-            assertParameters(accepted.task, requirePlatform(), submission.capture);
+            const { parameters, capturedParameters, noNextStages } = submission.verification;
+            assertMappedTaskParameters(accepted.task, submission.capture, parameters, "入队");
+            assertCapturedTaskParameters(
+              accepted.task,
+              { ...submission.capture, preserved: submission.capture.preserved ?? [] },
+              capturedParameters ?? {},
+              "submission",
+              noNextStages,
+            );
+            if (Object.keys(parameters ?? {}).length || Object.keys(capturedParameters ?? {}).length)
+              out.output = { ...out.output as object, parameters: "matched" };
             break;
           }
           case "build.wait": {
@@ -978,6 +1120,10 @@ export async function runBuildSteps(
               for (const field of step.fields) {
                 const before = baseline.fields[field],
                   current = await operations.inspect(field);
+                if (step.ifVisible && (!before || !current)) {
+                  (out.output as unknown[]).push({ field, outcome: "not-visible-in-both-snapshots" });
+                  continue;
+                }
                 (out.output as unknown[]).push(
                   operations.check(
                     "unchanged",
@@ -1044,15 +1190,35 @@ export async function runBuildSteps(
                 value = finished.get(step.result)!;
               if (value.reference !== step.task || value.task.id !== submission.task?.id)
                 throw new ConfigurationOperationError("context", "终态结果不属于指定任务", "stop");
-              assertBuildSucceeded(value.task);
-              assertParameters(value.task, requirePlatform(), submission.capture);
-              await env.build!.assertCard(value.task);
-              submission.checked = true;
+              if (step.expected.state === "success") {
+                assertBuildSucceeded(value.task);
+              } else if (value.task.state !== step.expected.state) {
+                throw new ConfigurationOperationError(
+                  "assertion",
+                  `预期构建终态 ${step.expected.state}，实际 ${value.task.state}`,
+                  "failed",
+                );
+              }
+              const { parameters, successCard } = step.expected;
+              if (parameters) {
+                assertTaskIdentity(value.task, requirePlatform(), submission.capture);
+                assertMappedTaskParameters(
+                  value.task, submission.capture, submission.verification.parameters, "终态",
+                );
+                assertCapturedTaskParameters(
+                  value.task,
+                  { ...submission.capture, preserved: submission.capture.preserved ?? [] },
+                  submission.verification.capturedParameters ?? {},
+                  "terminal",
+                  submission.verification.noNextStages,
+                );
+              }
+              if (successCard) await env.build!.assertCard(value.task);
               out.output = {
                 taskId: value.task.id,
                 state: value.task.state,
-                parameters: "matched",
-                card: "passed",
+                ...(parameters ? { parameters: "matched" } : {}),
+                ...(successCard ? { card: "passed" } : {}),
               };
             } else if (step.check === "builder-state") {
               const snapshot = builderSnapshots.get(step.snapshot);
@@ -1089,14 +1255,31 @@ export async function runBuildSteps(
               out.output = await active!.operations.assertState(step.field, step.expected);
             break;
           }
-          case "restore":
+          case "restore": {
             if (!original) {
               out.output = { reason: "尚未取得原值记录" };
               return;
             }
-            await page(step.page).restore(original, undefined, step.reopen ?? false);
-            result.restoration = "passed";
+            const operations = page(step.page);
+            const originalName = savedOutputName;
+            const restoreSavedOutputName = readSavedOutputName && originalName !== undefined
+              ? async () => {
+                  const stored = await readSavedOutputName(requirePlatform());
+                  if (stored === originalName && !original!.mutated &&
+                      ![...submissions.values()].some((submission) => submission.attempted))
+                    return;
+                  const visible = (await operations.read("outputName")).value;
+                  // A same-value input produces no change event even if the persisted name differs.
+                  if (visible === originalName && stored !== originalName)
+                    await operations.set("outputName", originalName === "" ? stored : "");
+                  await operations.set("outputName", originalName);
+                }
+              : undefined;
+            await operations.restore(original, undefined, step.reopen ?? false, restoreSavedOutputName);
+            if (restoreSavedOutputName) verifySavedOutputNameOnClose = true;
+            else result.restoration = "passed";
             break;
+          }
         }
         out.outcome = "passed";
       } catch (error) {
@@ -1158,7 +1341,6 @@ export async function runBuildSteps(
       if (
         !submission.task ||
         submission.terminal ||
-        submission.checked ||
         submission.collectionAttempted
       )
         continue;
@@ -1175,11 +1357,7 @@ export async function runBuildSteps(
       result.steps.splice(index < 0 ? result.steps.length : index, 0, out);
       try {
         const task = await collect(reference, submission);
-        if (task) {
-          out.output = { taskId: task.id, state: task.state };
-          assertBuildSucceeded(task);
-          assertParameters(task, requirePlatform(), submission.capture);
-        }
+        if (task) out.output = { taskId: task.id, state: task.state };
         out.outcome = "passed";
       } catch (error) {
         await failure(out, error);

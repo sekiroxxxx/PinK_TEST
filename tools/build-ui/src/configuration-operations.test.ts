@@ -93,10 +93,40 @@ test("independent operations compose record, set, read, assertions and restore",
     2,
   );
   await f.operations.assertPrompt("name", { kind: "none" });
+  await assert.rejects(f.operations.assertPrompt("name", { kind: "present" }));
   await f.operations.assertState("name", { visible: true, disabled: false });
   await f.operations.restore(record);
   assert.deepEqual(f.values, { name: "", debug: false });
+  await f.operations.assertPrompt("name", { kind: "present" });
   await f.operations.assertPrompt("name", { kind: "contains", text: "required" });
+});
+
+test("restore reselects languages before restoring the disabled dropdowns", async () => {
+  const map = "packages.localization-editor.targetLanguageMap";
+  const preferred = "packages.localization-editor.defaultLanguage";
+  const fallback = "packages.localization-editor.fallbackLanguage";
+  const original = { [map]: { en: { locale: "en", value: true } }, [preferred]: "en", [fallback]: "en" };
+  const f = fixture(original);
+  const inspect = f.port.inspect;
+  f.port.inspect = async (field) => {
+    const control = await inspect(field);
+    if (control && (field === preferred || field === fallback)) {
+      control.disabled = !Object.keys(f.values[map] as object).length;
+      if (control.disabled) control.value = "";
+    }
+    return control;
+  };
+  const restoreControl = f.port.restoreControl;
+  f.port.restoreControl = async (field, before) => {
+    assert.equal((await f.port.inspect(field))?.disabled, false);
+    return restoreControl(field, before);
+  };
+  const record = await f.operations.record([map, preferred, fallback]);
+  await f.operations.set(map, {});
+  assert.equal((await f.port.inspect(fallback))?.disabled, true);
+  await f.operations.restore(record);
+  assert.equal(f.writes[1], map);
+  assert.deepEqual(f.values, original);
 });
 
 test("a write attempt and an external UI edit both invalidate a prior snapshot", async () => {

@@ -330,57 +330,17 @@ const extraRefs = {
   ],
   "openpaas:versionName": ["design.openpaas.2", "design.openpaas.5"],
 };
-// Current field identity comes from the 1958 package, not every property in an SDK schema.
-// Observation values are intentionally discarded; only case definitions supply targets.
-const currentRun = "2026-10-20T08-16-36-302Z-configuration";
-const currentReport = JSON.parse(
-  await readFile(join(root, "results", currentRun, "result.json"), "utf8"),
-);
-const openAuditPath =
-  "2026-10-20-current-platform-audit/openpaas-and-platforms.json";
-const openAudit = JSON.parse(
-  await readFile(join(root, "results", openAuditPath), "utf8"),
-);
-const cards = JSON.parse(
-  await readFile(
-    join(root, "results/2026-10-20-current-platform-audit/platform-cards.json"),
-    "utf8",
-  ),
-);
-const observedPlatforms = cards.flatMap((g) =>
-  g.cards.filter((c) => c.visible).map((c) => `${g.category}:${c.label}`),
-);
-const registeredPlatforms = platformCatalog.map(
-  (p) => `${p.category}:${p.label}`,
-);
-if (
-  observedPlatforms.length !== registeredPlatforms.length ||
-  observedPlatforms.some((p) => !registeredPlatforms.includes(p))
-)
-  throw new Error(
-    "Current platform cards differ from catalogue; refresh UI evidence first",
-  );
-const snapshots = new Map(
-  currentReport.cases.map((c) => [
-    c.platform,
-    {
-      fields: c.initial.fields,
-      custom: c.initial.unkeyedFields,
-      source: {
-        label: "当前 UI · PinK 0.0.2.0（1958）· 2026-10-20",
-        href: `../results/${currentRun}/result.json`,
-      },
-    },
-  ]),
-);
-snapshots.set("openpaas", {
-  fields: openAudit.openpaas.expanded.fields,
-  custom: openAudit.openpaas.expanded.unkeyedFields,
-  source: {
-    label: "当前 OpenPaaS UI（网络超时展开）· 1958",
-    href: `../results/${openAuditPath}`,
-  },
-});
+// Checked-in presentation metadata contains labels and control types, never form values.
+const uiBindings = JSON.parse(await readFile(new URL("./ui-bindings.json", import.meta.url), "utf8"));
+const uiSources = {
+  ios: { label: "iOS 表单 · PinK 0.0.2.1", href: "../docs/pink-build-combination-design.md#apple-平台覆盖" },
+  mac: { label: "macOS 表单 · PinK 0.0.2.1", href: "../docs/pink-build-combination-design.md#apple-平台覆盖" },
+  openpaas: { label: "OpenPaaS 表单 · PinK 0.0.2.0（1958）", href: "../results/2026-10-20-current-platform-audit/openpaas-and-platforms.json" },
+};
+const originalUiSource = {
+  label: "构建表单 · PinK 0.0.2.0（1958）",
+  href: "../results/2026-10-20T08-16-36-302Z-configuration/result.json",
+};
 const excludedFields = new Map([
   [
     "packages.openpaas.privatePemPath",
@@ -392,143 +352,10 @@ const excludedFields = new Map([
     "当前 vivo 自定义表单没有此控件",
   ]),
 ]);
-const customMap = {
-  全部构建时构建此平台: "custom-common:includeInAll",
-  游戏包名: "package",
-  屏幕方向: "deviceOrientation",
-  使用调试秘钥库: "useDebugKey",
-  "private.pem 路径": "privatePemPath",
-  "certificate.pem 路径": "certificatePemPath",
-  "OpenPaaS 游戏": "appid",
-  "XMLHttpRequest 超时时间": "networkTimeout.XMLHttpRequest",
-  "Websocket 超时时间": "networkTimeout.Websocket",
-  "uploadFile 超时时间": "networkTimeout.uploadFile",
-  "downloadFile 超时时间": "networkTimeout.downloadFile",
-  "加密 JS": "encrypted",
-  "JS 加密密钥": "xxteaKey",
-  "Zip 压缩": "compressZip",
-  任务调度系统: "JobSystem",
-  "Job System": "JobSystem",
-  "API Level": "apiLevel",
-  "Target API Level": "apiLevel",
-  "APP ABI": "appABIs",
-  "支持的 ABI": "appABIs",
-  使用调试密钥库: "useDebugKeystore",
-  密钥库路径: "keystorePath",
-  密钥库密码: "keystorePassword",
-  密钥库别名: "keystoreAlias",
-  密钥库别名密码: "keystoreAliasPassword",
-  "可调整大小的 Activity": "resizeableActivity",
-  最大宽高比: "maxAspectRatio",
-  "Google Play Instant": "androidInstant",
-  "Intent 过滤器": "remoteUrl",
-  "压缩 .so 文件": "isSoFileCompressed",
-  "Compress .so files": "isSoFileCompressed",
-  "Built in Play Billing": "googleBilling",
-  "Input SDK": "inputSDK",
-  自定义图标: "customIcon",
-  "CMake Generator": "vsData",
-  WEBGPU: "useWebGPU",
-  "globalThis 全局变量适配": "globalAdapter",
-  全局变量: "globalVariable",
-  "应用 ID 名称": "packageName",
-};
 const activeCase = (c) =>
   !["historical", "not-applicable", "manual", "planned"].includes(
     c.applicability?.status,
   );
-function bindingsFor(platform, snapshot) {
-  const bindings = new Map();
-  const bind = (key, field, choice) => {
-    if (excludedFields.has(key)) return;
-    const rows = bindings.get(key) ?? [];
-    rows.push({
-      label: field.label.replace(/^\*/, ""),
-      ...(choice ? { choice } : {}),
-      kind: field.key ? "keyed" : "custom",
-      visible: field.visible,
-      controls: field.controls.map(({ type, disabled }) => ({
-        type,
-        disabled,
-      })),
-    });
-    bindings.set(key, rows);
-  };
-  for (const f of snapshot.fields) bind(f.key, f);
-  for (const f of snapshot.custom) {
-    if (
-      platform === "google-play" &&
-      ["渲染后端", "屏幕方向"].includes(f.label)
-    ) {
-      const choices =
-        f.label === "渲染后端"
-          ? {
-              "renderBackEnd.vulkan": "Vulkan",
-              "renderBackEnd.gles3": "GLES 2/3",
-              "renderBackEnd.gles2": "GLES2",
-            }
-          : {
-              "orientation.portrait": "竖屏",
-              "orientation.upsideDown": "倒竖屏",
-              "orientation.landscapeLeft": "左横屏",
-              "orientation.landscapeRight": "右横屏",
-            };
-      for (const [key, label] of Object.entries(choices))
-        bind(`packages.${platform}.${key}`, f, label);
-    } else {
-      const tail = customMap[f.label];
-      if (!tail)
-        throw new Error(
-          `Unmapped current custom control: ${platform}: ${f.label}`,
-        );
-      bind(
-        tail.startsWith("custom-common:")
-          ? tail
-          : `packages.${platform}.${tail}`,
-        f,
-      );
-    }
-  }
-  // A single build-path row contains two distinct UI inputs.
-  bind("outputName", {
-    ...snapshot.fields.find((f) => f.key === "buildPath"),
-    label: "输出名",
-  });
-  bindings.get("outputName")[0].position = "构建路径行中的输出名输入框";
-  if (platform === "web-desktop")
-    bind("md5CacheOptions.handleTemplateMd5Link", {
-      ...snapshot.fields.find((f) => f.key === "md5Cache"),
-      label: "处理模板中的 MD5 链接",
-    });
-  if (platform === "web-desktop")
-    bindings.get("md5CacheOptions.handleTemplateMd5Link")[0].position =
-      "MD5 行中的第二个复选框，无独立 data-option-key";
-  // Conditionally absent controls are registered in the current custom view/schema.
-  const conditional = [];
-  if (
-    bindings.has("nativeCodeBundleMode") &&
-    !bindings.has("wasmCompressionMode")
-  )
-    bindings.set("wasmCompressionMode", [
-      { label: "Wasm 压缩", kind: "conditional", visible: false, controls: [] },
-    ]);
-  if (["android", "windows", "ohos", "harmonyos-next"].includes(platform))
-    conditional.push(["xxteaKey", "JS 加密密钥"], ["compressZip", "Zip 压缩"]);
-  if (platform === "taobao-mini-game") {
-    conditional.push(["globalVariable", "全局变量"]);
-    bindings.set("wasmCompressionMode", [
-      { label: "Wasm 压缩", kind: "conditional", visible: false, controls: [] },
-    ]);
-  }
-  if (platform === "google-play")
-    conditional.push(["remoteUrl", "Intent 过滤器"]);
-  for (const [key, label] of conditional)
-    if (!bindings.has(`packages.${platform}.${key}`))
-      bindings.set(`packages.${platform}.${key}`, [
-        { label, kind: "conditional", visible: false, controls: [] },
-      ]);
-  return bindings;
-}
 function conditionsFor(platform, key, values) {
   const tail = key.replace(`packages.${platform}.`, "");
   const value = (name) => values[`packages.${platform}.${name}`];
@@ -742,9 +569,10 @@ for (const platform of platformCatalog) {
   const own = data.cases.filter(
     (c) => c.platform === platform.id && activeCase(c),
   );
-  const snapshot = snapshots.get(platform.id);
-  if (!snapshot) throw new Error(`Missing current UI: ${platform.id}`);
-  const bindings = bindingsFor(platform.id, snapshot);
+  const metadata = uiBindings[platform.id];
+  if (!metadata) throw new Error(`Missing current UI: ${platform.id}`);
+  const bindings = new Map(Object.entries(metadata));
+  const uiSource = uiSources[platform.id] ?? originalUiSource;
   const p = profiles.baseCombinationPlatforms.find((p) => p.id === platform.id);
   const priority = profiles.platforms.some((p) => p.id === platform.id);
   const fieldMap = new Map();
@@ -776,8 +604,8 @@ for (const platform of platformCatalog) {
       bindings: uiBindings,
     });
   };
-  for (const f of snapshot?.fields ?? [])
-    if (f.visible) add(f.key, undefined, f.label, snapshot.source);
+  for (const [key, rows] of bindings)
+    if (rows[0].visible && rows[0].kind === "keyed") add(key, undefined, rows[0].label, uiSource);
   for (const f of priority
     ? profiles.specialFields(p)
     : existingFields(platform.id))
@@ -804,7 +632,14 @@ for (const platform of platformCatalog) {
         scenario.valuesByPlatform[platform.id] ?? {},
       ))
         add(key, undefined, undefined, source);
-      return scenario;
+      return {
+        ...scenario,
+        enableConditions: scenario.enableConditions ?? scenario.materials,
+        inputs: scenario.inputs ?? scenario.valuesByPlatform[platform.id] ?? {},
+        steps: scenario.steps ?? [],
+        checkpoints: scenario.checkpoints ?? [],
+        endpoint: scenario.endpoint ?? (scenario.executionEndpoint === "ui" ? "配置回读和恢复" : "构建任务终态"),
+      };
     });
     const preferred = [
       "debug",
@@ -853,7 +688,7 @@ for (const platform of platformCatalog) {
   });
   // Complete visible fields and registered conditional children share one canonical identity.
   for (const key of bindings.keys())
-    add(key, contracts.get(key), undefined, snapshot.source);
+    add(key, contracts.get(key), undefined, uiSource);
   presentation.platforms.push({
     id: platform.id,
     name: platform.label,

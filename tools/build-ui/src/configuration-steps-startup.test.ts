@@ -132,11 +132,22 @@ test("cached contracts and fresh CLI reject a changed runtime dependency and req
       join(root, "project"),
       "--results",
       results,
+      "--timeout",
+      "43",
+      "--queue-timeout",
+      "61",
     ];
     const preview = join(root, "preview.json");
     await exec(process.execPath, [cli, ...args, "--preview", "--output", preview]);
     const plan = JSON.parse(await readFile(preview, "utf8"));
     assert.deepEqual(plan.executor, identity);
+    assert.equal(plan.startup.timeoutMs, 43_000);
+    assert.equal(plan.startup.queueTimeoutMs, 61_000);
+    const mismatchedTimeout = args.map((arg) => arg === "61" ? "62" : arg);
+    await assert.rejects(
+      exec(process.execPath, [cli, ...mismatchedTimeout, "--check-plan", "--expected-plan", preview]),
+      /预览计划不符/,
+    );
     await exec(process.execPath, [cli, ...args, "--check-plan", "--expected-plan", preview]);
 
     const legacyBody = { ...plan };

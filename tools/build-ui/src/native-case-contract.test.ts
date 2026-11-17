@@ -214,6 +214,7 @@ test("new platform and standard field definitions are carried by native catalog,
       id: p.id,
       label: p.label,
       configurationTitle: p.label,
+      categoryId: "qa-added",
       fields: { qaQuality: { kind: "string", control: "enum" } },
     },
   ];
@@ -235,10 +236,21 @@ test("new platform and standard field definitions are carried by native catalog,
   renamed.category = "QA 新增显示分类";
   assert.deepEqual(validateConfigurationTargets([renamed]), [renamed]);
   assert.ok(!describeNativeCaseCapabilities().targetDescription.required.includes("category"));
+  const schema = describeNativeCaseCapabilities().targetsSchema.items;
+  assert.ok(schema);
+  assert.equal(schema.properties?.categoryId?.type, "string");
+  assert.ok(!schema.required?.includes("categoryId"));
+  assert.throws(
+    () => validateConfigurationTargets([{ ...renamed, categoryId: " qa-added " }]),
+    /categoryId/,
+  );
   assert.equal(configurationStepsPlan(loaded).execution.willSubmit, false);
-  const blocked = await loadNativeCases(f.file, { project: f.root, cases: "qa.publish" });
-  assert.equal(blocked.document.cases.length, 0);
-  assert.match(blocked.catalog!.cases[0].gaps.map((g) => g.reason).join(";"), /新标准平台/);
+  const build = await loadNativeCases(f.file, { project: f.root, cases: "qa.publish" });
+  assert.equal(build.catalog!.cases[0].status, "ready");
+  assert.equal(configurationStepsPlan(build).execution.willSubmit, true);
+  assert.equal(build.document.schemaVersion, 2);
+  const submit = build.document.cases[0].steps.find((step) => step.op === "build.submit");
+  assert.deepEqual(submit?.verification?.capturedParameters?.qaQuality, {});
   // A UI-only document can be read without a fabricated four-group wrapper.
   const generated = configurationCheckDocument({
     caseId: "qa.custom",
@@ -325,7 +337,7 @@ test("explicit mixed enum descriptors preserve typed inputs through loading and 
   ])
     assert.throws(
       () => validateConfigurationTargets([{ ...target, fields: { sourceMaps: field } }]),
-      /标准文本/,
+      /标准字段类型/,
     );
   assert.throws(
     () =>

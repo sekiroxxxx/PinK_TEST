@@ -1,10 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { webDevGateway } from "./src/development/webDevGateway";
 
-const moduleRoot = resolve(homedir(), "Desktop/PinK-Test");
+const moduleRoot = resolve(import.meta.dirname, "..");
 
 export default defineConfig({
   resolve: {

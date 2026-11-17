@@ -14,6 +14,15 @@ const object = (value: unknown): Obj =>
     ? (value as Obj)
     : {};
 
+export function standardTargetLabel(target: Obj) {
+  const platform = String(target.label || target.id);
+  const { category, categoryId } = target;
+  if (category && categoryId)
+    return `${category}（${categoryId}） / ${platform}`;
+  const categoryLabel = category || categoryId;
+  return categoryLabel ? `${categoryLabel} / ${platform}` : platform;
+}
+
 // This is an editor projection of the module's target schema. The module still
 // validates matching, supported controls, dependencies and executable inputs.
 export function standardTargets(
@@ -88,7 +97,7 @@ export function standardTargets(
           : [],
         children: targets(doc).map((target): EditNode => ({
           id: nodeId(String(target.id)),
-          title: String(target.label || target.id),
+          title: standardTargetLabel(target),
           badge: "对象描述",
           selectable: false,
           fields: [

@@ -56,8 +56,8 @@ try {
       cwd: root,
       stdio: ["ignore", "inherit", "inherit"],
       windowsHide: true,
-      // Separate the Windows process group so Ctrl+C can request safe cleanup.
-      detached: process.platform === "win32",
+      // Give the launcher time to request safe cleanup before Electron exits.
+      detached: true,
       env: {
         ...process.env,
         QA_WEB_DEV_SERVICE: "1",

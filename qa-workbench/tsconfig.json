@@ -11,7 +11,7 @@
     "esModuleInterop": true,
     "types": ["vite/client"],
     "paths": {
-      "@pink-build/*": ["../../../../../Desktop/PinK-Test/tools/build-ui/src/*"]
+      "@pink-build/*": ["../tools/build-ui/src/*"]
     }
   },
   "include": ["src/renderer", "src/shared", "vite.config.ts"]

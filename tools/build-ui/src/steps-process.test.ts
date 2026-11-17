@@ -57,7 +57,7 @@ for (const mode of ["signal", "launcher-death"]) {
           }
         });
       });
-      if (mode === "launcher-death") p.kill();
+      if (mode === "launcher-death") p.kill("SIGKILL");
       else p.send({ stop: true });
       let result: { source: string; exitCode: number } | undefined;
       const deadline = Date.now() + 5000;

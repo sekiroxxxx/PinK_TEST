@@ -2,11 +2,11 @@ import {
   cp,
   mkdir,
   readFile,
-  writeFile,
   rename,
   access,
 } from "node:fs/promises";
 import { resolve, join } from "node:path";
+import { stageTrialResources } from "./stage-trial-resources.mjs";
 const root = resolve(import.meta.dirname, "..");
 const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 if (process.platform !== "win32") throw new Error("当前试用包面向 Windows。");
@@ -31,21 +31,6 @@ try {
 } catch (error) {
   if (error.code !== "ENOENT") throw error;
 }
-const app = join(output, "resources/app");
-await mkdir(app, { recursive: true });
-for (const dir of ["dist", "dist-electron"])
-  await cp(join(root, dir), join(app, dir), { recursive: true });
-await mkdir(join(app, "node_modules"), { recursive: true });
-await cp(join(root, "node_modules/zod"), join(app, "node_modules/zod"), {
-  recursive: true,
-});
-await writeFile(
-  join(app, "package.json"),
-  JSON.stringify(
-    { name: pkg.name, version: pkg.version, type: "module", main: pkg.main },
-    null,
-    2,
-  ),
-);
+await stageTrialResources(join(output, "resources"));
 await cp(join(root, "TRIAL.md"), join(output, "试用说明.md"));
 console.log(output);

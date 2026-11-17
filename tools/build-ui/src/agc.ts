@@ -1,3 +1,5 @@
+import { platformEntry } from "./platform-catalog.js";
+import { platformCardNames, platformConfigurationTitles } from "./platform-ui-names.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -31,8 +33,9 @@ export async function readAgcMaterial(path: string): Promise<AgcMaterial> {
 }
 
 export async function configureAgc(builder: Builder, material: AgcMaterial) {
-  const view = await builder.openConfigurationPage("AppGallery Connect");
-  assert.equal(view.title, "华为 AppGallery Connect", "AGC配置页身份不一致");
+  const platform = platformEntry("huawei-agc");
+  const view = await builder.openConfigurationPage(platformCardNames(platform));
+  assert.ok(platformConfigurationTitles(platform).includes(view.title), "AGC配置页身份不一致");
   const fields: SpecialField[] = [
     { key: "packages.huawei-agc.serviceConfigPath", type: "string", expected: material.path },
     { key: "packages.huawei-agc.packageName", type: "string", expected: material.packageName },

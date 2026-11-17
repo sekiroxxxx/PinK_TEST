@@ -76,21 +76,19 @@ test("selecting a dependent case never silently adds prerequisite builds", () =>
   );
 });
 
-test("offline CLI preview needs no app/project and exports no write inputs", () => {
-  const output = execFileSync(
-    process.execPath,
-    [fileURLToPath(new URL("./cli.js", import.meta.url)), "--plan", "acceptance", "--list-cases"],
-    { encoding: "utf8", windowsHide: true },
-  );
-  const preview = JSON.parse(output);
-  assert.equal(preview.count, 52);
-  assert.equal(preview.maxTasksPerGroup, 2);
-  assert(!output.includes('"input":'));
-  const encrypted = preview.cases.find(
-    (c: { caseId: string }) => c.caseId === "acceptance.release.android",
-  );
-  assert.equal(
-    encrypted.specials.find((f: { key: string }) => f.key.endsWith(".xxteaKey")).expected,
-    "[redacted]",
-  );
+test("retired Plan, Profile and Suite arguments are rejected before creating an execution plan", () => {
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
+  for (const args of [
+    ["--plan", "acceptance", "--list-cases"],
+    ["--plan", "special-options-ten"],
+    ["--plan", "local-options-nine"],
+    ["--profile", "existing"],
+    ["--suite", "debug-all"],
+    ["--pink", "old.exe", "--project", "old-project"],
+  ]) {
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, ...args], { encoding: "utf8", stdio: "pipe" }),
+      (error: unknown) => (error as { status?: number }).status === 2,
+    );
+  }
 });

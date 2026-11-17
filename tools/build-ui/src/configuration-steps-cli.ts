@@ -1,5 +1,7 @@
+import { defaultPinkDebugPort } from "./session.js";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
+import { readRunConfiguration } from "./offline-plan.js";
 import { catalogToSteps } from "./catalog-to-steps.js";
 import { loadCatalogSteps } from "./catalog-steps-loader.js";
 import { fileURLToPath } from "node:url";
@@ -19,11 +21,14 @@ import {
 } from "./configuration-steps-startup.js";
 
 /** File-only calls remain offline; real execution requires explicit --run and a matching plan. */
-async function main() {
-  const { values } = parseArgs({
+export async function runConfigurationStepsCli(args: string[]) {
+  const { values, tokens } = parseArgs({
+    args,
+    tokens: true,
     options: {
       file: { type: "string" },
       input: { type: "string" },
+      "run-config": { type: "string" },
       endpoint: { type: "string" },
       describe: { type: "boolean" },
       catalog: { type: "string" },
@@ -33,9 +38,11 @@ async function main() {
       output: { type: "string" },
       pink: { type: "string" },
       project: { type: "string" },
-      port: { type: "string", default: "9222" },
+      port: { type: "string", default: String(defaultPinkDebugPort) },
       results: { type: "string", default: "results" },
       "configuration-timeout": { type: "string", default: "120" },
+      timeout: { type: "string" },
+      "queue-timeout": { type: "string" },
       run: { type: "boolean" },
       preview: { type: "boolean" },
       "check-plan": { type: "boolean" },
@@ -53,6 +60,25 @@ async function main() {
     if (values.output) await writeFile(values.output, json, { flag: "wx" });
     else process.stdout.write(json);
     return;
+  }
+  if (values["run-config"]) {
+    if (values.file || values.catalog || values.input)
+      throw new Error("run-config 已包含用例目录，不能与 input、file 或 catalog 混用");
+    const config = await readRunConfiguration(values["run-config"]);
+    values.catalog = config.casesFile ?? fileURLToPath(
+      new URL("../../case-catalog/public-combinations.json", import.meta.url),
+    );
+    values.pink ??= config.pink;
+    values.project ??= config.project;
+    values.materials ??= config.materials;
+    values.groups ??= config.groups;
+    values.cases ??= config.caseIds?.join(",");
+    values["expected-plan"] ??= config.expectedPlan;
+    const explicit = (name: string) => tokens.some(
+      (token) => token.kind === "option" && token.name === name,
+    );
+    if (config.port !== undefined && !explicit("port")) values.port = String(config.port);
+    if (config.results && !explicit("results")) values.results = config.results;
   }
   if ([values.file, values.catalog, values.input].filter(Boolean).length !== 1)
     throw new Error("需要且仅能选择 --input、--file 或 --catalog");
@@ -95,7 +121,7 @@ async function main() {
     values.run &&
     !(process.env.PINK_BUILD_STEPS_WORKER === "1" && typeof process.send === "function")
   ) {
-    process.exitCode = await superviseSteps(fileURLToPath(import.meta.url), process.argv.slice(2));
+    process.exitCode = await superviseSteps(fileURLToPath(import.meta.url), args);
     return;
   }
   const stop = values.run ? new ExecutionStop().listen() : undefined;
@@ -124,6 +150,8 @@ async function main() {
         project: values.project,
         port: Number(values.port),
         configurationTimeoutMs: Number(values["configuration-timeout"]) * 1000,
+        timeoutMs: values.timeout === undefined ? undefined : Number(values.timeout) * 1000,
+        queueTimeoutMs: values["queue-timeout"] === undefined ? undefined : Number(values["queue-timeout"]) * 1000,
         resultsRoot: values.results!,
       });
       if (values.preview) {
@@ -137,7 +165,14 @@ async function main() {
         throw new Error("实际执行或核验必须提供 expected-plan，请先预览");
       await verifyConfigurationStepsPlan(values["expected-plan"], plan);
       if (values["check-plan"]) {
-        console.log("步骤计划匹配；未连接 PinK");
+        console.log(JSON.stringify({
+          kind: "pink-build-plan-verification",
+          state: "matched",
+          sha256: plan.integrity.sha256,
+          runtimeVerified: false,
+          buildSubmitted: false,
+          message: "步骤计划匹配，未连接 PinK",
+        }));
         return;
       }
       const result = await runConfigurationStepsFromStartup(loaded, plan, stop);
@@ -154,7 +189,8 @@ async function main() {
     stop?.dispose();
   }
 }
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : "步骤文件加载失败");
-  process.exitCode = 2;
-});
+if (import.meta.main)
+  runConfigurationStepsCli(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : "步骤文件加载失败");
+    process.exitCode = 2;
+  });

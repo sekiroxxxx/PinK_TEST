@@ -16,18 +16,19 @@ export async function submitBuild(input: {
   platform: string;
   outputName: string;
   verify(): Promise<void>;
-  click(): Promise<number>;
-  onAttempt(at: number): void | Promise<void>;
+  click(onDispatch: (at: number) => void): Promise<number>;
+  onAttempt(at: number): void;
   signal: AbortSignal;
   associationTimeoutMs?: number;
 }) {
   await input.verify();
   input.source.assertHealthy();
-  let submittedAt = Date.now();
-  await input.onAttempt(submittedAt);
+  let dispatched = false;
   try {
-    submittedAt = await input.click();
-    await input.onAttempt(submittedAt);
+    const submittedAt = await input.click((at) => {
+      dispatched = true;
+      input.onAttempt(at);
+    });
     const task = await waitFor(
       "本次唯一新任务",
       async () => {
@@ -53,9 +54,10 @@ export async function submitBuild(input: {
     );
     return { task, submittedAt, acceptedAt: Date.now() };
   } catch (cause) {
+    if (!dispatched && cause instanceof ConfigurationOperationError) throw cause;
     throw new ConfigurationOperationError(
-      "submission",
-      `提交未能唯一确认；停止后续提交，不自动重试：${cause instanceof Error ? cause.message : "未知响应"}`,
+      dispatched ? "submission" : "context",
+      `${dispatched ? "提交未能唯一确认；停止后续提交，不自动重试" : "未发出构建点击；停止后续操作"}：${cause instanceof Error ? cause.message : "未知响应"}`,
       "stop",
       { cause },
     );

@@ -77,6 +77,7 @@ class ElementFixture {
   }
   closest(selector: string): ElementFixture | null {
     if (selector === "[data-option-key]" && this.hasAttribute("data-option-key")) return this;
+    if (selector === '[data-slot="field"]' && this.attrs["data-slot"] === "field") return this;
     if (selector.includes("role=") && this.matches(selector)) return this;
     return this.parentElement?.closest(selector) ?? null;
   }
@@ -257,6 +258,47 @@ function domFixture() {
     },
   };
 }
+test("declared checkbox groups restore a set and block unavailable choices before a click", async () => {
+  const f = domFixture();
+  const field = "packages.qa-standard-platform.architectures";
+  const target: StandardFieldTarget = { kind: "array", control: "checkbox-group" };
+  const row = f.modal.add(new ElementFixture("DIV", { "data-option-key": field }));
+  const controls = new Map([
+    ["arch-a", row.add(new ElementFixture("BUTTON", {
+      role: "checkbox", "aria-label": "arch-a", "aria-checked": "true",
+    }))],
+    ["arch-b", row.add(new ElementFixture("BUTTON", {
+      role: "checkbox", "aria-label": "arch-b", "aria-checked": "false",
+    }))],
+  ]);
+  const clicks: string[] = [];
+  const builder = {
+    caseDom: f.builder.caseDom.bind(f.builder),
+    click: async (_kind: string, selector: string, _ui: unknown, _choice: unknown, verify: () => Promise<void>) => {
+      await verify();
+      const observation = observeStandardField(f.doc, field, target);
+      const value = observation.candidates?.find((item) => item.selector === selector)?.value;
+      assert.equal(typeof value, "string");
+      const control = controls.get(String(value))!;
+      clicks.push(String(value));
+      control.attrs["aria-checked"] = String(control.attrs["aria-checked"] !== "true");
+      return Date.now();
+    },
+  } as unknown as Builder;
+  const fields = new StandardFields(builder, new AbortController().signal);
+  const original = (await fields.inspect(field, target))!.value;
+  await assert.rejects(fields.set(field, target, ["unknown"]), /unavailable-candidate/);
+  controls.get("arch-b")!.attrs["aria-disabled"] = "true";
+  await assert.rejects(fields.set(field, target, ["arch-b"]), /unavailable-candidate/);
+  assert.deepEqual(clicks, []);
+  delete controls.get("arch-b")!.attrs["aria-disabled"];
+  assert.equal(await fields.set(field, target, ["arch-b"]), true);
+  assert.deepEqual((await fields.inspect(field, target))!.value, ["arch-b"]);
+  await fields.set(field, target, original);
+  assert.deepEqual((await fields.inspect(field, target))!.value, ["arch-a"]);
+  assert.deepEqual(clicks, ["arch-b", "arch-a", "arch-a", "arch-b"]);
+});
+
 const scope = { readyKeys: ["name", "buildPath"] };
 test("OpenPaaS prerequisite checks preserve lost-page stops and classify an empty observed game list as blocked", async () => {
   let reads = 0;
@@ -407,6 +449,47 @@ test("public Builder observations read actual controls and distinguish hidden, d
   assert.deepEqual(f.inputs, []);
 });
 
+test("a label can opt into its unique textbox in a compound row", async () => {
+  const f = domFixture();
+  const row = f.modal.add(new ElementFixture("DIV", { "data-slot": "field" }));
+  row.add(new ElementFixture("SPAN", { "data-slot": "field-label" }, "开发者"));
+  const select = row.add(new ElementFixture("SELECT"));
+  select.value = "custom";
+  const input = row.add(new ElementFixture("INPUT"));
+  input.type = "text";
+  const target: StandardFieldTarget = {
+    kind: "string",
+    control: "text",
+    locator: { kind: "label", name: "开发者", matchControl: true },
+  };
+  const field = "packages.ios.developerTeam";
+  assert.equal(observeStandardField(f.doc, field, {
+    ...target, locator: { kind: "label", name: "开发者" },
+  }).reason, "unsupported");
+  const writes: string[] = [];
+  const builder = {
+    caseDom: f.builder.caseDom.bind(f.builder),
+    caseText: async (selector: string, value: string, verify: () => Promise<void>) => {
+      await verify();
+      assert.equal(f.root.querySelectorAll(selector)[0], input);
+      writes.push(value);
+      input.value = value;
+    },
+  } as unknown as Builder;
+  const fields = new StandardFields(builder, new AbortController().signal);
+  const before = (await fields.inspect(field, target))!.value;
+  await fields.set(field, target, "QA00000001");
+  assert.equal((await fields.inspect(field, target))!.value, "QA00000001");
+  await fields.set(field, target, before);
+  assert.equal((await fields.inspect(field, target))!.value, "");
+  assert.equal(select.value, "custom");
+  assert.deepEqual(writes, ["QA00000001", ""]);
+  const duplicate = row.add(new ElementFixture("INPUT"));
+  duplicate.type = "text";
+  await assert.rejects(fields.set(field, target, "blocked"), /ambiguous/);
+  assert.equal(writes.length, 2);
+});
+
 test("field absence, hidden state, loading, ambiguity and unsupported controls are separate actual observations", () => {
   const f = domFixture();
   assert.equal(observeStandardField(f.doc, "removed", absent).presence, "absent");
@@ -472,6 +555,29 @@ test("platform discovery requires declared ready cards before proving absence an
   assert.equal((await probe("New platform")).presence, "present");
   addCard("New platform");
   assert.equal((await probe("New platform")).reason, "ambiguous");
+});
+
+test("a scoped platform probe uses the chosen category and rejects a different ID with the same name", async () => {
+  const f = domFixture();
+  f.modal.hidden = true;
+  Object.assign(f.doc.defaultView!, { __pink__: { category: "game" } });
+  f.root.add(new ElementFixture("BUTTON", {}, "查看构建记录"));
+  f.root
+    .add(new ElementFixture("DIV", { class: "platform-card" }))
+    .add(new ElementFixture("DIV", { class: "platform-card-title" }, "Known platform"));
+  const card = f.root.add(new ElementFixture("DIV", {
+    class: "platform-card",
+    "data-platform-id": "another-platform",
+  }));
+  card.add(new ElementFixture("DIV", { class: "platform-card-title" }, "Same name"));
+  const probe = (categoryId: string) => Builder.prototype.probePlatform.call(
+    { caseDom: f.builder.caseDom } as Builder,
+    "Same name",
+    ["Known platform"],
+    { id: "wanted-platform", categoryId, names: ["Same name"] },
+  );
+  assert.equal((await probe("game")).presence, "absent");
+  await assert.rejects(probe("native"), /构建分类与平台探查范围不一致/);
 });
 
 test("home probe finds one nested home document and blocks hidden, ambiguous or unreadable frame scopes", async () => {
@@ -688,6 +794,29 @@ test("standard enum binds Base UI text proxy to its trigger and preserves typed 
   const extra = row.add(new ElementFixture("INPUT"));
   extra.type = "text";
   assert.equal((await fields.probe("qaSourceMap", target)).readable, false);
+});
+
+test("declared numeric native selections keep raw option values for writes and restore", async () => {
+  const f = domFixture();
+  const field = "packages.qa-standard-platform.mode";
+  const target: StandardFieldTarget = { kind: "number", control: "enum" };
+  const [original, selected] = f.mode.options;
+  original.value = "28";
+  selected.value = "27.0";
+  f.mode.value = original.value;
+  const nativeValues: string[] = [];
+  const select = f.builder.caseSelect.bind(f.builder);
+  f.builder.caseSelect = async (selector, index, verify, raw) => {
+    nativeValues.push(raw!);
+    return select(selector, index, verify, raw);
+  };
+  const fields = new StandardFields(f.builder, new AbortController().signal);
+  assert.deepEqual((await fields.candidates(field, target)).items.map((item) => item.value), [28, 27]);
+  await fields.set(field, target, 27);
+  assert.equal((await fields.inspect(field, target))!.value, 27);
+  await fields.set(field, target, 28);
+  assert.equal((await fields.inspect(field, target))!.value, 28);
+  assert.deepEqual(nativeValues, ["27.0", "28"]);
 });
 
 test("native enum candidates retain boolean type and refuse ambiguous labels without changing controls", async () => {
@@ -1009,4 +1138,31 @@ test("opening a declared platform verifies its page without first requiring ever
     (error: unknown) =>
       error instanceof ConfigurationOperationError && error.disposition === "stop",
   );
+});
+
+test("configuration open accepts declared locale titles without accepting another platform", async () => {
+  const identity = { executable: "offline", project: "offline", windowId: 1 };
+  const target = {
+    id: "qa-localized", label: "测试平台", configurationTitle: "测试配置", fields: {},
+    uiNames: { en: { cardNames: ["Test platform"], configurationTitles: ["Test settings"] } },
+  };
+  for (const [id, definition, titles, cards] of [
+    ["vivo-mini-game", undefined, ["vivo 小游戏", "vivo Mini Game"], ["vivo", "vivo 小游戏"]],
+    [target.id, target, ["测试配置", "Test settings"], ["测试平台", "Test platform"]],
+  ] as const) {
+    for (const title of [...titles, "Wrong config"]) {
+      const session = new ExecutionContext(identity, async () => identity);
+      const builder = {
+        configurationGeneration: 1,
+        openConfigurationPage: async (names: string[]) => {
+          assert.deepEqual(names, cards);
+          return { title };
+        },
+        configurationIdentity: async () => ({ title, generation: 1, instance: 1 }),
+      } as unknown as Builder;
+      const opening = BuilderConfiguration.open(builder, session, id, new AbortController().signal, definition);
+      if (title === "Wrong config") await assert.rejects(opening, /实际 Wrong config/);
+      else assert.equal((await opening).platform, id);
+    }
+  }
 });

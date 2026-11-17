@@ -11,6 +11,6 @@ export async function readBuildPreferences(project: string, allowMissing: boolea
   );
   return (raw === undefined ? {} : JSON.parse(raw)) as Record<
     string,
-    { nextStages?: unknown; buildStageGroup?: unknown }
+    { nextStages?: unknown; buildStageGroup?: unknown; outputName?: unknown }
   >;
 }

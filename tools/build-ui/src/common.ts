@@ -56,6 +56,8 @@ export interface Configuration {
   fields: Record<string, boolean | string>;
 }
 
+export class WaitTimeoutError extends Error {}
+
 export async function waitFor<T>(
   description: string,
   read: () => Promise<T | undefined>,
@@ -69,7 +71,7 @@ export async function waitFor<T>(
     if (value !== undefined) return value;
     await sleep(300, undefined, { signal });
   }
-  throw new Error(`等待超时：${description}`);
+  throw new WaitTimeoutError(`等待超时：${description}`);
 }
 
 export function errorMessage(error: unknown): string {

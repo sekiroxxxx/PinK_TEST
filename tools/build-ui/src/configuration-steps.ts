@@ -1,4 +1,5 @@
 import { runBuildSteps, type BuildStepsPort } from "./build-steps.js";
+import type { StepPreflightCase } from "./step-preflight.js";
 import type { BuildStep } from "./build-steps-contract.js";
 import type { ExecutionContext } from "./configuration-context.js";
 import { ConfigurationOperationError } from "./configuration-context.js";
@@ -76,6 +77,7 @@ export interface ConfigurationStepsEnvironment {
     steps: readonly BuildStep[],
   ): Promise<unknown>;
   evidenceKind: "offline-fixture" | "runtime";
+  preflight?: StepPreflightCase[];
   probePlatform?(platform: string): Promise<TargetObservation>;
   builderUi?: BuilderUiPort;
   closeConfiguration?(operations: ConfigurationOperations): Promise<void>;

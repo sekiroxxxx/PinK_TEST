@@ -2,6 +2,7 @@ import type { OutlineNode } from "../../components/ContentOutline";
 import type { EditorData } from "./contract";
 import {
   completeParameterConstants,
+  type ParameterReferences,
   type ParameterSchema,
 } from "./SchemaInput";
 
@@ -28,7 +29,7 @@ export type EditField = {
     | "readonly";
   schema?: ParameterSchema;
   labels?: Record<string, string>;
-  references?: Record<string, string[]>;
+  references?: ParameterReferences;
   options?: Option[];
   section?: string;
   collapsed?: boolean;
@@ -49,7 +50,7 @@ export type EditAction = {
   schema?: ParameterSchema;
   initial?: unknown;
   labels?: Record<string, string>;
-  references?: Record<string, string[]>;
+  references?: ParameterReferences;
 };
 export type EditNode = OutlineNode & {
   nameable?: boolean;

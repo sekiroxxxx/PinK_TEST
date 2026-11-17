@@ -216,15 +216,16 @@ export function describeNativeCaseCapabilities() {
       id: "case binding identity; does not assert the product internal platform ID",
       required: ["id", "label", "configurationTitle", "fields"],
       category: { optional: true, kind: "string", purpose: "display only; never used for routing" },
+      categoryId: { optional: true, kind: "string", purpose: "exact runtime Builder category ID" },
       scalarKinds: ["string", "number", "boolean"],
       mixedEnum: {
         kind: "scalar",
         valueKinds: "explicit unique scalarKinds, at least two; enum only",
       },
-      controls: ["text", "number", "boolean", "enum"],
+      controls: ["text", "number", "boolean", "enum", "checkbox-group"],
       locators: [
         { kind: "option-key", required: ["key"] },
-        { kind: "label", required: ["name"] },
+        { kind: "label", required: ["name"], optional: ["matchControl"] },
         {
           kind: "role",
           required: ["role", "name"],

@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { loadCatalogSteps, catalogStepResults } from "./catalog-steps-loader.js";
+import { catalogToSteps } from "./catalog-to-steps.js";
 import { configurationStepsPlan } from "./configuration-steps-contract.js";
 import {
   configurationStepsLaunchPlan,
@@ -18,7 +20,7 @@ import type { CatalogDocument } from "./case-contract.js";
 import { describeFieldCapabilities } from "./field-capabilities.js";
 import { loadConfigurationSteps } from "./configuration-steps-contract.js";
 import { composeNativeCases, createCaseComposition } from "./case-composition.js";
-import type { BuildStepsDocument } from "./build-steps-contract.js";
+import type { BuildStep, BuildStepsDocument } from "./build-steps-contract.js";
 
 const exec = promisify(execFile);
 async function fixture() {
@@ -107,6 +109,25 @@ test("catalog CLI previews and checks the same v2 launch plan; QA JSON edits inv
       (await exec(process.execPath, [...args, "--check-plan", "--expected-plan", output])).stdout,
       /未连接 PinK/,
     );
+    const previousCli = fileURLToPath(new URL("./cli.js", import.meta.url));
+    const runConfig = join(w.root, "start.json");
+    await writeFile(runConfig, JSON.stringify({
+      schemaVersion: 1,
+      pink: ".",
+      project: ".",
+      casesFile: w.file,
+      caseIds: ["review.publish.web-desktop", "review.mixed.web-mobile"],
+      results: "results",
+    }));
+    const legacyArgs = [previousCli, "--plan", "four-groups", "--run-config", runConfig];
+    const aliasPlan = JSON.parse(
+      (await exec(process.execPath, [...legacyArgs, "--preview"])).stdout,
+    );
+    assert.deepEqual(aliasPlan, plan);
+    assert.match(
+      (await exec(process.execPath, [...legacyArgs, "--check-plan", "--expected-plan", output])).stdout,
+      /未连接 PinK/,
+    );
     const loaded = await loadCatalogSteps(w.file, {
       project: w.root,
       cases: "review.publish.web-desktop",
@@ -116,6 +137,10 @@ test("catalog CLI previews and checks the same v2 launch plan; QA JSON edits inv
     await assert.rejects(loaded.verifySource!(), /重新预览/);
     await assert.rejects(
       exec(process.execPath, [...args, "--check-plan", "--expected-plan", output]),
+      (error: Error & { stderr?: string }) => /预览计划不符/.test(error.stderr ?? ""),
+    );
+    await assert.rejects(
+      exec(process.execPath, [...legacyArgs, "--expected-plan", output]),
       (error: Error & { stderr?: string }) => /预览计划不符/.test(error.stderr ?? ""),
     );
     const changed = await loadCatalogSteps(w.file, {
@@ -174,6 +199,66 @@ test("all-blocked catalog produces a report before any PinK connection and prese
     assert.equal(merged[0].caseId, "review.mixed.web-desktop");
   } finally {
     await w.dispose();
+  }
+});
+
+test("CLI UI endpoint keeps ordinary and conditional catalog cases free of build steps", async () => {
+  const cli = fileURLToPath(new URL("./configuration-steps-cli.js", import.meta.url));
+  const catalog = fileURLToPath(new URL("../../case-catalog/public-combinations.json", import.meta.url));
+  const cases = ["review.debug.web-desktop", "conditional.apple.xcode-parameter.mac"];
+  const w = await fixture();
+  try {
+    const args = [cli, "--catalog", catalog, "--cases", cases.join(","), "--project", w.root];
+    const preview = JSON.parse(
+      (await exec(process.execPath, [...args, "--endpoint", "ui"])).stdout,
+    );
+    assert.equal(preview.execution.willSubmit, false);
+    assert.deepEqual(preview.cases.map((c: { caseId: string }) => c.caseId).sort(), [...cases].sort());
+    for (const item of preview.cases) {
+      assert.equal(item.endpoint, "ui");
+      assert.equal(item.status, "ready");
+      assert.ok(item.document.cases[0].steps.some((s: BuildStep) => s.op === "read"));
+      assert.ok(item.document.cases[0].finally.some((s: BuildStep) => s.op === "restore"));
+      assert.ok(!item.document.cases[0].steps.some((s: BuildStep) => s.op.startsWith("build.")));
+    }
+    const declared = JSON.parse((await exec(process.execPath, args)).stdout);
+    assert.equal(declared.execution.willSubmit, true);
+  } finally {
+    await w.dispose();
+  }
+});
+
+test("Apple catalog checks use only the declared configuration and queue parameters", async () => {
+  const source = fileURLToPath(new URL("../../case-catalog/public-combinations.json", import.meta.url));
+  const migration = await catalogToSteps(source, {
+    cases: [
+      "conditional.apple.xcode-parameter.ios",
+      "conditional.apple.xcode-parameter.mac",
+      "conditional.mac.architecture",
+      "conditional.mac.architecture-disabled",
+      "conditional.ios.device-team",
+    ].join(","),
+  });
+  assert.equal(migration.cases.length, 5);
+  assert.ok(migration.cases.every((c) => c.status === "ready"), JSON.stringify(migration.cases.map((c) => c.gaps)));
+  for (const c of migration.document!.cases) {
+    assert.ok(c.finally.some((step) => step.op === "restore"));
+    const submit = c.steps.find((step) => step.op === "build.submit");
+    if (c.caseId === "conditional.ios.device-team") {
+      assert.equal(submit, undefined);
+      const select = c.steps.find((step) => step.op === "config.select");
+      assert.equal(select?.fallback?.value, "QA00000001");
+      assert.equal(c.steps.filter((step) => step.op === "assert" && step.check === "values").length, 2);
+    } else {
+      const field = c.caseId.includes("xcode-parameter")
+        ? `packages.${c.platform}.skipUpdateXcodeProject`
+        : "packages.mac.supportM1";
+      assert.deepEqual(submit?.verification?.capturedParameters, { [field]: {} });
+      const set = c.steps.find((step) => step.op === "set" && step.field === field);
+      assert.equal(set?.op === "set" && set.value, !c.caseId.endsWith("-disabled"));
+      assert.ok(c.steps.some((step) => step.op === "build.wait"));
+      assert.ok(!c.steps.some((step) => step.op === "assert" && step.check === "build-result"));
+    }
   }
 });
 

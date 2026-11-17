@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Builder } from "./builder.js";
+import { assertCapturedTaskParameters } from "./build-task-values.js";
 import { createStepBuildPort } from "./build-steps-runtime.js";
 import { ExecutionContext, ConfigurationOperationError } from "./configuration-context.js";
 import { configurationErrorDetail } from "./configuration-diagnostics.js";
@@ -11,7 +12,7 @@ import { ConfigurationOperations, type ConfigurationPort } from "./configuration
 import type { CaseValue } from "./finalized-cases.js";
 import { waitFor, type Task } from "./common.js";
 
-test("runtime adapter captures mandatory UI identity and resolves real scene metadata without launching PinK", async () => {
+test("runtime adapter captures declared fields with independent scene metadata without launching PinK", async () => {
   const project = await mkdtemp(join(tmpdir(), "pink-step-capture-"));
   let runtime: Awaited<ReturnType<typeof createStepBuildPort>> | undefined;
   try {
@@ -64,42 +65,60 @@ test("runtime adapter captures mandatory UI identity and resolves real scene met
       },
       baseline: async () => [],
       latestSnapshot: async () => ({ at: 1, tasks: [] }),
-      readConfiguration: async () => ({
-        name: "QA",
-        buildPath: "build",
-        outputName: "mobile",
-        startScene: "a",
-        startSceneId: "scene-A",
-        debug: false,
-        selectedScenes: ["a"],
-        fields: { debug: false },
-      }),
     } as unknown as Builder;
+    const fields = ["startScene", "scenes", "packages.web-mobile.orientation"];
     runtime = await createStepBuildPort(
       builder,
       session,
       project,
-      ["packages.web-mobile.orientation"],
+      fields,
       new AbortController().signal,
     );
-    const capture = await runtime.port.capture(operations, ["packages.web-mobile.orientation"]);
+    const verification = {
+      capturedParameters: {
+        startScene: { comparison: "scene-identity" as const },
+        scenes: { comparison: "scene-selection" as const },
+        "packages.web-mobile.orientation": {},
+      },
+    };
+    const capture = await runtime.port.capture(operations, fields, undefined, verification);
     assert.deepEqual(capture.values, {
-      name: "QA",
-      buildPath: "project://build",
       outputName: "mobile",
       startScene: "scene-A",
-      scenes: ["scene-A"],
-      debug: false,
+      scenes: ["db://assets/a.scene"],
       "packages.web-mobile.orientation": "portrait",
     });
-    assert.ok(
-      observedKeys.includes("scenes") && observedKeys.includes("packages.web-mobile.orientation"),
+    assert.deepEqual(observedKeys, fields);
+    assert.deepEqual(capture.sceneCandidates, [{ uuid: "scene-A", path: "db://assets/a.scene" }]);
+    const task: Task = {
+      id: "build",
+      state: "success",
+      platform: "web-mobile",
+      progress: 1,
+      caseOptions: {
+        ...capture.values,
+        startScene: "db://assets/a.scene",
+        scenes: [{ uuid: "scene-A" }],
+      },
+    };
+    assert.doesNotThrow(() => assertCapturedTaskParameters(
+      task, { ...capture, preserved: [] }, verification.capturedParameters, "terminal",
+    ));
+    task.caseOptions!.startScene = "db://assets/missing.scene";
+    assert.throws(() => assertCapturedTaskParameters(
+      task, { ...capture, preserved: [] }, verification.capturedParameters, "terminal",
+    ), /场景身份未能独立对应/);
+    const observed = await runtime.port.capture(
+      operations,
+      ["packages.web-mobile.orientation"],
+      undefined,
+      {},
     );
-    values.scenes = ["db://assets/missing.scene"];
-    await assert.rejects(
-      runtime.port.capture(operations, ["packages.web-mobile.orientation"]),
-      /当前工程资源/,
-    );
+    assert.deepEqual(observed.configuration, { outputName: "mobile" });
+    assert.deepEqual(observed.values, {
+      outputName: "mobile",
+      "packages.web-mobile.orientation": "portrait",
+    });
     builder.caseDom = async () => ({ groups: [["build", "run"]] }) as never;
     await assert.rejects(runtime.port.capture(operations, ["name"]), /仅构建用例不能提交显式串联/);
   } finally {
@@ -119,6 +138,7 @@ test("cross-category runtime establishes one baseline and routes clicks/cards wi
     const events: string[] = [];
     const historical: Task = { id: "old", platform: "web-desktop", state: "success", progress: 1 };
     let latest = { at: 1, tasks: [historical] };
+    let beforeClickCheck: (() => void) | undefined;
     const binding = (category: string, platform: string) => ({
       platforms: [platform],
       activate: async () => {
@@ -134,16 +154,13 @@ test("cross-category runtime establishes one baseline and routes clicks/cards wi
           return [historical];
         },
         latestSnapshot: async () => latest,
-        click: async (
-          _a: unknown,
-          _b: unknown,
-          _c: unknown,
-          _d: unknown,
-          verify: () => Promise<void>,
-        ) => {
+        clickBuild: async (verify: () => Promise<void>, onDispatch: (at: number) => void) => {
+          beforeClickCheck?.();
           await verify();
+          const at = Date.now();
+          onDispatch(at);
           events.push(`click:${category}`);
-          return Date.now();
+          return at;
         },
         revealTask: async (task: Task) => {
           events.push(`card:${category}:${task.id}`);
@@ -185,8 +202,10 @@ test("cross-category runtime establishes one baseline and routes clicks/cards wi
       1000,
       runtime.port.signal,
     );
-    await runtime.port.click({ platform: "wechatgame" } as ConfigurationOperations, () =>
-      session.verify(),
+    await runtime.port.click(
+      { platform: "wechatgame", primaryBuildEnabled: async () => true } as ConfigurationOperations,
+      () => session.verify(),
+      () => {},
     );
     await runtime.port.assertCard(task);
     assert.deepEqual(events.slice(-3), [
@@ -195,16 +214,52 @@ test("cross-category runtime establishes one baseline and routes clicks/cards wi
       "card:X-Application:new",
     ]);
     assert.equal(events.filter((e) => e.startsWith("baseline:")).length, 2);
+    const foreign: Task = { ...historical, id: "foreign", state: "processing", progress: 0 };
+    beforeClickCheck = () => {
+      latest = { at: 3, tasks: [historical, task, foreign] };
+    };
+    await assert.rejects(
+      runtime.port.click(
+        { platform: "wechatgame", primaryBuildEnabled: async () => true } as ConfigurationOperations,
+        async () => {
+          if (runtime!.port.source.get(foreign.id))
+            throw new ConfigurationOperationError("task", "foreign task observed before click", "stop");
+        },
+        () => assert.fail("a newly observed foreign task must prevent dispatch"),
+      ),
+      /foreign task observed before click/,
+    );
+    beforeClickCheck = undefined;
+    application.builder.caseDom = async () =>
+      ({ alerts: [{ key: "serviceConfigPath", level: "error", message: "Required" }] }) as never;
+    const beforeDisabled = events.filter((e) => e.startsWith("click:")).length;
+    await assert.rejects(
+      runtime.port.click(
+        { platform: "wechatgame", primaryBuildEnabled: async () => false } as ConfigurationOperations,
+        async () => {},
+        () => assert.fail("disabled build cannot dispatch"),
+      ),
+      /PinK 禁用了构建按钮/,
+    );
+    assert.equal(events.filter((e) => e.startsWith("click:")).length, beforeDisabled);
     application.builder.caseDom = async () => ({ groups: [["build", "run"]] }) as never;
     const clicksBefore = events.filter((e) => e.startsWith("click:")).length;
     await assert.rejects(
-      runtime.port.click({ platform: "wechatgame" } as ConfigurationOperations, async () => {}),
+      runtime.port.click(
+        { platform: "wechatgame", primaryBuildEnabled: async () => true } as ConfigurationOperations,
+        async () => {},
+        () => {},
+      ),
       /仅构建用例不能提交显式串联/,
     );
     assert.equal(events.filter((e) => e.startsWith("click:")).length, clicksBefore);
     await assert.rejects(
       async () =>
-        runtime!.port.click({ platform: "unbound" } as ConfigurationOperations, async () => {}),
+        runtime!.port.click(
+          { platform: "unbound" } as ConfigurationOperations,
+          async () => {},
+          () => {},
+        ),
       /缺少构建分类/,
     );
     await runtime.stop();

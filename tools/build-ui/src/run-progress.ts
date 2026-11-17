@@ -72,11 +72,11 @@ export function buildRunProgress(
   loaded: LoadedConfigurationSteps,
   data: Record<string, unknown>,
   sequence: number,
+  selected = selectedStepCases(loaded),
 ): RunProgress {
   const lifecycle = data.lifecycle as RunProgress["lifecycle"];
   const runId = String(data.runId);
   const results = (data.cases ?? []) as ConfigurationStepCaseResult[];
-  const selected = selectedStepCases(loaded);
   const batches = buildStepGroups(
     loaded.document.schemaVersion === 2
       ? scheduledStepCases(loaded.document, selected)

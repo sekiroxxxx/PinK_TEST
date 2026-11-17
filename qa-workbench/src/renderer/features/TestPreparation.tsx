@@ -75,6 +75,12 @@ export function TestPreparation({
   >(realAvailable ? "configuration" : "simulation");
   const real = runMode !== "simulation";
   const building = runMode === "build";
+  const missingTarget = real
+    ? [
+        !environment?.softwarePath.trim() && "PinK 编辑器",
+        (!project || !environment?.projectPath.trim()) && "测试工程",
+      ].filter(Boolean)
+    : [];
   const [previewState, setPreview] = useState<{
     key: string;
     value: ExecutionPreview;
@@ -222,6 +228,8 @@ export function TestPreparation({
     runMode,
     ids,
     version,
+    project?.id,
+    environment?.id,
     environment?.softwarePath,
     environment?.projectPath,
     environment?.materialsPath,
@@ -239,6 +247,12 @@ export function TestPreparation({
         ).length,
       }
     : undefined;
+  // The host already restricts these operations to preflight-ready cases.
+  const plannedSubmissions = preview?.cases.reduce(
+    (total, item) =>
+      total + item.operations.filter((op) => op === "build.submit").length,
+    0,
+  );
   useEffect(() => {
     setPreview(null);
     setError("");
@@ -248,7 +262,7 @@ export function TestPreparation({
     if (preview) previewRef.current?.scrollIntoView({ block: "start" });
   }, [preview]);
   async function submit() {
-    if (!environment || !project) return;
+    if (!environment || !project || missingTarget.length) return;
     setBusy(true);
     setError("");
     try {
@@ -402,21 +416,10 @@ export function TestPreparation({
                 {preview.reportOnly ? "预检计划" : "真实执行计划"} ·{" "}
                 {preview.cases.length} 项
               </h3>
-              <p className={preview.canStart ? "" : "error-text"}>
-                {preview.reason}
-              </p>
+              {preview.canStart && <p>{preview.reason}</p>}
               <p className="hint">
                 计划只核验文件和执行定义；页面中的目标、选项和可读写状态，在实际执行时确认。
               </p>
-              {preflightCounts && (
-                <p>
-                  可执行 {preflightCounts.ready} 项 · 受阻{" "}
-                  {preflightCounts.blocked} 项
-                  {preflightCounts.notApplicable
-                    ? ` · 不适用 ${preflightCounts.notApplicable} 项`
-                    : ""}
-                </p>
-              )}
               <details
                 open={
                   !!preflightCounts?.blocked ||
@@ -472,7 +475,7 @@ export function TestPreparation({
                             </th>
                             <td>
                               {item.status === "ready"
-                                ? "可执行"
+                                ? "离线预检就绪"
                                 : item.status === "blocked"
                                   ? "受阻"
                                   : item.status === "not-applicable"
@@ -660,14 +663,12 @@ export function TestPreparation({
                 disabled={busy || !!preview}
               />
             )}
-          {context.mode === "automation" && (
+          {context.mode === "automation" && !preview && (
             <p className="notice">
               {real
-                ? preview?.reportOnly
-                  ? "本轮只生成预检报告，不启动或连接编辑器，不提交构建。"
-                  : building
-                    ? "本轮将通过编辑器提交真实构建。先核对计划，再开始；配置是否恢复由用例中的恢复步骤决定。"
-                    : "本轮只检查配置，不提交构建。先核对计划，再开始；含构建操作的步骤文件会被拦住。"
+                ? building
+                  ? "先预览计划，确认提交范围和配置恢复步骤。"
+                  : "本轮只检查配置，不提交构建。先核对计划，再开始；含构建操作的步骤文件会被拦住。"
                 : "本轮只模拟所选用例的进度，不启动编辑器或构建。"}
             </p>
           )}
@@ -700,6 +701,37 @@ export function TestPreparation({
           </div>
         )}
         <footer className="dialog-actions">
+          {missingTarget.length > 0 && (
+            <p className="preparation-action-note">
+              请先选择{missingTarget.join("和")}。
+              <button className="text-button" disabled={busy} onClick={target}>
+                选择测试目标
+              </button>
+            </p>
+          )}
+          {preview && (
+            <div className="preparation-action-note" aria-live="polite">
+              {preview.canStart ? (
+                <p>
+                  {preview.reportOnly
+                    ? "仅生成预检报告"
+                    : building
+                      ? "真实构建"
+                      : "配置检查"}{" "}
+                  · <strong>计划构建提交 {plannedSubmissions} 次</strong>
+                </p>
+              ) : (
+                <p className="error-text">无法启动 · {preview.reason}</p>
+              )}
+              {preflightCounts && (
+                <p>
+                  离线预检就绪 {preflightCounts.ready} 项 · 受阻{" "}
+                  {preflightCounts.blocked} 项 · 不适用{" "}
+                  {preflightCounts.notApplicable} 项
+                </p>
+              )}
+            </div>
+          )}
           <button onClick={close}>取消</button>
           {real && preview && (
             <button disabled={busy} onClick={() => setPreview(null)}>
@@ -713,6 +745,7 @@ export function TestPreparation({
               loadingModule ||
               !environment ||
               !project ||
+              missingTarget.length > 0 ||
               (!context.blank && !ids.length) ||
               (real && !!preview && !preview.canStart)
             }

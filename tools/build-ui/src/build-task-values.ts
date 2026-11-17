@@ -1,86 +1,150 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Task } from "./common.js";
 import type { CaseValues } from "./finalized-cases.js";
-import { existingFields, fieldFingerprint } from "./existing-platforms.js";
+import { fieldFingerprint } from "./existing-platforms.js";
 import type { SceneCandidate } from "./case-inputs.js";
+import type { CapturedTaskParameter } from "./build-task-comparison.js";
+import { catalogTaskParameters } from "./catalog-task-parameters.js";
 function same(a: unknown, b: unknown): boolean {
   return Array.isArray(a) && Array.isArray(b)
     ? isDeepStrictEqual([...a].sort(), [...b].sort())
     : isDeepStrictEqual(a, b);
 }
+export interface TaskParameterEvidence {
+  values: CaseValues;
+  preserved: string[];
+  sceneCandidates?: SceneCandidate[];
+}
+
 export function assertBuildTaskValues(
   task: Task,
-  evidence: { values: CaseValues; preserved: string[]; sceneCandidates?: SceneCandidate[] },
+  evidence: TaskParameterEvidence,
+  phase: "submission" | "terminal" = "submission",
 ) {
-  if (!task.caseOptions) throw new Error("任务没有四组参数观察快照");
-  const omittedDefaults = new Map(
-    ["harmonyos-next", "alipay-mini-game"].includes(task.platform)
-      ? existingFields(task.platform)
-          .filter((field) => field.missingDefault !== undefined)
-          .map((field) => [field.key, field.missingDefault])
-      : [],
+  assertCapturedTaskParameters(
+    task,
+    evidence,
+    catalogTaskParameters(
+      task.platform,
+      Object.keys(evidence.values),
+      evidence.preserved,
+      !!evidence.sceneCandidates,
+    ),
+    phase,
+    task.platform !== "openpaas",
   );
-  for (const [key, ui] of Object.entries(evidence.values)) {
-    let expected: unknown = ui,
-      actual = task.caseOptions[key];
-    if (key === "startScene" && evidence.sceneCandidates) {
-      // The SDK can resolve UUID -> db:// during execution. Both sides must identify
-      // the same independently discovered project scene; task.scenes is not an oracle.
-      const identify = (value: unknown) =>
-        evidence.sceneCandidates!.filter((scene) => value === scene.uuid || value === scene.path);
-      const fromUi = identify(ui),
-        fromTask = identify(actual);
-      if (fromUi.length !== 1 || fromTask.length !== 1 || fromUi[0].uuid !== fromTask[0].uuid)
-        throw new Error("四组任务参数不一致：startScene（场景身份未能独立对应）");
-      expected = fromUi[0].uuid;
-      actual = fromTask[0].uuid;
+}
+
+export function assertCapturedTaskParameters(
+  task: Task,
+  evidence: TaskParameterEvidence,
+  parameters: Record<string, CapturedTaskParameter>,
+  phase: "submission" | "terminal",
+  noNextStages = false,
+) {
+  if (Object.keys(parameters).length && !task.caseOptions)
+    throw new Error("任务没有四组参数观察快照");
+  const options = task.caseOptions ?? {};
+  const sceneId = (field: string, value: unknown) => {
+    const candidates = evidence.sceneCandidates?.filter(
+      (scene) => value === scene.uuid || value === scene.path,
+    );
+    if (candidates?.length !== 1)
+      throw new Error(`四组任务参数不一致：${field}（场景身份未能独立对应）`);
+    return candidates[0].uuid;
+  };
+  for (const [key, rule] of Object.entries(parameters)) {
+    if (!Object.hasOwn(evidence.values, key)) {
+      if (rule.retained) continue;
+      throw new Error(`构建快照缺少任务参数基线：${key}`);
     }
-    if (key === "packages.localization-editor.targetLanguageMap") {
-      // The view adds every available Catalog as an unchecked checkbox, even when
-      // the form/task map contains only the selected locales. Missing and false
-      // entries both mean unselected; a missing/extra selected locale still fails.
-      const selected = (value: unknown) => {
-        if (!value || typeof value !== "object" || Array.isArray(value))
-          throw new Error("L10N 任务目标语言映射格式不正确");
-        return Object.fromEntries(
-          Object.entries(value).filter(([, entry]) => {
-            if (
-              !entry ||
-              typeof entry !== "object" ||
-              typeof entry.locale !== "string" ||
-              typeof entry.value !== "boolean"
-            )
-              throw new Error("L10N 任务目标语言条目格式不正确");
-            return entry.value;
-          }),
-        );
-      };
-      expected = selected(ui);
-      actual = selected(actual);
+    const ui = evidence.values[key];
+    let expected: unknown = ui;
+    let actual = Object.hasOwn(options, key) ? options[key] : undefined;
+    switch (rule.comparison) {
+      case "scene-identity":
+        expected = sceneId(key, ui);
+        actual = sceneId(key, actual);
+        break;
+      case "scene-selection":
+        if (evidence.sceneCandidates && Array.isArray(ui))
+          expected = ui.map((scene) => sceneId(key, scene));
+        if (Array.isArray(actual)) actual = actual.map((scene: { uuid?: string }) => scene?.uuid);
+        break;
+      case "bundle-selection": {
+        const bundles = rule.bundles!;
+        const selected = bundles.map((bundle) => bundle.root || bundle.name);
+        const matching = Array.isArray(actual) && actual.length === bundles.length &&
+          bundles.every((bundle) => Array.isArray(actual) && actual.filter((record) =>
+            record && record.name === bundle.name && record.root === bundle.root &&
+            record.output === true && (bundle.uuid === undefined || record.uuid === bundle.uuid),
+          ).length === 1);
+        expected = true;
+        actual = same(ui, selected) && matching;
+        break;
+      }
+      case "selected-locales":
+        expected = selectedLocales(ui);
+        actual = selectedLocales(actual);
+        break;
+      case "source-maps":
+        if (ui !== "inline") expected = ui === "true";
+        break;
+      case "wasm-compression":
+        expected = ui === true ? "brotli" : actual === false ? false : undefined;
+        break;
     }
-    if (key === "sourceMaps" && ui !== "inline") expected = ui === "true";
-    if (key === "wasmCompressionMode") {
-      // The UI omits an unchecked value; the SDK schema may fill its explicit false default.
-      expected = ui === true ? "brotli" : actual === false ? false : undefined;
+    const signing = rule.sdkDebugSigning;
+    const checksEffectiveSigning =
+      signing &&
+      phase === "terminal" &&
+      task.state === "success" &&
+      evidence.values[signing.enabledBy] === true &&
+      options[signing.enabledBy] === true;
+    if (checksEffectiveSigning) {
+      switch (signing.compare) {
+        case "path":
+          expected = true;
+          actual =
+            typeof actual === "string" &&
+            /[\\/]tools[\\/]keystore[\\/]debug\.keystore$/.test(actual);
+          break;
+        case "alias":
+          expected = "debug_keystore";
+          break;
+        case "password":
+          expected = fieldFingerprint("123456");
+          break;
+      }
     }
-    if (key === "scenes" && Array.isArray(actual))
-      actual = actual.map((s: { uuid?: string }) => s.uuid);
     const omittedEmpty =
+      !checksEffectiveSigning &&
       actual === undefined &&
+      rule.omitRetainedEmpty &&
       evidence.preserved.includes(key) &&
-      (ui === "" || ui === fieldFingerprint("")) &&
-      /(?:appid|appkey|privatePemPath|certificatePemPath|keystorePath|keystorePassword|keystoreAlias|keystoreAliasPassword)$/i.test(
-        key,
-      );
+      (ui === "" || ui === fieldFingerprint(""));
     const omittedDefault =
-      actual === undefined && omittedDefaults.has(key) && same(ui, omittedDefaults.get(key));
+      actual === undefined && rule.missingDefault !== undefined && same(ui, rule.missingDefault);
     if (!same(actual, expected) && !omittedEmpty && !omittedDefault)
       throw new Error(`四组任务参数不一致：${key}（值已省略）`);
   }
-  if (
-    task.platform !== "openpaas" &&
-    Array.isArray(task.options?.nextStages) &&
-    task.options!.nextStages.length
-  )
+  if (noNextStages && Array.isArray(task.options?.nextStages) && task.options.nextStages.length)
     throw new Error("普通平台提交包含后续阶段，超出仅构建范围");
+}
+
+function selectedLocales(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("L10N 任务目标语言映射格式不正确");
+  return Object.fromEntries(
+    Object.entries(value).filter(([, entry]) => {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        typeof entry.locale !== "string" ||
+        typeof entry.value !== "boolean"
+      )
+        throw new Error("L10N 任务目标语言条目格式不正确");
+      return entry.value;
+    }),
+  );
 }

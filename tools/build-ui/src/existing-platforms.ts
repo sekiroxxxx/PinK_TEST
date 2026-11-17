@@ -146,6 +146,9 @@ export function existingFields(id: string): SpecialFieldContract[] {
         ...booleans("swappy", "adpf"),
         field("inputSDK", "boolean", { uiLabel: "Input SDK" }),
       ];
+    case "ios":
+    case "mac":
+      return [field("executableName", "string"), field("packageName", "string")];
     case "windows":
       return [
         field("executableName", "string", { optionalEmpty: true }),

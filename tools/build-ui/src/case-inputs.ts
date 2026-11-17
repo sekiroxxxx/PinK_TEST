@@ -123,11 +123,27 @@ export async function loadMaterialBindings(
       );
     return value;
   }
+  const scenarios = result.scenarios as Record<string, { invalidJson?: unknown }> | undefined;
+  for (const scenario of Object.values(scenarios ?? {})) {
+    if (scenario && Array.isArray(scenario.invalidJson))
+      scenario.invalidJson = scenario.invalidJson.map((file) =>
+        typeof file === "string" && file ? resolve(dirname(resolve(path!)), file) : file,
+      );
+  }
   if (result.bindings)
     result.bindings = Object.fromEntries(
       Object.entries(result.bindings).map(([key, value]) => [key, paths(value)]),
     );
   return result;
+}
+
+export function materialBinding(materials: InputMaterials, name: string): InputValue | undefined {
+  let value: unknown = materials.bindings;
+  for (const part of name.split(".")) {
+    if (!value || typeof value !== "object" || !Object.hasOwn(value, part)) return;
+    value = (value as Record<string, unknown>)[part];
+  }
+  return value as InputValue | undefined;
 }
 
 export async function resolveCaseInputs(
@@ -144,14 +160,6 @@ export async function resolveCaseInputs(
   const blockers: string[] = [],
     materialRefs = new Set<string>(),
     sceneInputs: InputValues = {};
-  function material(name: string): InputValue | undefined {
-    let value: unknown = materials.bindings;
-    for (const part of name.split(".")) {
-      if (!value || typeof value !== "object" || !Object.hasOwn(value, part)) return;
-      value = (value as Record<string, unknown>)[part];
-    }
-    return value as InputValue | undefined;
-  }
   async function visit(value: InputValue, key: string): Promise<InputValue | undefined> {
     const ref = caseContract.reference(value);
     if (ref?.kind === "material") {
@@ -164,7 +172,7 @@ export async function resolveCaseInputs(
         blockers.push(`私密材料不能绑定到普通显示字段：${key}`);
         return;
       }
-      const bound = material(ref.name);
+      const bound = materialBinding(materials, ref.name);
       if (bound === undefined || bound === "") {
         blockers.push(`缺少材料引用 ${ref.name}（${key}）`);
         return;

@@ -97,8 +97,9 @@ export function scheduledStepCases(document: BuildStepsDocument, preflight: Step
 export function selectedStepResults(
   loaded: LoadedConfigurationSteps,
   executed: ConfigurationStepCaseResult[],
+  preflight = selectedStepCases(loaded),
 ): ConfigurationStepCaseResult[] {
-  return selectedStepCases(loaded).map(
+  return preflight.map(
     (c) =>
       executed.find((r) => r.caseId === c.caseId) ?? {
         caseId: c.caseId,

@@ -853,11 +853,11 @@ async function assembleCaseComposition(
             }
           } else {
             const catalog = structuredClone(validateExecutableCatalog(source));
-            addTargets(catalog.targets);
             const entry = catalogReferenceEntries(catalog).find(
               (c) => c.caseId === reference.caseId,
             );
             if (!entry) throw new CompositionError("case-missing", "Catalog 用例不存在");
+            addTargets(catalog.targets?.filter((target) => target.id === entry.platform));
             if (Object.keys(values).length) {
               if (entry.combo) {
                 const combo = catalog.platforms
@@ -870,6 +870,10 @@ async function assembleCaseComposition(
                 combo.excludedFields = combo.excludedFields?.filter(
                   (k) => !Object.hasOwn(values, k),
                 );
+                if (entry.variant === undefined)
+                  combo.useCurrentIfMaterialMissing = combo.useCurrentIfMaterialMissing?.filter(
+                    (key) => !Object.hasOwn(values, key),
+                  );
                 for (const key of Object.keys(values))
                   if (combo.fieldCoverage?.[key]) combo.fieldCoverage[key] = { state: "specified" };
               } else if (entry.scenario !== undefined)

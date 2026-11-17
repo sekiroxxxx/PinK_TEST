@@ -20,6 +20,7 @@ import { ConfigurationOperationError } from "./configuration-context.js";
 import type { ConfigurationOperations } from "./configuration-operations.js";
 import type { BuildStepsDocument, BuildStepCase } from "./build-steps-contract.js";
 import { contentHash, valueHash } from "./plan-integrity.js";
+import { readInputFileSample } from "./configuration-input-actions.js";
 import { stepObservationFields } from "./configuration-step-values.js";
 
 export interface StepInputOptions {
@@ -30,15 +31,18 @@ export interface StepInputOptions {
 function assignments(c: BuildStepCase): InputValues[] {
   return c.steps.flatMap((s) =>
     s.op === "set" || s.op === "config.prepare"
-      ? [{ [s.field]: s.value }]
+      ? s.value === undefined ? [] : [{ [s.field]: s.value }]
       : s.op === "input.google-icon"
         ? [{ "packages.google-play.customIcon": s.file }]
         : s.op === "input.openpaas-game"
           ? [{ "packages.openpaas.appid": s.value }]
+          : s.op === "config.select" && s.fallback
+          ? [{ [s.fallback.field]: s.fallback.value }]
           : s.op === "assert" && s.check === "values"
             ? [s.values]
             : s.op === "config.require"
               ? [
+                  s.expected.matches ?? {},
                   s.expected.differs ?? {},
                   ...(s.expected.emptyWhen?.map((c) => ({ [c.field]: c.value })) ?? []),
                 ]
@@ -135,6 +139,17 @@ export async function loadStepInputs(document: BuildStepsDocument, options: Step
         !c.blockers.some((reason) => reason.includes(file.reference))
       )
         c.blockers.push(`材料文件不能读取内容：${file.reference}`);
+  for (const [index, c] of document.cases.entries()) {
+    for (const step of c.steps) {
+      if (step.op !== "config.require" || !step.expected.files) continue;
+      for (const [fileIndex, file] of step.expected.files.entries()) {
+        const sha256 = await readInputFileSample(file);
+        const reference = `sample:${c.caseId}:${step.id}:${fileIndex}`;
+        files.push({ reference, sha256 });
+        if (sha256 === null) cases[index].blockers.push(`文件样本缺失或格式不符：${file.format}`);
+      }
+    }
+  }
   const preview = {
     documentSha256: valueHash(document),
     project,

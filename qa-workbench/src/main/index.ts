@@ -9,7 +9,6 @@ import {
   extname,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { homedir } from "node:os";
 import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -61,7 +60,10 @@ async function boot() {
   const store = new StateStore(app.getPath("userData"));
   const settings = new SettingsStore(store.root, {
     moduleRoot:
-      process.env.QA_PINK_TEST_ROOT || join(homedir(), "Desktop", "PinK-Test"),
+      process.env.QA_PINK_TEST_ROOT ||
+      (app.isPackaged
+        ? join(process.resourcesPath, "automation")
+        : resolve(app.getAppPath(), "..")),
     nodePath: process.env.QA_AUTOMATION_NODE || "",
   });
   let preferences = settings.defaultValues(),
@@ -141,16 +143,30 @@ async function boot() {
     mutations.run(() => store.save(value, revision.parse(expected))),
   );
   invoke("pickPath", async (kind) => {
-    const selected = z.enum(["file", "directory"]).parse(kind);
+    const selected = z.enum(["file", "directory", "editor"]).parse(kind);
     return (
       (
         await openDialog({
-          properties: selected === "file" ? ["openFile"] : ["openDirectory"],
+          properties:
+            selected === "directory" ? ["openDirectory"] : ["openFile"],
+          ...(selected === "editor"
+            ? {
+                filters: [
+                  {
+                    name: "编辑器",
+                    extensions: [process.platform === "darwin" ? "app" : "exe"],
+                  },
+                ],
+              }
+            : {}),
         })
       ).filePaths[0] ?? null
     );
   });
-  invoke("launchTarget", launchTarget);
+  const editorLaunches = new Serial();
+  invoke("launchTarget", (value) =>
+    editorLaunches.run(() => launchTarget(value, moduleRoot)),
+  );
   invoke("previewAutomation", (request) => executor.preview(request));
   invoke("authorAutomation", (request) =>
     authorNativeDocument(moduleRoot, request),

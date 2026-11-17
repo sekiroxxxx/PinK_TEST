@@ -228,11 +228,12 @@ test("run config resolves paths relative to its own file and real CLI preview ne
     { cwd: tmpdir() },
   );
   const plan = JSON.parse(await readFile(output, "utf8"));
-  assert.equal(plan.kind, "pink-build-plan");
+  assert.equal(plan.kind, "pink-catalog-to-steps-plan");
   assert.equal(plan.buildSubmitted, false);
   assert.equal(plan.runtimeVerified, false);
   assert.equal(plan.cases[0].caseId, "review.publish.taobao-mini-game");
-  assert.ok(plan.snapshot.sha256);
+  assert.ok(plan.source.sha256);
+  assert.equal(plan.cases[0].document.schemaVersion, 2);
   assert.equal(await readFile(join(f.project, "package.json"), "utf8"), '{"name":"fixture"}');
 });
 
@@ -273,10 +274,15 @@ test(
     const f = await fixture(t),
       config = join(f.root, "run.json"),
       output = join(f.root, "plan.json");
+    const resources = join(f.root, "resources", "app");
+    await mkdir(resources, { recursive: true });
+    await writeFile(join(f.root, "PinK.exe"), "offline identity fixture");
+    await writeFile(join(resources, "product.json"), '{"pinkVersion":"fixture"}');
     await writeFile(
       config,
       JSON.stringify({
         schemaVersion: 1,
+        pink: f.root,
         casesFile: f.source,
         project: f.project,
         groups: "publish",
@@ -300,11 +306,9 @@ test(
       "87",
     ]);
     const plan = JSON.parse(await readFile(output, "utf8"));
-    assert.deepEqual(plan.timeoutsMs, {
-      startupWait: 654000,
-      processing: 321000,
-      configuration: 87000,
-    });
+    assert.equal(plan.startup.queueTimeoutMs, 654000);
+    assert.equal(plan.startup.timeoutMs, 321000);
+    assert.equal(plan.startup.configurationTimeoutMs, 87000);
     assert.equal(plan.buildSubmitted, false);
   },
 );

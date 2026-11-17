@@ -1,6 +1,7 @@
 node_modules/
 dist/
 /results/
+/work/
 /materials/build-ui/local/
 
 # Machine-local credentials and signing material

@@ -45,7 +45,7 @@ export const stepOperations = {
     output: "candidate-observation",
   },
   "config.select": {
-    inputs: ["page", "field", "candidate"],
+    inputs: ["page", "field", "candidate?", "fallback?"],
     requires: ["current-page", "standard-enum", "recorded-field-if-restoring"],
     output: "selected-candidate",
   },
@@ -88,7 +88,7 @@ export const stepOperations = {
     output: "changed",
   },
   read: {
-    inputs: ["page", "fields", "scope?", "retained?", "hidden?"],
+    inputs: ["page", "fields", "scope?", "retained?", "hidden?", "observeState?"],
     requires: ["current-page"],
     output: "configuration-snapshot",
   },
@@ -128,6 +128,11 @@ export const stepOperations = {
     requires: ["current-page", "recorded-string-control-if-restoring"],
     output: "cleared",
   },
+  "restore.fields": {
+    inputs: ["page", "record", "fields"],
+    requires: ["current-page", "same-session-and-platform-record"],
+    output: "restored-fields",
+  },
   "input.clear-scenes": {
     inputs: ["page"],
     requires: [
@@ -161,7 +166,7 @@ export const stepOperations = {
     cleanup: true,
   },
   "build.submit": {
-    inputs: ["page", "snapshot"],
+    inputs: ["page", "snapshot", "verification?"],
     requires: ["current-build-snapshot", "build-only-stage-group", "healthy-observer"],
     output: "unique-task-reference",
   },
@@ -308,7 +313,7 @@ export function describeStepCapabilities() {
     inputReferences: ["material", "scene"],
     runtimeVerified: false,
     extensionBoundary:
-      "executor-owned-actions; document-owned-standard-targets; new-targets-configuration-only",
+      "executor-owned-actions; document-owned-standard-targets; declared-targets-support-explicit-build-verification",
   };
 }
 

@@ -22,7 +22,13 @@ function example(caseId: string, platform: string): BuildStepCase {
       { id: "edit", op: "set", page: "page", field: "name", value: caseId },
       { id: "final", op: "read", page: "page", scope: "build", fields: ["name"] },
       { id: "check", op: "assert", check: "values", snapshot: "final", values: { name: caseId } },
-      { id: "submitted", op: "build.submit", page: "page", snapshot: "final" },
+      {
+        id: "submitted",
+        op: "build.submit",
+        page: "page",
+        snapshot: "final",
+        verification: { capturedParameters: { name: {} } },
+      },
       { id: "finished", op: "build.wait", task: "submitted" },
       {
         id: "success",
@@ -30,7 +36,7 @@ function example(caseId: string, platform: string): BuildStepCase {
         check: "build-result",
         task: "submitted",
         result: "finished",
-        expected: { state: "success" },
+        expected: { state: "success", parameters: true, successCard: true },
       },
     ],
     finally: [
@@ -66,7 +72,7 @@ type Mode =
   | "timeout-during-configuration";
 
 /** Only the external UI and task notifications are fixtures. The scheduler and all operations are real. */
-function fixture(mode: Mode = "normal") {
+function fixture(mode: Mode = "normal", savedOutputNames?: Map<string, string>) {
   const identity = { executable: "offline.exe", project: "offline", windowId: 1 };
   const session = new ExecutionContext(identity, async () => identity);
   const values = new Map<string, Record<string, string>>();
@@ -74,6 +80,7 @@ function fixture(mode: Mode = "normal") {
     events: string[] = [],
     timers: NodeJS.Timeout[] = [];
   let active: string | undefined,
+    saveOutputName: (() => void) | undefined,
     generation = 0,
     clicks = 0;
   const source = {
@@ -87,6 +94,9 @@ function fixture(mode: Mode = "normal") {
     signal: new AbortController().signal,
     queueTimeoutMs: 2000,
     buildTimeoutMs: 2000,
+    ...(savedOutputNames && {
+      readSavedOutputName: async (platform: string) => savedOutputNames.get(platform) ?? "",
+    }),
     capture: async (operations) => ({
       configuration: {
         name: values.get(operations.platform)!.name,
@@ -100,11 +110,12 @@ function fixture(mode: Mode = "normal") {
       },
       values: structuredClone(values.get(operations.platform)!),
     }),
-    click: async (operations, verify) => {
+    click: async (operations, verify, onDispatch) => {
       await verify();
       assert.equal(active, operations.platform);
       clicks++;
       const at = Date.now();
+      onDispatch(at);
       const task: Task = {
         id: `task${clicks}`,
         platform: operations.platform,
@@ -147,6 +158,8 @@ function fixture(mode: Mode = "normal") {
         }
       }
       tasks.push(task);
+      if (savedOutputNames)
+        savedOutputNames.set(operations.platform, values.get(operations.platform)!.outputName);
       if (
         ["ambiguous-second", "queued-mismatch-and-ambiguous-second"].includes(mode) &&
         clicks === 2
@@ -176,6 +189,8 @@ function fixture(mode: Mode = "normal") {
         events.push(`open:${platform}`);
         if (!values.has(platform)) values.set(platform, { name: `original:${platform}` });
         const data = values.get(platform)!;
+        if (savedOutputNames) data.outputName = `next-available-${platform}-${clicks}`;
+        let dirty = false;
         const currentGeneration = ++generation;
         const bind = () =>
           session.bind(platform, platform, currentGeneration, async () => {
@@ -192,6 +207,7 @@ function fixture(mode: Mode = "normal") {
           set: async (field, value) => {
             const changed = data[field] !== value;
             data[field] = String(value);
+            dirty ||= changed;
             events.push(`set:${platform}`);
             if (mode === "timeout-during-configuration" && platform === "web-mobile")
               tasks[0].createdAt = Date.now() - 10_000;
@@ -200,6 +216,7 @@ function fixture(mode: Mode = "normal") {
           restoreControl: async (field, value) => {
             if (mode === "restore-failure" && platform === "web-desktop")
               throw new Error("restore unavailable");
+            dirty ||= data[field] !== value.value;
             data[field] = String(value.value);
             events.push(`restore:${platform}`);
           },
@@ -208,15 +225,43 @@ function fixture(mode: Mode = "normal") {
           reopen: async () => assert.fail("explicit lifecycle required"),
           cancelFileChoice: async () => assert.fail("not used"),
         };
+        if (savedOutputNames)
+          saveOutputName = () => {
+            if (dirty) savedOutputNames.set(platform, data.outputName);
+          };
         return new ConfigurationOperations(bind(), port, async () => bind());
       },
       closeConfiguration: async () => {
+        saveOutputName?.();
+        saveOutputName = undefined;
         events.push(`close:${active}`);
         active = undefined;
       },
     },
   };
 }
+
+test("restoring build cases recover saved output names independently of the displayed names", async () => {
+  const savedNames = new Map([["web-desktop", "original-folder"]]);
+  const f = fixture("terminal-failure", savedNames);
+  const doc = document(["web-desktop", "web-mobile"]);
+  const record = doc.cases[0].steps.find((step) => step.op === "record");
+  assert.ok(record);
+  record.fields.push("outputName");
+
+  const result = await runConfigurationSteps(load(doc), f.env);
+  assert.equal(result.cases[0].outcome, "failed");
+  assert.equal(result.cases[1].outcome, "passed");
+  assert.equal(f.clicks(), 2);
+  for (const item of result.cases) {
+    assert.equal(item.restoration, "passed");
+    assert.deepEqual(item.steps.find((step) => step.stepId === "close")?.output, {
+      savedOutputName: "matched",
+    });
+  }
+  assert.equal(savedNames.get("web-desktop"), "original-folder");
+  assert.equal(savedNames.get("web-mobile"), "");
+});
 
 test("v2 groups submit two different platforms before collection, and finish recovery before next group", async () => {
   const f = fixture("queue");

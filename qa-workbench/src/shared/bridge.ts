@@ -25,7 +25,7 @@ import type {
 export interface DesktopBridge {
   bootstrap(): Promise<Bootstrap>;
   saveState(state: State, expectedRevision: number): Promise<State>;
-  pickPath(kind: "file" | "directory"): Promise<string | null>;
+  pickPath(kind: "file" | "directory" | "editor"): Promise<string | null>;
   pickProject(): Promise<ProjectSelection | null>;
   launchTarget(request: LaunchRequest): Promise<LaunchResult>;
   authorAutomation(

@@ -90,6 +90,11 @@ export function configurationFamilies(
         enabled: "custom",
         children: ["packages.google-play.customIconFile"],
       },
+      {
+        parent: "packages.google-play.androidInstant",
+        enabled: true,
+        children: ["packages.google-play.remoteUrl"],
+      },
       { parent: "nativeCodeBundleMode", enabled: "wasm", children: ["wasmCompressionMode"] },
     ];
     for (const family of candidates)
@@ -330,7 +335,7 @@ export class ConfigurationOperations implements ConfigurationPort {
 
   async assertPrompt(
     field: string,
-    expected: { kind: "none" | "contains"; text?: string },
+    expected: { kind: "none" | "present" | "contains"; text?: string },
   ): Promise<ConfigurationAssertion> {
     if (expected.kind === "contains" && !expected.text)
       throw new ConfigurationOperationError("precondition", "提示断言缺少预期文本", "blocked");
@@ -340,7 +345,9 @@ export class ConfigurationOperations implements ConfigurationPort {
       field,
       expected.kind === "none"
         ? prompts.length === 0
-        : prompts.some((p) => p.toLowerCase().includes(expected.text!.toLowerCase())),
+        : expected.kind === "present"
+          ? prompts.length > 0
+          : prompts.some((p) => p.toLowerCase().includes(expected.text!.toLowerCase())),
     );
   }
 
@@ -485,9 +492,13 @@ export class ConfigurationOperations implements ConfigurationPort {
   }
 
   async reopen(): Promise<void> {
-    await this.context.verify();
-    this.context.invalidate();
-    await this.port.reopen();
+    const context = this.context;
+    await context.verify();
+    try {
+      await this.port.reopen();
+    } finally {
+      context.invalidate();
+    }
     this.contextValue = await this.rebind();
   }
 
@@ -507,6 +518,7 @@ export class ConfigurationOperations implements ConfigurationPort {
     record: ConfigurationRecord,
     check: (phase: string, field: string, passed: boolean) => void = this.check.bind(this),
     reopen = false,
+    restoreSavedOutputName?: () => Promise<void>,
   ): Promise<void> {
     let phase = "verify-context",
       field: string | undefined;
@@ -542,6 +554,8 @@ export class ConfigurationOperations implements ConfigurationPort {
       await stage("verify-context", undefined, () => this.context.verify());
       this.records.delete(record);
       const restored = new Set<string>();
+      // A fresh modal may display a generated output name different from its saved preference.
+      if (restoreSavedOutputName) restored.add("outputName");
       // A changed physics/preset can expose native controls that the original preset hides.
       // Restore those observed values while they are still reachable, before switching back.
       const native = ["nativeCodeBundleMode", "wasmCompressionMode"];
@@ -599,6 +613,12 @@ export class ConfigurationOperations implements ConfigurationPort {
         );
       if (restoreDebugLast)
         await stage("unlock-encryption", "debug", () => this.set("debug", false));
+      // Restoring selected languages re-enables the default and fallback controls.
+      const languageMap = "packages.localization-editor.targetLanguageMap";
+      if (record.mutated && record.restore.has(languageMap)) {
+        await restoreField(languageMap);
+        restored.add(languageMap);
+      }
       // The current initial scene is mandatory in the scene selection UI. Restore it first.
       if (record.mutated && record.restore.has("startScene")) {
         await restoreField("startScene");
@@ -635,6 +655,7 @@ export class ConfigurationOperations implements ConfigurationPort {
       if (restoreDebugLast) await restoreField("debug");
       if (record.mutated && reopen) await stage("reopen", undefined, () => this.reopen());
       for (const [key, original] of record.initial) {
+        if (restoreSavedOutputName && key === "outputName") continue;
         field = key;
         phase = "verify-restored-control";
         const actual = await this.inspect(field);
@@ -668,6 +689,8 @@ export class ConfigurationOperations implements ConfigurationPort {
             (await this.primaryBuildEnabled()) === record.button,
           ),
         );
+      if (restoreSavedOutputName)
+        await stage("restore-saved-output-name", "outputName", restoreSavedOutputName);
     } catch (error) {
       if (error instanceof ConfigurationOperationError && error.disposition === "stop") {
         error.recovery = { phase, field };

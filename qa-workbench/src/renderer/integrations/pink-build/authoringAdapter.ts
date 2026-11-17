@@ -744,7 +744,7 @@ export async function loadAuthoringAdapter(
     hash,
     accepts: [
       hash,
-      legacy.descriptionHash,
+      ...(legacy ? [legacy.descriptionHash] : []),
       "d4022e2ff3e5eb48c5bdf23f0632b07533aa8d39254ce5d4cc915be3af9b9680",
       "8b110b3a4efc44e5d33de82ae446b960d2683930c3e65c4cc5616ce4b4f2b971",
     ], // Same rules before presentation-only grouping.
@@ -760,7 +760,8 @@ export async function loadAuthoringAdapter(
     },
     recover(original, mountId) {
       let doc = original.document;
-      if (original.descriptionHash !== legacy.descriptionHash) return doc;
+      if (!legacy || original.descriptionHash !== legacy.descriptionHash)
+        return doc;
       const saved = readDraft(
         "structured:" + mountId + ":" + original.documentHash,
       ) as { changes?: unknown[] } | null;

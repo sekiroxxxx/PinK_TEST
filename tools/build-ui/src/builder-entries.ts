@@ -8,6 +8,24 @@ export interface BuilderEntry {
   label: string;
 }
 
+export interface PlatformCard {
+  label: string;
+  platform?: string;
+}
+
+export interface PlatformCardTarget {
+  categoryId?: string;
+  id: string;
+  names: string[];
+  observed: PlatformCard;
+}
+
+/** PinK registers builder.<category>, which the workbench normalizes for the activity icon. */
+export function builderCategoryEntryKey(categoryId: string): string {
+  const container = `builder.${categoryId}`.replace(/[^a-zA-Z0-9_-]/g, "-");
+  return `pink-activity-${container}`;
+}
+
 /** Reads the existing activity-container icon identity emitted by the workbench. */
 export function readBuilderEntries(document: Document = globalThis.document): BuilderEntry[] {
   const entries: BuilderEntry[] = [];
@@ -89,7 +107,7 @@ export function readBuilderHomeScope(document: Document) {
   const cards = docs.flatMap((doc) =>
     [...doc.querySelectorAll<HTMLElement>(".platform-card,.pk-card")]
       .filter(visible)
-      .map((card) => ({
+      .map((card): PlatformCard => ({
         label: card.querySelector(".platform-card-title,.pk-card-foot")?.textContent?.trim() ?? "",
         platform:
           card.getAttribute("data-platform-id") ?? card.getAttribute("data-platform") ?? undefined,

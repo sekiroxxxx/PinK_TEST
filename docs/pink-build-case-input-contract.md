@@ -194,16 +194,39 @@ node .\tools\build-ui\dist\configuration-steps-cli.js --catalog <四组.json> --
 
 Catalog 和步骤共用 targets[]，每项为 `id/label/configurationTitle/category/fields`，可选 homeScope、families。允许同类新平台，也允许已有平台补字段描述；fields 可为空以单独探查平台。打开页面只核对卡片→标题→配置实例，不预先读取全部声明字段。
 
+复选框组字段使用 `kind: "array"`、`control: "checkbox-group"`，通过字段键或组标签定位。用例以实际选项的可见名称声明字符串集合。执行器核对候选可用性，先选新增项再移除旧项，逐次回读，并用同一操作恢复原集合。API／ABI 专项按完整用例 ID 在材料 `scenarios` 下绑定 `initialValues` 和 `values`，复用候选检查和任务参数映射。
+
+平台定义可选填 `uiNames`，按语言分别声明精确的 `cardNames` 和 `configurationTitles`。例如 `"uiNames": {"en": {"cardNames": ["vivo"], "configurationTitles": ["vivo Mini Game"]}}`。原有的 `label` 和 `configurationTitle` 仍分别提供一个候选。执行器以可见卡片和实际页面为准，要求卡片匹配唯一，并在首次打开和恢复重开时核对标题。
+
+显式步骤用例可在 `build.submit` 上设置 `"verification": {}`。该模式接受 `targets` 声明的普通构建平台和标准字段，提交后仍须用 `build.wait` 记录实际终态。只有显式添加了 `build-result` 才核对构建成败，可预期 `success` 或 `failure`。
+
+如需核对入队参数，可填写 `"verification": {"parameters": {"qaVersion": "packages.example.targetVersion"}}`。键是本次构建快照已回读的字段，值是任务参数中的非敏感路径，按有类型的值比较。 配置 `build-result.expected.parameters: true` 后，同一映射也用于比较终态任务参数。
+
+由 Catalog 转换的构建用例会在 `verification.capturedParameters` 中逐项声明与同名任务参数的比较规则。空对象表示直接比较，`comparison` 可选场景身份、场景集合、L10N 已选语言、Source Map 或 Wasm 压缩的表示转换。有历史依据的保留值缺省和 SDK 调试签名采用对应字段规则。终态断言可在 `build-result.expected` 中添加 `"parameters": true` 复核这些字段，或添加 `"successCard": true` 核对成功历史卡片。旧 v2 步骤文件若未声明 `verification`，加载时补齐回读字段、任务参数比较与原有成功卡片断言，预览会显示转换后的显式步骤。旧预览需要重新生成。
+
+四组目录中数字、比例、快游戏平台版本、OpenPaaS 网络超时以及 Android 和 Windows 标识校验样本均编译为配置页操作和恢复步骤。比例校验可用 `{"kind":"present"}` 核对当前字段存在提示，适用于各语言环境。
+
+已启用且 Catalog 就绪的 L10N 用例可生成显式步骤。用例先核对实际语言候选，双语言切换专项要求只选 zh-Hans 和 en，默认 en、回退 zh-Hans。默认语言切换在重开配置后回读，两个全取消专项只检查配置行为并恢复。项目启用和源语言初始化归启动配置准备，启用后的构建页联动由启动配置与构建联合验收。PinK 3.app 0.0.2.1 在目标全取消后会移除默认与回退语言并禁用下拉，重新选择后核对配置恢复。引擎打包专项按 Wasm、Wasm + Asmjs、Asmjs、Wasm + Asmjs 顺序操作，检查压缩开关的变化与隐藏，最后提交并核对任务参数。
+
+
 | 内容     | 正式字段及限制                                                                                                                                                                                                    |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 身份     | id 是用例绑定身份，不自动证明产品内部 ID。v2 声明目标的打开结果注明 identityEvidence.basis=declared-card-and-title/productPlatformIdVerified=false。新平台和描述扩展的字段尚无任务参数合同，仅支持配置检查        |
+| 身份     | id 是用例绑定身份，不自动证明产品内部 ID。v2 声明目标的打开结果注明 identityEvidence.basis=declared-card-and-title/productPlatformIdVerified=false。声明目标和标准字段可由显式步骤执行配置检查或构建        |
 | 字段     | fields 的 key 是测试字段身份；值为 {kind,control,locator?,scope?}。kind=string/number/boolean，control=text/number/boolean/enum；枚举保持实际机器类型，不从标签猜布尔或数字                                       |
-| 定位     | 缺省精确 data-option-key；或 locator={kind:option-key,key}、{kind:label,name}、{kind:role,role,name}。role 只允许 textbox/spinbutton/checkbox/combobox；不接受 CSS/XPath/JS。多匹配、复合或新控件不能取第一个兜底 |
+| 定位     | 缺省精确 data-option-key；或 locator={kind:option-key,key}、{kind:label,name}、{kind:role,role,name}。role 只允许 textbox/spinbutton/checkbox/combobox；不接受 CSS/XPath/JS。复合行可在 label 定位中声明 matchControl=true，按字段指定的控件类型定位该行中唯一的子控件。匹配多个同类控件时报歧义。 |
 | 字段范围 | scope={readyKeys:string[],section?:string}；section 必须唯一、展开且 aria-controls 可识别。不存在断言要求范围哨兵、标准表单就绪、无加载或未展开区块；不能只等时间或等待待查字段出现                               |
 | 主页范围 | homeScope={readyLabels:string[]}；未声明或哨兵未就绪时零匹配是 undetermined。缺失结论仅限当前分类的声明 UI 范围，不代表全部筛选页或安装注册表                                                                     |
 | 联动     | families=[{parent,enabled,children}]，复用已有平级父子记录/恢复。必须同平台且字段有能力；不能覆盖内置联动，不支持嵌套、循环或重复归属。准备用有序 set/ready，不引入表达式                                         |
 | 候选     | 标准 select 和受支持 aria-controls 下拉读取实际候选；按机器值或精确标签唯一匹配、回读和恢复。静态候选仅作提示；若 Catalog 自己用 fieldTypes.choices 限定预期，QA 也须同步编辑该数据                               |
 | 安全范围 | 读写前核对目标、实际类型、可编辑性，输入前再核对目标和候选。未知秘密字段不开放；既有签名、AGC、游戏选择继续用已有材料和专用适配。描述不能覆盖既有类型/敏感性或自授新行为                                          |
+
+
+共用步骤 CLI 支持 `--run-config` 读取旧版启动配置，并生成当前 v2 计划。构建超时 `--timeout` 和排队超时 `--queue-timeout` 与配置超时一起写进预览并参与核验。PowerShell 的步骤与目录入口使用相同参数。通过旧独立执行器生成的预览需要在共用入口重新生成。
+
+Bundle 专项在材料中绑定两个外部 Bundle 身份。显式步骤依次选择外部 B0、B0/B1、B1 并保留内置项，再核对任务中的 Bundle 名称、根路径、可选 UUID 和输出标记。预设专项保留两边都可见的覆盖值检查。签名专项通过已记录的原值逐字段恢复，错误口令作为本机材料引用，报告不公开这些值。AGC 异常 JSON 样本在预览时绑定文件内容摘要，执行前复核内容，取消文件对话框沿用 Windows 宿主适配。
+
+
+配置用例可以在 `config.select` 声明 `fallback: {mode, field, value}`。可同时指定目标候选，或让执行器选择唯一可用的真实候选。完整读取后发现目标不可选时，执行器切换到 `mode`，填写同例声明的文本字段并回读。用例需记录下拉和文本原值，并通过联动声明 `allowHiddenChildren: true`。多候选歧义、读取不完整和控件无法安全恢复均保留明确结果。iOS 团队配置示例见 [ios-team-config.json](../tools/build-ui/fixtures/configuration-steps/ios-team-config.json)。测试团队值只用于配置，真实签名和产物仍按对应构建用例验收。
 
 ### 探查、候选及结果
 

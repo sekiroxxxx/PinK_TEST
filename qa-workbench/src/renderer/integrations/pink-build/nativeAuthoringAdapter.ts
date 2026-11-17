@@ -10,7 +10,7 @@ import {
 } from "../../features/structured/SchemaInput";
 import presentationText from "./authoring-description.json?raw";
 import platformPresentation from "./platform-presentation.json";
-import { standardTargets } from "./standardTargets";
+import { standardTargetLabel, standardTargets } from "./standardTargets";
 import {
   nativeSettingParameter,
   nativeValueRelations,
@@ -85,7 +85,22 @@ const labels: Record<string, string> = {
   id: "标识",
   label: "显示名称",
   configurationTitle: "配置页标题",
+  verification: "构建任务核验",
+  capturedParameters: "同名快照参数",
+  noNextStages: "确认未串联后续阶段",
+  successCard: "核对成功历史卡片",
+  comparison: "参数比较方式",
+  missingDefault: "可省略的默认值",
+  omitRetainedEmpty: "允许任务省略空保留值",
+  sdkDebugSigning: "成功终态的 SDK 调试签名",
+  enabledBy: "调试签名开关字段",
+  compare: "调试签名比较项",
+  parameters: "任务参数核验",
+  uiNames: "各语言的界面名称",
+  cardNames: "平台卡片名",
+  configurationTitles: "配置页标题",
   category: "分类（仅展示）",
+  categoryId: "构建分类标识",
   representativePlatform: "代表平台",
   fields: "配置项",
   kind: "数据类型",
@@ -338,14 +353,15 @@ export function nativePlatformOptions(
       ...targets.map((target) => String(target.id)),
       ...candidates.map((item) => item.value),
     ]),
-  ].map((value) => ({
-    value,
-    label: String(
-      targets.find((target) => target.id === value)?.label ||
-        candidates.find((item) => item.value === value)?.label ||
-        value,
-    ),
-  }));
+  ].map((value) => {
+    const target = targets.find((target) => target.id === value);
+    return {
+      value,
+      label: target
+        ? standardTargetLabel(target)
+        : candidates.find((item) => item.value === value)?.label || value,
+    };
+  });
 }
 export function nativeFieldReferences(
   description: NativeDescription,
@@ -619,6 +635,7 @@ export async function loadNativeAuthoring(
     tree(doc) {
       if (!isStepDocument(doc)) return [...catalog.tree(doc), targetNode(doc)];
       const cases = doc.cases as NativeCase[];
+      const platformOptions = nativePlatformOptions(description, doc);
       const relations = cases.map((item) =>
         doc.schemaVersion === 2 ? nativeValueRelations(item.steps) : [],
       );
@@ -640,7 +657,11 @@ export async function loadNativeAuthoring(
                       type: "object",
                       required: ["platform", "values"],
                       properties: {
-                        platform: { type: "string", minLength: 1 },
+                        platform: {
+                          type: "string",
+                          minLength: 1,
+                          "x-reference": "platform-description",
+                        },
                         values: {
                           type: "object",
                           additionalProperties: {
@@ -657,6 +678,7 @@ export async function loadNativeAuthoring(
                       additionalProperties: false,
                     },
                     labels: { ...labels, values: "检查配置" },
+                    references: { "platform-description": platformOptions },
                     initial: {
                       platform: cases[0]?.platform || "web-desktop",
                       values: { name: "QA_configuration_check" },
@@ -694,7 +716,7 @@ export async function loadNativeAuthoring(
                       label: "代表平台",
                       value: item.target.representativePlatform || "",
                       control: "text" as const,
-                      options: nativePlatformOptions(description, doc),
+                      options: platformOptions,
                       help: "通过代表平台定位构建主页，不打开平台配置页。选择后替换旧分类写法。",
                     },
                   ]
@@ -712,6 +734,7 @@ export async function loadNativeAuthoring(
                           label: "平台标识",
                           value: item.platform,
                           control: "text" as const,
+                          options: platformOptions,
                         },
                   ]),
               {
@@ -869,6 +892,7 @@ export async function loadNativeAuthoring(
           ...(check ? { check } : {}),
         };
         Object.assign(step, record(initialParameter(stepSchema(doc, step))));
+        if (op === "build.submit") Object.assign(step, { verification: {} });
         (item[section] ||= []).push(step);
         return {
           document: doc,
