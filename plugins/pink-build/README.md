@@ -1,0 +1,50 @@
+# PinK 构建执行后端
+
+本包拥有用例、集合装配、CLI、执行进程、产品连接、判定、停止和报告。工作台只通过 `@qa/automation-contracts` 调用插件入口。
+
+```text
+plugin/          公共接口适配、任务与归档；internal/ 为原生进程协议
+cli/             与工作台使用同一插件实现的开发者入口
+builtin-cases/   字段 schema、展示信息、预设集合及原有执行引擎的参考材料
+executor/        字段集合编译、Builder 操作、断言、原生进程与报告
+connectors/      安装解析、启动、窗口连接和工程身份核对
+fixtures/        隔离验证夹具，不随运行包交付
+scripts/         本包构建和打包
+```
+
+## 准备与运行
+
+先构建 `contracts/automation`，再在本目录执行：
+
+```sh
+npm ci
+npm run build
+npm test
+node dist/cli/index.js describe
+node dist/cli/index.js preview /absolute/request.json /absolute/output
+node dist/cli/index.js run /absolute/request.json /absolute/output
+```
+
+源码开发使用 Node.js 24 或更新版本；独立运行包携带打包宿主对应的 Node 二进制和许可文件，QA 使用分发包不必另装 Node。`run` 明确发起真实检查；预览不启动或连接 PinK。请求格式见公共合同的 `TaskRequest`。CLI 的输出根目录与工作台一致，按 `pink-build/<taskId>/` 保存，可由工作台归档读取器直接读取。
+
+## 字段与一次构建
+
+用例描述从执行器支持的字段能力及 schema 生成。每个字段是一个基础用例；发布、调试、混合是预设成员集合。QA 可选择一个或多个平台及字段成员，调整测试值。
+
+后端将同一平台的成员编译为一条原生执行链路：操作所选字段、回读、收集必要的已有配置、提交一次构建、核对同轮参数与终态。选择多个平台时分别装配；重复设置同一字段会被拒绝。配置检查模式使用同一成员模型，包含恢复且不提交构建。
+
+当前描述使用执行器维护的字段能力和静态候选信息，实际可操作性仍由目标 Builder 确认；不把 schema 字段存在当成实机适用或通过。现有 PinK 引擎的构建判据继续使用，其适用范围不扩展为已验证所有产物效果。
+
+最终公共归档由后端主动写出，不依赖工作台轮询。字段结果来自执行输出中的实际断言；缺少分项结论时保留未知，不因整体构建成功替所有字段记通过。
+
+## 独立打包
+
+```sh
+npm run package
+```
+
+生成 `release/pink-build/`。也可执行 `node scripts/package.mjs /absolute/destination` 指定一个尚不存在的目录。包包含编译后入口、对应平台的 Node 运行时及许可、运行依赖、新 schema 和展示信息，不依赖旧工具目录，不包含夹具和测试代码。把整个包放入工作台设置的插件目录后重新打开工作台即可发现。运行包按宿主系统和架构构建；源码联调或明确的高级配置可覆盖 Node 程序位置。
+
+分发包已含运行依赖，无需执行 `npm install`。可直接使用包内运行时调用 CLI：macOS 为 `./runtime/node ./dist/cli/index.js describe`，Windows 为 `.\runtime\node.exe .\dist\cli\index.js describe`。
+
+本机测试包括原有引擎回归、字段集合单次／多平台装配，以及无需启动产品的受阻报告运行。实际 PinK 构建、目标平台环境及 Windows 行为仍需按交付样本验收；离线测试和接口样例不能代替实机构建证据。

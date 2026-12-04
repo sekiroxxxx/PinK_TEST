@@ -1,22 +1,29 @@
 {
   "name": "qa-workbench",
-  "version": "1.0.0-beta.2",
+  "version": "2.0.0-alpha.1",
   "private": true,
   "type": "module",
   "main": "dist-electron/main/index.js",
   "scripts": {
     "setup:electron": "install-electron",
-    "dev": "tsc -p tsconfig.node.json && node scripts/dev.mjs",
-    "build": "npm run check && tsc -p tsconfig.node.json && vite build",
+    "dev": "node scripts/build.mjs --host-only && node scripts/dev.mjs",
+    "build": "npm run check && node scripts/build.mjs",
     "start": "electron .",
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
-    "format": "prettier --write src scripts *.json *.ts *.html README.md",
-    "format:check": "prettier --check src scripts *.json *.ts *.html README.md",
+    "format": "prettier --write src scripts tests *.json *.ts *.html *.md",
+    "format:check": "prettier --check src scripts tests *.json *.ts *.html *.md",
     "dev:web": "vite",
-    "dev:web:live": "tsc -p tsconfig.node.json && node scripts/dev-web-live.mjs",
-    "package:trial": "npm --prefix ../tools/build-ui run build && npm run build && node scripts/package-trial.mjs"
+    "dev:web:live": "node scripts/build.mjs --host-only && node scripts/dev-web-live.mjs",
+    "package:trial": "npm run build && node scripts/package-trial.mjs",
+    "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/manual/*.test.js",
+    "test:smoke": "node tests/smoke.mjs",
+    "test:regressions": "node tests/regressions.mjs",
+    "test:prepared": "node tests/prepared-cases.mjs",
+    "test:queue": "node tests/target-queue.mjs",
+    "test:groups": "node tests/execution-groups.mjs"
   },
   "dependencies": {
+    "@qa/automation-contracts": "file:../contracts/automation",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "zod": "4.6.7"
@@ -27,6 +34,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "6.1.2",
     "electron": "44.9.3",
+    "playwright-core": "1.61.0-alpha-2026-06-04",
     "prettier": "3.9.10",
     "typescript": "^5.9.3",
     "vite": "8.3.4"

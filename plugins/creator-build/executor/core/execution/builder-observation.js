@@ -1,0 +1,267 @@
+'use strict';
+
+const { createHash } = require('crypto');
+const { isDeepStrictEqual } = require('util');
+const { collectObservation, buildPlan, waitFor, visibleForm } = require('./builder-ui');
+const { navigationAdapter } = require('../../adapters/creator3/navigation');
+const { isTerminalState } = require('../evidence/history-checks');
+const { fieldDefinitions, readFieldValue } = require('../configuration/case-fields');
+const { prepareBuildIntent } = require('../planning/prepare-plan');
+const { buildPlatformScope } = require('../planning/build-platform-scope');
+const { readBuildReceipts, orderBuildRecords, caseTasks } = require('./build-receipts');
+const { compressionTargets, generatedName } = require('../planning/case-steps');
+const { lockedRemoteValue, supportsBundleLink } = require('../configuration/main-bundle-configuration');
+const { caseTemplate } = require('../configuration/case-templates');
+
+function resolveBuildTargets(identity, testCase, targets, schema) {
+    const template = fieldDefinitions(identity, schema);
+    const steps = testCase.intent.steps;
+    const purposes = new Set(steps.map(step => step.purpose));
+    const explicit = steps.filter(step => step.rule === undefined);
+    const remoteValue = supportsBundleLink(identity, template) ? lockedRemoteValue(targets?.compression) : undefined;
+    if (remoteValue !== undefined && targets.remote === remoteValue) {
+        purposes.add('remote');
+        template.remote ||= caseTemplate(identity).remote;
+    }
+    if (!targets || Object.getPrototypeOf(targets) !== Object.prototype
+        || explicit.some(({ purpose, target }) => !Object.prototype.hasOwnProperty.call(targets, purpose)
+            || !isDeepStrictEqual(targets[purpose], target))
+        || Object.entries(targets).some(([purpose, value]) => !purposes.has(purpose) || typeof value !== template[purpose]?.type)) {
+        throw new Error('BUILD_TARGETS_OUTSIDE_INTENT');
+    }
+    const name = generatedName(testCase.platform);
+    for (const step of steps.filter(step => step.rule !== undefined && Object.prototype.hasOwnProperty.call(targets, step.purpose))) {
+        const allowed = step.rule === 'generated-name' ? [name, name + '_2'] : compressionTargets;
+        if (!allowed.includes(targets[step.purpose])) throw new Error('BUILD_RULE_TARGET_INVALID');
+    }
+    return { ...testCase, operations: Object.entries(targets).map(([purpose, target]) =>
+        ({ binding: { key: template[purpose].key }, target })) };
+}
+
+function summarizeTasks(value, count) {
+    const canonical = node => {
+        if (Array.isArray(node)) return node.map(canonical);
+        if (!node || typeof node !== 'object') return node;
+        return Object.fromEntries(Object.keys(node).sort().map(key => [key, canonical(node[key])]));
+    };
+    return { count, sha256: createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex') };
+}
+
+// Schema constraints and field names are retained. Values that can come from
+// the project's saved configuration are never written to an observation.
+function publicSchema(node, sensitive = false) {
+    if (Array.isArray(node)) return node.map(value => publicSchema(value, sensitive));
+    if (!node || typeof node !== 'object') return node;
+    return Object.fromEntries(Object.entries(node).filter(([key]) => !/^(default|current|currentValue|value|examples?|const)$/i.test(key)
+        && !(sensitive && /^(enum|enumDescriptions|choices|options|placeholder)$/i.test(key)))
+        .map(([key, value]) => [key, publicSchema(value, sensitive || /password|secret|token|appid|game.?id|xxtea|certificate|private|keystore/i.test(key))]));
+}
+
+function normalizeCatalog(catalog) {
+    if (!catalog || !Array.isArray(catalog.categories) || !Array.isArray(catalog.platforms)) throw new Error('OBSERVATION_CATALOG_INVALID');
+    const categories = new Map();
+    for (const item of catalog.categories) {
+        if (!item || typeof item.id !== 'string' || !item.id || categories.has(item.id)) throw new Error('OBSERVATION_CATEGORY_INVALID');
+        categories.set(item.id, { id: item.id, label: item.titleZh || item.title || item.id, source: 'catalog' });
+    }
+    const ids = new Set();
+    const platforms = catalog.platforms.map(item => {
+        if (!item || typeof item.id !== 'string' || !item.id || ids.has(item.id)
+            || typeof item.categoryId !== 'string' || !item.categoryId) throw new Error('OBSERVATION_PLATFORM_CATALOG_INVALID');
+        ids.add(item.id);
+        if (!categories.has(item.categoryId)) categories.set(item.categoryId, { id: item.categoryId, label: item.categoryId, source: 'catalog-platform' });
+        return { id: item.id, categoryId: item.categoryId, title: item.title, titleZh: item.titleZh,
+            ...(item.nativeEntry === true && { nativeEntry: true }) };
+    });
+    return { categories: Array.from(categories.values()), platforms };
+}
+
+async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog,
+    openCategory, openPlatform, readCategory, readNative, readQueue }) {
+    const report = { kind: 'creator-builder-observation', formatVersion: 1, status: 'failed', buildSubmitted: false,
+        identity: { creatorVersion: host.version, os: host.os, builderUiVersion: host.builderUiVersion,
+            builderWebVersion: host.builderWebVersion, projectPath: host.projectPath },
+        startedAt: new Date().toISOString(), tasks: {}, restoration: { status: 'not-needed' } };
+    const identity = { ...report.identity, adapter: 'creator' + host.version[0] };
+    const readTasks = async ({ allowActive = false } = {}) => {
+        const { tasks, free } = await readQueue();
+        const idle = free && tasks.every(task => isTerminalState(task.state));
+        if (!allowActive && !idle) throw new Error('OBSERVATION_TASK_STATE_UNSAFE');
+        const native = await readNative(tasks.length, { allowActive });
+        return { tasks, native, idle: idle && native.idle !== false, taskIds: tasks.map(task => String(task.id)), summary: {
+            api: summarizeTasks(tasks.slice().sort((a, b) => String(a.id).localeCompare(String(b.id))), tasks.length),
+            native: summarizeTasks(native.records, native.count),
+        } };
+    };
+    const schemas = new Map();
+    let baseline, prepared, resolved, lastResolvedIndex = -1;
+    const completed = [];
+    const newTasks = records => Object.keys(records).filter(id => !Object.prototype.hasOwnProperty.call(baseline.native.taskRecords, id));
+    function assertBuildScope(current) {
+        const added = newTasks(current.native.taskRecords);
+        const historyValid = Object.entries(baseline.native.taskRecords).every(([id, task]) => isDeepStrictEqual(current.native.taskRecords[id], task));
+        if (added.length > 2 || current.taskIds.filter(id => !baseline.taskIds.includes(id)).length > 2 || !historyValid) {
+            throw new Error('BUILD_TASK_SET_CHANGED');
+        }
+        return added;
+    }
+    function orderedRecords(current) {
+        const records = assertBuildScope(current).map(id => current.native.taskRecords[id]);
+        return orderBuildRecords(records, prepared, build);
+    }
+    function readReceipts() {
+        return readBuildReceipts({
+            readNative: () => readNative(baseline.taskIds.length, { allowActive: true }),
+            readRecentTasks: async () => (await readQueue()).tasks,
+            baselineTaskIds: baseline.taskIds, assertScope: current => orderedRecords(current).map(record => record.id),
+            isNativeSettled: build.isNativeSettled,
+            receipt: (record, task, index) => build.receipt(record, task, prepared, index > 0),
+        });
+    }
+    async function followBuild(taskId) {
+        let receipts = await readReceipts(), settled = false;
+        if (receipts[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        if (receipts.every(task => task.state !== 'running')) {
+            const current = await readTasks({ allowActive: true });
+            const records = orderedRecords(current);
+            if (records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+            const ids = records.map(record => record.id);
+            const expectedIds = [...baseline.taskIds, ...ids];
+            const currentIds = new Set(current.taskIds);
+            const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
+            receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0));
+            if (current.idle) {
+                if (current.taskIds.length !== expectedIds.length || expectedIds.some(id => !currentIds.has(id))) {
+                    throw new Error('BUILD_TASK_SET_CHANGED');
+                }
+                if (build.expectsLinked?.(records[0]) && records.length !== 2) throw new Error('BUILD_TASK_LINK_UNVERIFIED');
+            }
+            if (current.idle && receipts.every(task => task.state !== 'running')) {
+                completed.push(...ids);
+                baseline = current;
+                prepared = undefined;
+                settled = true;
+            }
+        }
+        const [task, ...linkedTasks] = receipts;
+        const activeTask = receipts.find(row => row.state === 'running') || task;
+        run.onProgress?.({ platformId: activeTask.builderPlatform, taskId: activeTask.id, stage: activeTask.stage,
+            fraction: activeTask.progress, state: settled ? activeTask.state : activeTask.state === 'running' ? 'running' : 'settling' });
+        return { task, linkedTasks, settled };
+    }
+    try {
+        baseline = await readTasks();
+        report.tasks.before = baseline.summary;
+        if (build && !isDeepStrictEqual(baseline.taskIds.slice().sort(), Object.keys(baseline.native.taskRecords).sort())) {
+            throw new Error('BUILD_TASK_BASELINE_MISMATCH');
+        }
+        const registered = await builder.getSupportedPlatforms();
+        if (!Array.isArray(registered) || new Set(registered).size !== registered.length
+            || registered.some(id => typeof id !== 'string' || !id)) throw new Error('OBSERVATION_REGISTRY_INVALID');
+        report.registeredPlatformIds = registered;
+        const live = await readCatalog();
+        report.catalog = normalizeCatalog(live.catalog);
+        const categories = new Set(report.catalog.categories.map(row => row.id));
+        const plan = selections && prepareBuildIntent(identity, selections, buildPlatformScope(report.catalog, registered, item => item.id));
+        const approval = plan && { identity, digest: plan.digest };
+        if (plan) report.intent = plan;
+        if (!plan && registered.includes('openpaas')) await builder.preferences.disableAutomaticSudLinkage();
+        const requestedPlatforms = platformIds?.length ? platformIds
+            : [...new Set([...report.catalog.platforms.map(platform => platform.id), ...registered])];
+        const input = {
+            catalog: report.catalog, registered, identity, platformIds: requestedPlatforms,
+            configuration: plan && { plan, approval, runId: run.id },
+        };
+        const callBuilder = async (method, args = []) => {
+            if (method === 'guard' || plan && method === 'task-state') {
+                const current = await readTasks({ allowActive: !!prepared && method === 'task-state' });
+                if (prepared && method === 'task-state') assertBuildScope(current);
+                else if (!isDeepStrictEqual(baseline.summary, current.summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
+                return method === 'guard' ? true
+                    : { taskIds: current.taskIds, idle: current.idle, stopRequested: run.signal?.aborted === true };
+            }
+            if (build && method === 'resolve-build') {
+                if (prepared) throw new Error('BUILD_SUBMISSION_ALREADY_PREPARED');
+                const [caseId, targets] = args;
+                const index = plan.cases.findIndex(testCase => testCase.id === caseId);
+                if (index <= lastResolvedIndex) throw new Error('BUILD_CASE_OUT_OF_ORDER');
+                const testCase = plan.cases[index];
+                const schema = schemas.get(testCase.platform.platformId);
+                if (!schema) throw new Error('BUILD_SCHEMA_UNVERIFIED');
+                const candidate = resolveBuildTargets(identity, testCase, targets, schema);
+                await build.preflight(candidate, registered);
+                if (!isDeepStrictEqual(baseline.summary, (await readTasks()).summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
+                if (run.signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+                resolved = candidate;
+                lastResolvedIndex = index;
+                run.onProgress?.({ platformId: candidate.platform.platformId, state: 'configuring' });
+                return true;
+            }
+            if (build && method === 'prepare-build') {
+                const [caseId] = args;
+                if (prepared || resolved?.id !== caseId) throw new Error('BUILD_CASE_OUT_OF_ORDER');
+                const output = await build.prepare(resolved, registered);
+                if (!isDeepStrictEqual(baseline.summary, (await readTasks()).summary)) throw new Error('OBSERVATION_TASKS_CHANGED');
+                if (run.signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+                prepared = output;
+                resolved = undefined;
+                const { platformId, outputPath } = output;
+                (report.preparedBuilds ||= []).push({ caseId, platformId, outputPath, baselineTaskIds: baseline.taskIds });
+                return { baselineTaskIds: baseline.taskIds, outputPath };
+            }
+            if (prepared && method === 'build-receipts') return (await readReceipts()).slice(0, 1);
+            if (prepared && method === 'follow-build') return followBuild(args[0]);
+            if (resolved && method === 'saved-fields') {
+                const [platform, fields] = args;
+                const permitted = resolved.operations.map(operation => operation.binding.key)
+                    .concat(resolved.requirements.map(requirement => requirement.key));
+                if (platform !== resolved.platform.platformId || !fields.every(key => permitted.includes(key))) {
+                    throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
+                }
+                const preferences = await builder.preferences.get(platform);
+                return Object.fromEntries(fields.map(key => [key, readFieldValue(preferences, key)])
+                    .filter(([, fieldValue]) => fieldValue !== undefined));
+            }
+            if (method === 'read-category') return readCategory();
+            if (method === 'open-platform' && registered.includes(args[0])
+                && report.catalog.platforms.some(item => item.id === args[0] && item.nativeEntry)) return openPlatform(args[0]);
+            if (method === 'schema' && registered.includes(args[0])) {
+                const schema = await builder.getPlatformBuildSchema(args[0]);
+                if (!schema?.common?.properties || !schema.platformOptions) throw new Error('OBSERVATION_SCHEMA_INVALID');
+                const sanitized = publicSchema(schema);
+                if (build) schemas.set(args[0], sanitized);
+                return sanitized;
+            }
+            if (method === 'category' && categories.has(args[0])) return openCategory(args[0]);
+            throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
+        };
+        const adapter = navigationAdapter(view.root, input, callBuilder, { waitFor, visibleForm });
+        const result = plan
+            ? await buildPlan(view.page, input, callBuilder, adapter)
+            : await collectObservation(input, callBuilder, adapter);
+        Object.assign(report, result);
+    } catch (error) { report.error = error.message; }
+    finally {
+        if (report.tasks.before) {
+            try {
+                const current = await readTasks({ allowActive: !!prepared });
+                report.tasks.after = current.summary;
+                report.tasks.idle = current.idle;
+                report.tasks.unchanged = isDeepStrictEqual(report.tasks.before, report.tasks.after);
+                if (build) {
+                    report.tasks.newNativeIds = [...completed, ...(prepared ? newTasks(current.native.taskRecords) : [])];
+                    if (prepared) assertBuildScope(current);
+                    if (!prepared && (!current.idle || !isDeepStrictEqual(baseline.summary, current.summary)
+                        || !isDeepStrictEqual(completed, report.execution?.cases.filter(row => row.submission?.status === 'submitted')
+                            .flatMap(row => caseTasks(row).map(task => task.id)) || []))) throw new Error('BUILD_TASK_FINAL_AUDIT_FAILED');
+                } else if (!report.tasks.unchanged) report.status = 'failed';
+            } catch (error) { report.tasks.error = error.message; report.status = 'failed'; }
+        }
+    }
+    if (build) report.buildSubmitted = completed.length !== 0 || report.execution?.cases.some(row => row.submission?.status === 'submitted')
+        ? true : prepared ? null : false;
+    report.finishedAt = new Date().toISOString();
+    return report;
+}
+
+module.exports = { observeBuilder };

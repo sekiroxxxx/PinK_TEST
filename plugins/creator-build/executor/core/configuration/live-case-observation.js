@@ -1,0 +1,136 @@
+'use strict';
+
+const { fieldDefinitions, schemaFields: declaredFields, targetPurposes } = require('./case-fields');
+const { fieldResult } = require('./case-credibility');
+const { lockedRemoteValue, supportsBundleLink } = require('./main-bundle-configuration');
+const { readRenderedChoices } = require('./configuration-session');
+const { readOpenPaasGames } = require('./openpaas-game');
+const { defaultTarget } = require('../planning/case-generation');
+
+async function readCaseFields(frame, form, schema, identity, platform, targets, assertCurrent) {
+    const template = fieldDefinitions(identity, schema);
+    const purposes = targetPurposes(targets, template);
+    if (supportsBundleLink(identity, template) && lockedRemoteValue(targets?.compression) !== undefined
+        && !purposes.includes('remote')) purposes.push('remote');
+    const schemaFields = [], controls = [];
+    for (const purpose of purposes) {
+        const expected = Object.prototype.hasOwnProperty.call(template, purpose) && template[purpose];
+        if (!expected) continue;
+        if (expected.control === 'game' && platform.platformId !== 'openpaas') continue;
+        const { binding, property } = expected;
+        const options = property.editPresentationOptions;
+        schemaFields.push({ binding, type: expected.type, values: property.enum, hidden: property.hidden && expected.control !== 'game',
+            readonly: options?.readonly || options?.disabled, verifyRules: property.external?.verifyRules,
+            minLength: property.minLength, maxLength: property.maxLength, pattern: property.pattern,
+            minimum: property.minimum, maximum: property.maximum, exclusiveMinimum: property.exclusiveMinimum,
+            exclusiveMaximum: property.exclusiveMaximum, multipleOf: property.multipleOf, integer: property.type === 'integer' });
+        const matches = form.fields.filter(field => field.key === expected.key);
+        const visible = matches.filter(field => field.visible === true);
+        for (const field of matches) {
+            const row = { binding, id: field.id, group: field.group, type: field.controlType,
+                label: field.label, visible: field.visible, editable: field.editable };
+            controls.push(row);
+            if (visible.length !== 1 || row.visible !== true || !row.id) continue;
+            if (row.editable !== true && expected.control !== 'game') continue;
+            if (assertCurrent) await assertCurrent();
+            const control = frame.locator('[id=' + JSON.stringify(row.id) + ']').filter({ visible: true });
+            if (await control.count() !== 1) continue;
+            if (expected.control === 'game' && ['button', 'combobox'].includes(row.type)) {
+                try {
+                    await control.and(frame.locator(':enabled:not([aria-disabled="true"])')).waitFor({ state: 'visible' });
+                    if (assertCurrent) await assertCurrent();
+                    row.editable = true;
+                    const observed = await readOpenPaasGames(control, frame);
+                    row.value = observed.selected;
+                    row.choices = observed.choices;
+                } catch (error) {
+                    if (error.stopObservation || error.code === 'UI_CHOICE_MENU_ALREADY_OPEN') {
+                        error.stopObservation = true;
+                        error.fieldIssue = { field: binding.key, purpose, stage: 'binding', reason: error.code || error.message };
+                        throw error;
+                    }
+                    row.reason = error.code || error.message;
+                }
+                continue;
+            }
+            if (expected.control === 'text' && row.type === 'text') row.value = await control.inputValue();
+            if (expected.control === 'number' && row.type === 'number') {
+                const value = await control.inputValue();
+                if (value !== '') row.value = Number(value);
+            }
+            if (expected.control === 'toggle' && ['checkbox', 'switch'].includes(row.type)) row.value = await control.isChecked();
+            if (expected.control === 'menu' && ['button', 'combobox'].includes(row.type)) {
+                let observed;
+                try {
+                    if (purpose === 'startScene') {
+                        // Asset DB readiness precedes the scene picker's initial render.
+                        const labels = property.enumDescriptions.map(label =>
+                            label.replace(/[^a-zA-Z0-9]/gu, char => '\\u{' + char.codePointAt(0).toString(16) + '}'));
+                        await control.filter({ hasText: new RegExp('^(?:' + labels.join('|') + ')$', 'u') })
+                            .waitFor({ state: 'visible', timeout: 3000 });
+                    }
+                    observed = await readRenderedChoices(control, frame,
+                        { enum: property.enum, enumDescriptions: property.enumDescriptions }, expected.key);
+                } catch (error) {
+                    if (error.choiceCleanupError || error.code === 'UI_CHOICE_MENU_ALREADY_OPEN') error.stopObservation = true;
+                    row.reason = error.code || error.message;
+                    if (error.stopObservation) {
+                        error.fieldIssue = { field: binding.key, purpose, stage: 'binding', reason: row.reason };
+                        throw error;
+                    }
+                    continue;
+                }
+                row.value = observed.selectedValue;
+                row.choices = observed.options;
+                row.menuClosed = observed.inspection.closed;
+                row.valueAfterMenu = observed.inspection.selectionUnchanged ? observed.selectedValue : undefined;
+            }
+        }
+    }
+    return { identity, platform, form: { platform, status: form.status },
+        safety: { draft: 'safe', tasks: 'idle' }, schemaFields, controls, template };
+}
+
+function selectableFields(observation) {
+    const candidates = Object.entries(observation.template).flatMap(([purpose, definition]) => {
+        const field = fieldResult(observation, definition, purpose, { explicit: false, requiredChoices: [] });
+        if (field.status !== 'verified') return [];
+        const control = observation.controls.find(control => control.id === field.binding.controlId);
+        const values = field.allowedValues && control.choices.filter(choice => field.allowedValues.includes(choice.value)
+            && (purpose !== 'compression' || lockedRemoteValue(choice.value) === undefined
+                || supportsBundleLink(observation.identity, observation.template)))
+            .map(({ label, value }) => ({ label, value }));
+        if (values?.length === 0) return [];
+        const suggestedValue = ['name', 'compression'].includes(purpose) ? defaultTarget(field, observation.platform).target : undefined;
+        return [{ id: purpose, key: definition.key, scope: definition.binding.schemaOwner, label: control.label || definition.key,
+            ...(suggestedValue !== undefined && { suggestedValue }),
+            group: control.group, control: purpose === 'buildScriptsOnly' ? 'menu' : definition.control,
+            constraints: field.constraints, choices: purpose === 'buildScriptsOnly' ? [{ label: '关闭', value: false }]
+                : definition.control === 'game' ? [values.find(choice => choice.value === field.before) || values[0]] : values }];
+    });
+    const counts = new Map();
+    for (const field of candidates) counts.set(field.label, (counts.get(field.label) || 0) + 1);
+    return candidates.map(field => counts.get(field.label) > 1
+        ? { ...field, label: field.label + '（' + field.key.split('.').pop() + '）' } : field);
+}
+
+function fieldDiagnostics(observation, schema, form, editableFields) {
+    const offered = new Set(editableFields.map(field => field.id));
+    const declared = declaredFields(observation.identity, schema);
+    const result = declared.filter(field => !offered.has(field.purpose)).map(field => {
+        const group = form.fields.find(control => control.key === field.key && control.visible === true);
+        const observed = observation.controls.find(control => control.binding.key === field.key && control.reason);
+        const readiness = !field.unavailable && observation.template[field.purpose]
+            && fieldResult(observation, observation.template[field.purpose], field.purpose, { explicit: false, requiredChoices: [] });
+        return { id: field.purpose, key: field.key, scope: field.binding.schemaOwner,
+            title: group?.label || field.property.title || field.property.label || field.key,
+            reason: field.unavailable || field.property.inventoryReason || observed?.reason || readiness?.reason || 'FIELD_CHOICES_UNAVAILABLE' };
+    });
+    for (const field of form.fields) {
+        if (field.visible && !field.key && (field.label || field.id))
+            result.push({ ...(field.id && { id: field.id }), title: field.label || field.id, reason: 'FIELD_BINDING_UNVERIFIED' });
+    }
+    return result;
+}
+
+module.exports = { readCaseFields, selectableFields, fieldDiagnostics };

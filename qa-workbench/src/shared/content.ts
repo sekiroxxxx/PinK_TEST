@@ -106,35 +106,6 @@ export const mountSchema = z.object({
   name: text,
   sourceName: text,
   content: contentSchema,
-  editor: z
-    .object({
-      moduleId: z.string(),
-      descriptionHash: z.string(),
-      document: z.record(z.string(), z.unknown()),
-      documentHash: z.string(),
-      lastSelection: z.string().optional(),
-      labels: z.record(z.string(), z.string().max(300)).optional(),
-      organization: z
-        .object({
-          folders: z.array(
-            z.object({
-              id: z.string(),
-              title: z.string(),
-              parent: z.string().optional(),
-            }),
-          ),
-          parents: z.record(z.string(), z.string()),
-        })
-        .optional(),
-      review: z
-        .object({
-          documentHash: z.string(),
-          definitionIds: z.array(z.string()),
-          reviewedAt: z.string(),
-        })
-        .optional(),
-    })
-    .optional(),
 });
 export type TestContent = z.infer<typeof contentSchema>;
 export type ContentUnit = z.infer<typeof contentUnitSchema>;

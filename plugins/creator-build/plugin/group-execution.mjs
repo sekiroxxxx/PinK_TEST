@@ -1,0 +1,139 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, createWriteStream } from 'node:fs';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { applyFieldChecks, writeJson } from './results.mjs';
+import templates from '../executor/core/configuration/case-templates.js';
+import paths from '../executor/core/evidence/build-output-path.js';
+
+async function snapshotEntry(directory, project, row, relativePath) {
+    const check = row.artifactCheck;
+    paths.assertProjectOutput(project, row.task.outputPath, { mustExist: true });
+    if (join(row.task.outputPath, 'index.html') !== check.path) throw new Error('入口文件与本组任务目录不匹配');
+    const destination = join(directory, relativePath), temporary = destination + '.' + randomUUID() + '.tmp';
+    await mkdir(dirname(destination), { recursive: true });
+    const handle = await open(check.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const hash = createHash('sha256');
+    let size = 0;
+    try {
+        const before = await handle.stat();
+        if (!before.isFile() || before.size !== check.size || !before.size) throw new Error('入口文件核对后已变化');
+        const meter = new Transform({ transform(chunk, encoding, callback) {
+            size += chunk.length; hash.update(chunk); callback(null, chunk);
+        } });
+        await pipeline(handle.createReadStream(), meter, createWriteStream(temporary, { flags: 'wx' }));
+        const after = await lstat(check.path);
+        if (size !== check.size || after.ino !== before.ino || after.dev !== before.dev || after.mtimeMs !== before.mtimeMs)
+            throw new Error('采集期间入口文件已变化');
+        await rename(temporary, destination);
+        return { path: relativePath, originalPath: check.path, size, sha256: hash.digest('hex') };
+    } finally { await handle.close(); await rm(temporary, { force: true }); }
+}
+
+function groupProgress(task, group, progress) {
+    if (task.lifecycle !== 'stopping') {
+        task.lifecycle = 'running';
+        task.phase = { id: progress.state, label: group.title + (progress.state === 'configuring' ? ' · 应用配置' : ' · 跟踪原生任务') };
+    }
+    if (!progress.taskId) return;
+    let native = group.nativeTasks.find(n => n.id === progress.taskId);
+    if (!native) group.nativeTasks.push(native = { id: progress.taskId });
+    native.state = progress.state;
+    if (Number.isFinite(progress.fraction)) native.progress = progress.fraction;
+}
+
+function markRemaining(task, status, reason) {
+    for (const row of [...task.groups, ...task.items]) {
+        if (row.status === 'pending') Object.assign(row, { status, reason });
+    }
+}
+
+function projectResult(group, members, itemMap, row, report) {
+    if (!row) {
+        group.status = report.buildSubmitted === false ? 'blocked' : 'unknown';
+        group.reason = report.error || report.execution?.reason || '未取得本组执行结果';
+        for (const m of members) Object.assign(itemMap.get(m.member.instanceId), { status: group.status, reason: group.reason });
+        return;
+    }
+    group.status = row.outcome === 'not-run' ? 'skipped' : row.outcome;
+    if (row.task?.failureMessage || row.reason) group.reason = row.task?.failureMessage || row.reason;
+    if (row.task) {
+        group.nativeTasks = [row.task, ...(row.linkedTasks || [])].map(({ id, state, progress }) =>
+            ({ id, state, ...(Number.isFinite(progress) && { progress }) }));
+        group.checks.push({ id: 'native-build', title: '原生构建', status: row.task.state === 'success' ? 'passed'
+            : row.task.state === 'failed' ? 'failed' : 'unknown', expected: 'success', actual: row.task.state });
+    }
+    if (row.linkedTasks?.some(t => t.state === 'failed')) { group.status = 'failed'; group.reason ||= '联动任务失败'; }
+    if (row.artifactCheck) group.checks.push({ id: 'artifact.index-html', title: 'Web 入口 index.html',
+        status: row.artifactCheck.status, expected: '非空普通文件', actual: row.artifactCheck.size ?? row.artifactCheck.reason });
+    const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator3' });
+    const explicitRemote = members.some(m => m.selection.steps.some(step => step.purpose === 'remote'));
+    for (const member of members) {
+        const item = itemMap.get(member.member.instanceId);
+        item.status = member.selection.steps.length && row.task && ['success','failed'].includes(row.task.state) ? 'passed' : group.status;
+        const ownsDerived = !explicitRemote && member.selection.steps.some(step => step.purpose === 'compression');
+        applyFieldChecks(item, row, member, aliases, ownsDerived);
+        if (item.status !== 'passed' && group.reason) item.reason = group.reason;
+        if (group.status === 'passed' && item.status !== 'passed') group.status = item.status;
+    }
+}
+
+export async function executeGroups(state, plan, session, artifacts, checkpoint) {
+    const { task, directory, abort } = state;
+    const itemMap = new Map(task.items.map(item => [item.instanceId, item]));
+    let unsafe;
+    for (const [index, unit] of plan.groups.entries()) {
+        const group = task.groups[index];
+        if (abort.signal.aborted) break;
+        group.status = 'running';
+        for (const m of unit.members) itemMap.get(m.member.instanceId).status = 'running';
+        groupProgress(task, group, { state: 'configuring' }); checkpoint();
+        const report = await unit.execute(session, { signal: abort.signal, onProgress(progress) {
+            groupProgress(task, group, progress); checkpoint();
+        } });
+        task.actualTarget = { ...task.actualTarget, ...report.identity };
+        const rows = report.execution?.cases || [];
+        const row = rows.length === 1 && rows[0].platform.platformId === unit.selection.platform.platformId ? rows[0] : undefined;
+        projectResult(group, unit.members, itemMap, row, report);
+        const halted = report.execution?.status === 'halted' && report.execution.reason !== 'RUN_STOP_REQUESTED';
+        if (report.buildSubmitted === null || report.tasks?.error || report.tasks?.idle === false || row?.outcome === 'unknown' || halted
+            || (!row && report.buildSubmitted !== false)) unsafe = report.tasks?.error || row?.reason || report.execution?.reason || '本组提交或归属状态不明';
+        const base = 'groups/' + group.groupId;
+        const entry = { groupId: group.groupId, instanceIds: unit.members.map(m => m.member.instanceId), report };
+        let archiveError;
+        if (row?.artifactCheck?.status === 'passed') {
+            try {
+                if (!/^[a-z0-9][\w.-]{0,199}$/i.test(row.task.id)) throw new Error('原生任务编号无效');
+                const path = base + '/' + row.task.id + '/index.html';
+                entry.entrySnapshot = await snapshotEntry(directory, plan.target.projectPath, row, path);
+                group.evidence.push({ title: '本组入口文件快照', path });
+                artifacts.push({ id: 'entry-' + group.groupId, title: group.title + ' · index.html', kind: 'evidence', path });
+            } catch (error) { archiveError = '入口文件快照失败：' + error.message; }
+        }
+        try {
+            const path = base + '/builder-result.json';
+            await writeJson(join(directory, base), 'builder-result.json', entry);
+            group.evidence.push({ title: '本组 Builder 执行记录', path });
+            artifacts.push({ id: 'builder-result-' + group.groupId, title: group.title + ' · 原始执行记录', kind: 'result', path });
+        } catch (error) { archiveError = [archiveError, '本组执行记录写入失败：' + error.message].filter(Boolean).join('；'); }
+        if (archiveError) {
+            group.evidence.push({ title: '组合归档', error: archiveError });
+            task.errors.push(archiveError);
+            if (group.status === 'passed') group.status = 'failed';
+            group.reason ||= archiveError;
+        }
+        if (row?.outcome !== 'not-run') task.counts.completed += unit.members.length;
+        if (unsafe) { group.status = 'unknown'; group.reason ||= unsafe; task.errors.push(unsafe); }
+        checkpoint();
+        if (unsafe || archiveError) { markRemaining(task, 'skipped', unsafe || archiveError); break; }
+    }
+    markRemaining(task, 'skipped', '已停止后续派发');
+    const states = task.groups.map(g => g.status);
+    task.outcome = unsafe || states.includes('unknown') ? 'unknown' : states.includes('failed') ? 'failed'
+        : abort.signal.aborted ? 'stopped' : states.every(s => s === 'passed') ? 'passed' : 'blocked';
+    task.lifecycle = task.outcome === 'unknown' ? 'unknown' : 'finished';
+    task.phase = { id: task.outcome, label: unsafe ? '现场待确认' : abort.signal.aborted ? '已停止后续派发' : '组合执行结束' };
+    return unsafe;
+}

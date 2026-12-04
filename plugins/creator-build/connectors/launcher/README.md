@@ -1,0 +1,59 @@
+# Creator macOS 接入器
+
+Creator 执行器内部的 macOS 启动与会话模块。在 [Creator 插件目录](../../) 使用 Node.js 22.12+ 运行 `npm ci`。受控 Dashboard 入口已验证 Dashboard 2.2.2。
+
+## 输入与会话
+
+- `startDashboard({ dashboardPath })` 启动受控 Dashboard。控制器提供 `listCreators()`、`addCreator(creatorPath)`、`openCreator(options)` 和 `openCreatorFromTemplate(options)`。控制器可在同一执行器中服务一整批版本。
+- Dashboard 的 `disconnect()` 释放连接并保留窗口。本轮启动的 Creator 都确认关闭后，可以用 `close()` 回收本轮拥有的 Dashboard。启动或创建结果不明时，控制器会拒绝回收。
+- `startCreator(options)` 直接启动所选安装和已有工程。`creatorPath` 可指向应用包或主程序。
+- 两个入口都接受 `creatorPath`、`projectPath`、可选的预期 `version` 和 `timeoutMs`。联调时传入 `taskId` 与 `versionItemId`，所有 `onStatus` 快照均随版本项返回。
+- 新建时传 QA 确认的完整 `projectPath`。父目录须存在，目标须为空缺路径。Dashboard 支持 `template: 'hello-world'` 和 `template: 'gi'`。GI 按具体版本查 Cocos 目录，由 Dashboard 下载、创建和登记。
+- 会话提供实际版本、工程、PID、Playwright 的 `browser` / `page`、`status()`、`connect()`、`disconnect()`、`close()` 和 `handoff()`。Playwright 句柄留在执行器内。
+
+```js
+import { startDashboard } from './connectors/launcher/index.mjs';
+
+const dashboard = await startDashboard({ dashboardPath });
+
+try {
+  const installed = await dashboard.listCreators();
+  // 执行器已把选择解析为安装路径和完整工程路径。
+  for (const { creatorPath, version, projectPath, versionItemId, template } of confirmedVersions) {
+    const target = { taskId, versionItemId, creatorPath, version, projectPath, onStatus };
+
+    // 用例准备后可关闭本轮实例，并保留工程。
+    const preparation = await dashboard.openCreatorFromTemplate({ ...target, template });
+    let cases;
+    try { cases = await discoverCases(preparation.page); }
+    finally { await preparation.close(); }
+
+    // QA 交回调整后的完整用例，执行器确认计划后打开原工程。
+    const plan = await confirmCases(target, cases);
+    const execution = await dashboard.openCreator(target);
+    const directive = await runBuilderAndDecideOnCleanup(execution.page, plan);
+    if (directive === 'handoff') await execution.handoff();
+    else if (directive === 'close') await execution.close();
+    else break; // 原生任务状态不明时保留现场并暂停派发。
+  }
+} finally {
+  // 断开 Dashboard 控制连接，保留应用和已经交给 QA 的窗口。
+  await dashboard.disconnect();
+}
+```
+
+`disconnect()` 释放连接并回报进程状态，之后可通过同一会话的 `connect()` 重接并核对身份。`close()` 仅请求本轮拥有的进程退出，核验 PID、启动时间和命令，并等待退出。`handoff()` 释放自动化连接并确认窗口仍存活，交接后该会话拒绝继续接入或回收。
+
+会话收尾的 `timeoutMs` 覆盖释放连接和其后的进程操作。连接释放超时会回报 `unknown` 并保留会话；即使连接稍后释放，也需要执行器重新下达回收或交接指令。
+
+错误的 `outcome` 区分已知受阻和状态不明。已确认启动但尚未接入时，错误仍提供 `session`，可由执行器收尾或交接。Dashboard 创建或启动结果不明时，控制器暂停后续带副作用的请求。执行器负责等待原生任务终态、关联逐版本进度和决定是否继续派发。
+
+受控 Dashboard 在建立控制会话前失败时，会尝试回收本轮已核验的进程。错误携带 `pid`、`processState` 和 `outcome`，以便调用方判定能否重试。
+
+## 代码与验证
+
+- [index.mjs](index.mjs) 组装入口，[dashboard.mjs](dashboard.mjs) 管理共享原生操作，[project.mjs](project.mjs) 查模板并核对工程。
+- [creator-session.mjs](creator-session.mjs) 核验实际版本和工程，管理连接与会话生命周期。[macos.mjs](macos.mjs) 提供安装和进程相关操作。
+- 在 Creator 插件目录下运行 `node --test connectors/launcher/test/launch.test.mjs`，验证 Dashboard 请求和本机进程归属。
+- 在同一目录使用 Node.js 24 运行 `node --experimental-test-module-mocks --test connectors/launcher/scenarios/usage.mjs`，覆盖 GI 旧版本清单、同工程重接、回收与交接、掉线、PID 变化和派发暂停。
+- 实机验收覆盖 3.8.7 与 2.4.12 的 GI 串行接入、3.8.7 Hello World，以及 Creator 直启。Builder、工作台和完整版本矩阵由后续联调覆盖。原生登录弹窗目前由 QA 处理。

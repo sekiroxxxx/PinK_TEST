@@ -3,7 +3,7 @@ import { z } from "zod";
 export const settingsInputSchema = z
   .object({
     outputDirectory: z.string().trim().min(1).max(32000),
-    moduleRoot: z.string().trim().min(1).max(32000),
+    pluginsDirectory: z.string().trim().min(1).max(32000),
     nodePath: z.string().trim().max(32000),
   })
   .strict();
@@ -13,4 +13,4 @@ export type WorkbenchSettings = SettingsInput & {
   defaultOutputDirectory: string;
   outputDirectories: string[];
 };
-export type SettingsDirectory = "output" | "module" | "data";
+export type SettingsDirectory = "output" | "plugins" | "data";

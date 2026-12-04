@@ -10,9 +10,7 @@
     "noEmit": true,
     "esModuleInterop": true,
     "types": ["vite/client"],
-    "paths": {
-      "@pink-build/*": ["../tools/build-ui/src/*"]
-    }
+    "allowImportingTsExtensions": true
   },
-  "include": ["src/renderer", "src/shared", "vite.config.ts"]
+  "include": ["src/renderer", "src/shared", "src/domain", "vite.config.ts"]
 }

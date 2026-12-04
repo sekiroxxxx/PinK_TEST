@@ -1,0 +1,497 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { lstatSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import vm from 'node:vm';
+import { mock, test } from 'node:test';
+import * as mac from '../macos.mjs';
+
+let machine;
+mock.module(new URL('../macos.mjs', import.meta.url), {
+  namedExports: {
+    ...mac,
+    readApp: (file, kind) => machine.readApp(file, kind),
+    processes: async () => machine.processTable,
+    spawnWithCdp: (executable, args) => machine.spawn(executable, args),
+    waitForOwnedCdp: async pid => machine.waitForCdp(pid),
+    ownedProcess: async owner => machine.ownedProcess(owner),
+    stopOwnedProcess: async owner => machine.stopOwnedProcess(owner),
+  },
+});
+mock.module('playwright-core', {
+  namedExports: { chromium: { connectOverCDP: (endpoint, options) => machine.connect(endpoint, options) } },
+});
+const { startCreator, startDashboard } = await import('../index.mjs');
+
+async function fixture(t) {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'creator-cdp-scenario-'));
+  const app = (label, name, version) => {
+    const appPath = join(root, label, name + '.app');
+    return { appPath, executable: join(appPath, 'Contents', 'MacOS', name), version };
+  };
+  const dash = app('dash', 'CocosDashboard', '2.2.2');
+  const two = app('2.4.12', 'CocosCreator', '2.4.12');
+  const three = app('3.8.7', 'CocosCreator', '3.8.7');
+  async function project(major, p = join(root, 'fixture-' + major), declared) {
+    await mkdir(join(p, 'assets'), { recursive: true });
+    const file = major === 2 ? 'project.json' : 'package.json';
+    const meta = major === 2 ? { version: declared || two.version } : { creator: { version: declared || three.version } };
+    await writeFile(join(p, file), JSON.stringify(meta));
+    return p;
+  }
+  const project2 = await project(2), project3 = await project(3);
+
+  const events = [], processTable = [], sessions = new Map(), probes = new Map();
+  const registeredEditors = new Set([three.appPath]);
+  const registeredProjects = new Map([[project3, three.version]]);
+  const generated = new Set();
+  const browsers = new Map();
+  let nextPid = 100, dashboardPid = null, options = '--enable-logging', openInFlight = false;
+  const state = { reportWrongProject: false, skipSpawnFor: null, missingGiFor: null, uncertainCreate: false };
+  const oldFetch = globalThis.fetch, oldWebSocket = globalThis.WebSocket;
+
+  const readApp = async (input, kind) => {
+    const found = [dash, two, three].find(x => input === x.appPath || input === x.executable);
+    assert.ok(found, 'Fixture install should exist');
+    assert.equal(kind, found === dash ? 'dashboard' : 'creator');
+    return found;
+  };
+  const install = value => [dash, two, three].find(x => x.executable === value);
+  const endpoint = pid => 'http://127.0.0.1:' + (31000 + pid);
+  const target = p => p === dash ? new URL('file://' + p.appPath + '/dashboard-render/static/html/main.html#window').href
+    : new URL('file://' + p.appPath + (p === two ? '/editor/index.html' : '/static/windows/main.html')).href;
+
+  async function addProcess(p, parent, args, projectPath) {
+    const pid = ++nextPid;
+    processTable.push({ pid, parent, startedAt: String(pid), command: [p.executable, ...args].join(' ') });
+    sessions.set(endpoint(pid), { p, pid, projectPath });
+    if (!projectPath) dashboardPid = pid;
+    else if (parent) {
+      if (p === three && generated.has(projectPath)) {
+        await writeFile(join(projectPath, 'package.json'), JSON.stringify({ creator: { version: p.version } }));
+      }
+      const file = join(projectPath, 'temp', 'startup.json');
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ pid }));
+    }
+    return pid;
+  }
+  const spawn = async (executable, args) => {
+    const p = install(executable);
+    events.push(['start', p === dash ? 'Dashboard' : p.version, args]);
+    const projectPath = p === dash ? null : args[1];
+    return addProcess(p, p === dash ? process.pid : 0, [...args, ...mac.cdpArgs], projectPath);
+  };
+  const waitForCdp = pid => {
+    if (pid === dashboardPid && state.dashboardCdpFailure) {
+      state.dashboardCdpFailure();
+      throw new mac.LaunchError('cdp-endpoint', 'simulated startup timeout');
+    }
+    return endpoint(pid);
+  };
+  const ownedProcess = owner => {
+    const current = processTable.find(process => process.pid === owner.pid);
+    if (!current) return null;
+    if (current.startedAt !== owner.startedAt || current.command !== owner.command)
+      throw new mac.LaunchError('creator-identity', '进程身份已变化');
+    return current;
+  };
+  const stopOwnedProcess = owner => {
+    const current = ownedProcess(owner);
+    if (!current) return;
+    events.push(['stop-owned', current.pid]);
+    processTable.splice(processTable.indexOf(current), 1);
+  };
+  const snapshot = (s, ready = true) => {
+    const p = state.reportWrongProject ? project3 : s.projectPath;
+    const shared = { Panel: { open() {} } };
+    const Editor = s.p === two ? { ...shared, versions: { CocosCreator: s.p.version }, projectInfo: { path: p } }
+      : { ...shared, App: { version: s.p.version }, Project: { path: p } };
+    return { Editor, document: { readyState: ready ? 'complete' : 'loading' } };
+  };
+
+  class PageSocket extends EventTarget {
+    constructor(url) {
+      super();
+      const id = new URL(url);
+      this.base = 'http://' + id.host;
+      if (state.expireCdpProbe) {
+        state.expireCdpProbe();
+        return;
+      }
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const command = JSON.parse(raw);
+      assert.equal(command.method, 'Runtime.evaluate');
+      const current = sessions.get(this.base);
+      const attempts = (probes.get(this.base) || 0) + 1;
+      probes.set(this.base, attempts);
+      const value = vm.runInNewContext(command.params.expression, snapshot(current, attempts > 1));
+      events.push(['readiness', current.p.version, Boolean(value)]);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ id: command.id, result: { result: { value } } }),
+      })));
+    }
+    close() {
+      events.push(['probe-close', this.base]);
+      this.dispatchEvent(new Event('close'));
+    }
+  }
+  globalThis.WebSocket = PageSocket;
+  globalThis.fetch = async url => {
+    const location = new URL(url);
+    if (location.hostname === 'creator-api.cocos.com') {
+      const version = location.searchParams.get('creator_version');
+      const item = {
+        name: 'GI 游戏模板', uuid: 'template-' + version, project_uuid: 'project-' + version,
+        supported_editor: version, download_url: 'https://download-cn.cocos.com/' + version + '.zip',
+      };
+      return Response.json({ status: 0, data: version === state.missingGiFor ? [] : [item] });
+    }
+    const current = sessions.get(location.origin);
+    assert.ok(current);
+    assert.equal(location.pathname, '/json/list');
+    return Response.json([{ type: 'page', url: target(current.p),
+      webSocketDebuggerUrl: 'ws://' + location.host + '/devtools/page/' + current.pid }]);
+  };
+  t.after(async () => {
+    globalThis.fetch = oldFetch;
+    globalThis.WebSocket = oldWebSocket;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const records = () => [two, three].filter(p => registeredEditors.has(p.appPath))
+    .map(p => ({ file: p.appPath, version: p.version, progress: 'finish', state: 'success' }));
+  async function dashboardEval(fn, argument) {
+    const prevReq = globalThis.require, prevDash = globalThis.Dashboard;
+    const ipc = {
+      sendSync: channel => { assert.equal(channel, 'lib-config:getAppVersion'); return dash.version; },
+      send(channel, ...args) {
+        events.push(['ipc', channel, ...args]);
+        return { callback(cb) {
+          if (channel === 'lib-editor:query') cb(null, { installed: records() });
+          else if (channel === 'lib-editor:add') { registeredEditors.add(args[0]); cb(null); }
+          else if (channel === 'lib-project:queryAll')
+            cb(null, [...registeredProjects].map(([path, version]) => ({ path, version })));
+          else if (channel === 'lib-project:add') { registeredProjects.set(args[0], args[1].version); cb(null, []); }
+          else if (channel === 'lib-project:generateFromProduct') {
+            const [type, product, repository, options] = args;
+            assert.equal(type, 'complete project');
+            assert.equal(repository, 'creator-api');
+            assert.equal(product.uuid, 'template-' + options.version);
+            assert.equal(options.immediatelyOpen, false);
+            if (state.uncertainCreate) return cb(new Error('native reply lost'));
+            const p = join(options.path, options.name);
+            const is3 = options.version === three.version;
+            project(is3 ? 3 : 2, p, is3 ? '3.5.2' : two.version).then(() => {
+              registeredProjects.set(p, options.version);
+              generated.add(p);
+              cb(null, { flag: 'success' });
+            }, cb);
+          }
+          else throw Error(channel);
+        } };
+      },
+    };
+    const profile = { get: () => options, set: (_, v) => { options = v; }, remove: () => { options = undefined; } };
+    const dashboardRender = join(dash.appPath, 'Contents/Resources/cocos.asar/dashboard-render/dist');
+    globalThis.require = name => ({
+      '@base/electron-base-ipc': ipc, '@base/electron-profile': { load: () => profile },
+      fs: { realpathSync: p => p, lstatSync }, path: { join },
+      [join(dashboardRender, 'vue-component/license/license')]: { default: () => true },
+      [join(dashboardRender, 'editor-plugins/config')]: { IProducts: { Creator: 'creator' } },
+    })[name];
+    globalThis.Dashboard = { Project: { async open(p, editor) {
+      assert.equal(openInFlight, false, 'Dashboard launch requests must be serialized');
+      openInFlight = true;
+      try {
+        const app = editor.version === two.version ? two : three;
+        const flag = app === two ? '--path' : '--project';
+        assert.equal(editor.file, app.appPath);
+        assert.equal(options, ['--enable-logging', ...mac.cdpArgs].join(' '));
+        events.push(['dashboard-open', app.version, p]);
+        if (state.skipSpawnFor !== p) await addProcess(app, dashboardPid, [flag, p, ...options.split(' ')], p);
+        return true;
+      } finally { openInFlight = false; }
+    } } };
+    try { return await fn(argument); }
+    finally {
+      if (prevReq === undefined) delete globalThis.require; else globalThis.require = prevReq;
+      if (prevDash === undefined) delete globalThis.Dashboard; else globalThis.Dashboard = prevDash;
+    }
+  }
+  const connect = async (base, config) => {
+    const s = sessions.get(base);
+    assert.ok(s);
+    assert.equal(config.noDefaults, true);
+    if (s.p !== dash) assert.ok(probes.get(base) > 1, 'Playwright must wait for editor identity');
+    events.push(['playwright-connect', s.p.version, s.pid]);
+    let closed = false;
+    const page = {
+      url: () => target(s.p),
+      evaluate(fn, argument) {
+        if (closed) throw new Error('Session closed');
+        return s.p === dash ? dashboardEval(fn, argument) : vm.runInNewContext('(' + fn.toString() + ')()', snapshot(s));
+      },
+    };
+    const browser = Object.assign(new EventEmitter(), {
+      contexts: () => [{ pages: () => [page] }],
+      isConnected: () => !closed,
+      async close() {
+        if (state.beforeBrowserClose) await state.beforeBrowserClose(s);
+        closed = true;
+        events.push(['disconnect', s.pid]);
+        this.emit('disconnected');
+      },
+    });
+    browsers.set(s.pid, browser);
+    return browser;
+  };
+
+  machine = { readApp, spawn, processTable, waitForCdp, connect, ownedProcess, stopOwnedProcess };
+  return { root, dash, two, three, project2, project3, events, processTable, state, browsers, getOptions: () => options };
+}
+
+test('QA supplies one Creator executable and receives its project session', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.two.executable, projectPath: f.project2 });
+  assert.deepEqual(f.events.find(e => e[0] === 'start'), ['start', f.two.version, ['--path', f.project2]]);
+  assert.equal(f.events.some(e => e[0] === 'ipc'), false);
+  assert.deepEqual(f.events.filter(e => e[0] === 'readiness').map(e => e[2]), [false, true]);
+  assert.equal(session.project, f.project2);
+  assert.equal(session.version, f.two.version);
+  await session.disconnect();
+  assert.ok(f.processTable.some(p => p.pid === session.pid));
+});
+
+test('QA lists registrations, adds a path, and gets two independent Dashboard sessions', async t => {
+  const f = await fixture(t);
+  const dash = await startDashboard({ dashboardPath: f.dash.appPath });
+  assert.deepEqual((await dash.listCreators()).map(r => r.version), [f.three.version]);
+  await dash.addCreator(f.two.appPath);
+  assert.deepEqual((await dash.listCreators()).map(r => r.version), [f.two.version, f.three.version]);
+  const [a, b] = await Promise.all([
+    dash.openCreator({ creatorPath: f.two.appPath, projectPath: f.project2 }),
+    dash.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 }),
+  ]);
+  assert.deepEqual(f.events.filter(e => e[0] === 'dashboard-open').map(e => e[1]), [f.two.version, f.three.version]);
+  assert.notEqual(a.pid, b.pid);
+  assert.notEqual(a.endpoint, b.endpoint);
+  assert.deepEqual([a.project,b.project], [f.project2,f.project3]);
+  assert.equal(f.getOptions(), '--enable-logging');
+  await a.disconnect();
+  assert.equal(await b.page.evaluate(() => Editor.Project.path), f.project3);
+  assert.ok(f.processTable.some(p => p.pid === a.pid));
+  await b.disconnect();
+  await dash.disconnect();
+});
+
+test('a known rejection before Creator launch leaves the next Dashboard selection runnable', async t => {
+  const f = await fixture(t);
+  const dash = await startDashboard({ dashboardPath: f.dash.appPath });
+  await assert.rejects(dash.openCreator({ creatorPath: f.two.appPath, projectPath: f.project2 }), /未登记/);
+  const next = await dash.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  assert.equal(next.version, f.three.version);
+  assert.deepEqual(f.events.filter(e => e[0] === 'dashboard-open').map(e => e[1]), [f.three.version]);
+  await next.disconnect();
+  await dash.disconnect();
+});
+
+test('does not attach Playwright when the ready renderer reports another project', async t => {
+  const f = await fixture(t);
+  f.state.reportWrongProject = true;
+  let owned;
+  await assert.rejects(startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 }), error => {
+    owned = error.session;
+    return error.stage === 'creator-identity' && error.outcome === 'blocked';
+  });
+  assert.equal(f.events.some(e => e[0] === 'playwright-connect'), false);
+  assert.equal((await owned.close()).state, 'closed');
+  assert.ok(!f.processTable.some(p => p.pid === owned.pid));
+});
+
+test('creates GI at the confirmed path, reopens it, and hands off the next version', async t => {
+  const f = await fixture(t);
+  const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
+  await dashboard.addCreator(f.two.appPath);
+  const projectPath = join(f.root, 'QA_GI_387');
+  const states = [];
+  const target = {
+    taskId: 'test-task', versionItemId: 'first-version', version: f.three.version,
+    creatorPath: f.three.appPath, projectPath, onStatus: event => states.push(event),
+  };
+  const prepared = await dashboard.openCreatorFromTemplate({ ...target, template: 'gi' });
+  assert.equal(prepared.project, projectPath);
+  assert.equal(prepared.template, 'template-3.8.7');
+  await assert.rejects(dashboard.openCreatorFromTemplate({ ...target, template: 'gi' }), /工程目标路径已存在/);
+  assert.equal((await prepared.disconnect()).processState, 'running');
+  assert.equal(await prepared.connect(), prepared);
+  assert.equal((await prepared.close()).state, 'closed');
+
+  const execution = await dashboard.openCreator(target);
+  assert.notEqual(execution.pid, prepared.pid);
+  assert.equal(execution.project, projectPath);
+  assert.equal((await execution.close()).state, 'closed');
+  assert.ok(states.every(event => event.versionItemId === target.versionItemId && event.projectPath === projectPath));
+  assert.ok(states.some(event => event.state === 'connected' && event.actualVersion === target.version));
+  assert.equal(f.events.filter(e => e[1] === 'lib-project:generateFromProduct').length, 1);
+
+  await writeFile(join(f.project3, 'package.json'), JSON.stringify({ creator: { version: '3.5.2' } }));
+  await assert.rejects(dashboard.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 }),
+    error => error.stage === 'project' && /工程声明版本/.test(error.message));
+
+  const nextPath = join(f.root, 'QA_GI_2412');
+  const next = await dashboard.openCreatorFromTemplate({
+    template: 'gi', creatorPath: f.two.appPath, projectPath: nextPath,
+  });
+  assert.equal(next.project, nextPath);
+  assert.equal((await next.handoff()).state, 'handed-off');
+  assert.ok(f.processTable.some(p => p.pid === next.pid));
+  await assert.rejects(next.close(), /已交给 QA/);
+  await dashboard.disconnect();
+});
+
+test('reports an unexpected disconnect and never closes a reused PID', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 });
+  await f.browsers.get(session.pid).close();
+  assert.equal(session.status().state, 'disconnected');
+  assert.equal(session.status().processState, 'unknown');
+  assert.equal(await session.connect(), session);
+  const index = f.processTable.findIndex(p => p.pid === session.pid);
+  f.processTable[index] = { ...f.processTable[index], startedAt: 'reused-pid' };
+  await assert.rejects(session.close(), /身份已变化/);
+  assert.equal(session.status().state, 'uncertain');
+  assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
+});
+
+test('missing GI allows the next item; unconfirmed generation pauses later dispatch', async t => {
+  const f = await fixture(t);
+  const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
+  const request = { creatorPath: f.three.appPath, projectPath: join(f.root, 'QA_GI'), template: 'gi' };
+  f.state.missingGiFor = f.three.version;
+  const [missing, next] = await Promise.allSettled([
+    dashboard.openCreatorFromTemplate(request),
+    dashboard.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 }),
+  ]);
+  assert.equal(missing.status, 'rejected');
+  assert.equal(missing.reason.outcome, 'blocked');
+  assert.match(missing.reason.message, /没有可用的 GI 模板/);
+  assert.equal(next.status, 'fulfilled');
+  await next.value.close();
+
+  f.state.missingGiFor = null;
+  f.state.uncertainCreate = true;
+  const [unknown, skipped] = await Promise.allSettled([
+    dashboard.openCreatorFromTemplate(request),
+    dashboard.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 }),
+  ]);
+  assert.equal(unknown.status, 'rejected');
+  assert.equal(unknown.reason.outcome, 'unknown');
+  assert.equal(skipped.status, 'rejected');
+  assert.match(skipped.reason.message, /上一条工程创建请求状态不明/);
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 1);
+  await dashboard.disconnect();
+});
+
+test('a launch acknowledgement without a provable child blocks subsequent requests', async t => {
+  const f = await fixture(t);
+  const dash = await startDashboard({ dashboardPath: f.dash.appPath });
+  f.state.skipSpawnFor = f.project3;
+  await assert.rejects(dash.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3, timeoutMs: 350 }), e => e.stage === 'startup');
+  await assert.rejects(dash.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 }), /上一条启动请求状态不明/);
+  await assert.rejects(dash.close(), /上一条启动请求状态不明/);
+  assert.ok(f.processTable.some(p => p.pid === dash.pid));
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 1);
+  await dash.disconnect();
+});
+
+test('closing an owned Dashboard after Creator exits allows the next command to launch cleanly', async t => {
+  const f = await fixture(t);
+  const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
+  const session = await dashboard.openCreator({ creatorPath: f.three.appPath, projectPath: f.project3 });
+  await session.close();
+  assert.deepEqual(await dashboard.close(), { pid: dashboard.pid, state: 'closed' });
+  const next = await startDashboard({ dashboardPath: f.dash.appPath });
+  assert.notEqual(next.pid, dashboard.pid);
+  await next.close();
+});
+
+test('a Dashboard startup failure reaps the owned process and allows a clean retry', async t => {
+  const f = await fixture(t);
+  f.state.dashboardCdpFailure = () => {};
+  await assert.rejects(startDashboard({ dashboardPath: f.dash.appPath }), error => {
+    assert.equal(error.stage, 'cdp-endpoint');
+    assert.equal(error.processState, 'closed');
+    assert.equal(error.outcome, 'blocked');
+    assert.deepEqual(f.events.filter(e => e[0] === 'stop-owned'), [['stop-owned', error.pid]]);
+    return true;
+  });
+  assert.deepEqual(f.processTable, []);
+
+  f.state.dashboardCdpFailure = undefined;
+  const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
+  assert.equal(dashboard.version, '2.2.2');
+  await dashboard.disconnect();
+});
+
+test('Dashboard startup reports an uncertain result when the process identity changes', async t => {
+  const f = await fixture(t);
+  f.state.dashboardCdpFailure = () => {
+    f.processTable[0] = { ...f.processTable[0], startedAt: 'reused' };
+  };
+  await assert.rejects(startDashboard({ dashboardPath: f.dash.appPath }), error => {
+    assert.equal(error.pid, f.processTable[0].pid);
+    assert.equal(error.processState, 'unknown');
+    assert.equal(error.outcome, 'unknown');
+    assert.match(error.cleanupError, /身份已变化/);
+    return true;
+  });
+  assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
+});
+
+test('editor probe expires at socket creation without an unhandled rejection', async t => {
+  const f = await fixture(t);
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, 'now', () => now() + offset);
+  f.state.expireCdpProbe = () => { offset = 60000; };
+  let owned;
+  await assert.rejects(startCreator({
+    creatorPath: f.two.appPath, projectPath: f.project2, timeoutMs: 80,
+  }), error => {
+    owned = error.session;
+    return error.stage === 'editor-ready' && error.outcome === 'blocked';
+  });
+  offset = 0;
+  await new Promise(setImmediate);
+  assert.equal(f.events.filter(e => e[0] === 'probe-close').length, 1);
+  assert.equal((await owned.close()).state, 'closed');
+});
+
+test('close includes the transport deadline and does not stop the process later on its own', async t => {
+  const f = await fixture(t);
+  const session = await startCreator({ creatorPath: f.two.appPath, projectPath: f.project2 });
+  const transport = Promise.withResolvers();
+  let disconnects = 0;
+  f.state.beforeBrowserClose = () => {
+    disconnects++;
+    return transport.promise;
+  };
+  const isUnknownDetach = error => error.stage === 'session-detach' && error.outcome === 'unknown';
+  await assert.rejects(session.close({ timeoutMs: 30 }), isUnknownDetach);
+  assert.equal(session.status().state, 'uncertain');
+  await assert.rejects(session.handoff({ timeoutMs: 30 }), isUnknownDetach);
+  assert.equal(disconnects, 1);
+  assert.ok(f.processTable.some(p => p.pid === session.pid));
+
+  transport.resolve();
+  await new Promise(setImmediate);
+  assert.equal(f.events.filter(e => e[0] === 'stop-owned').length, 0);
+  assert.equal((await session.close()).state, 'closed');
+  assert.equal(disconnects, 1);
+});
+

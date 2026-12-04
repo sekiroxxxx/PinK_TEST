@@ -8,83 +8,66 @@ import {
   basename,
   extname,
 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { recordSchema, taskRefSchema } from "@qa/automation-contracts";
 import { StateStore, serializeState } from "./store.js";
 import { SettingsStore } from "./settings.js";
 import { settingsInputSchema } from "../shared/settings.js";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
-import { PinkBuildAdapter } from "../integrations/pink-build/adapter.js";
-import { PinkBuildExecutor } from "../integrations/pink-build/executor.js";
-import { authorNativeDocument } from "../integrations/pink-build/nativeContract.js";
 import { recognizeProject } from "../shared/projectSelection.js";
-import { launchTarget } from "./launch.js";
+import { launchTarget } from "./desktop/launch.js";
+import { PluginHost } from "./plugin-host/index.js";
 import { startWebHost } from "../development/hostService.js";
-import {
-  routeFileSchema,
-  validateState,
-  type CatalogDocument,
-} from "../shared/model.js";
-
+import { routeFileSchema, validateState } from "../shared/model.js";
 const directory = dirname(fileURLToPath(import.meta.url));
 const webDevelopment =
   !app.isPackaged && process.env.QA_WEB_DEV_SERVICE === "1";
 if (process.env.QA_DATA_DIR)
   app.setPath("userData", resolve(process.env.QA_DATA_DIR));
 app.setName("QA Workbench");
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
+if (!app.requestSingleInstanceLock()) {
   app.quit();
   process.exit(0);
 }
 let window: BrowserWindow;
 let pickerOpen = false;
 const openDialog = async (options: Electron.OpenDialogOptions) => {
-  if (pickerOpen) {
-    throw new Error("已有系统选择窗口，请完成选择或取消后再试。");
-  }
+  if (pickerOpen) throw new Error("已有系统选择窗口，请先完成选择");
   pickerOpen = true;
   try {
-    return await (webDevelopment
-      ? dialog.showOpenDialog(options)
-      : dialog.showOpenDialog(window, options));
+    return await dialog.showOpenDialog(window, options);
   } finally {
     pickerOpen = false;
   }
 };
-
 async function boot() {
   await app.whenReady();
   const store = new StateStore(app.getPath("userData"));
   const settings = new SettingsStore(store.root, {
-    moduleRoot:
-      process.env.QA_PINK_TEST_ROOT ||
+    pluginsDirectory:
+      process.env.QA_PLUGINS_DIR ||
       (app.isPackaged
-        ? join(process.resourcesPath, "automation")
-        : resolve(app.getAppPath(), "..")),
+        ? join(process.resourcesPath, "plugins")
+        : resolve(app.getAppPath(), "../plugins")),
     nodePath: process.env.QA_AUTOMATION_NODE || "",
   });
   let preferences = settings.defaultValues(),
     settingsError = "";
   try {
     preferences = await settings.read();
-  } catch (error) {
-    settingsError = error instanceof Error ? error.message : String(error);
-    dialog.showErrorBox("设置读取失败", settingsError);
+  } catch (e) {
+    settingsError = e instanceof Error ? e.message : String(e);
   }
-  let moduleRoot = preferences.moduleRoot;
-  let adapter = new PinkBuildAdapter(moduleRoot);
-  const executor = new PinkBuildExecutor(
-    join(store.root, "automation"),
-    () => moduleRoot,
-    {
-      outputRoot: () => preferences.outputDirectory,
-      historyRoots: () => preferences.outputDirectories,
-      nodePath: () => preferences.nodePath,
-    },
-  );
+  const createHost = () =>
+    new PluginHost({
+      ...preferences,
+      dataDirectory: join(store.root, "plugins"),
+    });
+  let host = createHost();
+  if (!settingsError) await host.load();
   const mutations = new Serial();
   const id = z.string().min(1).max(300);
   const revision = z.number().int().nonnegative();
@@ -102,11 +85,8 @@ async function boot() {
         return { ok: false, error: "无效调用来源" };
       try {
         return { ok: true, value: await handler(...args) };
-      } catch (error) {
-        return {
-          ok: false,
-          error: error instanceof Error ? error.message : "操作失败",
-        };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
     });
   }
@@ -132,109 +112,94 @@ async function boot() {
   invoke("bootstrap", async () => ({
     state: await store.read(),
     dataPath: store.root,
-    moduleRoot,
-    modules: [adapter.descriptor],
   }));
-  invoke("hostInfo", async () => ({
-    moduleRoot,
-    modules: [adapter.descriptor],
-  }));
-  invoke("saveState", async (value, expected) =>
+  invoke("saveState", (value, expected) =>
     mutations.run(() => store.save(value, revision.parse(expected))),
   );
-  invoke("pickPath", async (kind) => {
-    const selected = z.enum(["file", "directory", "editor"]).parse(kind);
-    return (
+  invoke(
+    "pickPath",
+    async (kind) =>
       (
         await openDialog({
           properties:
-            selected === "directory" ? ["openDirectory"] : ["openFile"],
-          ...(selected === "editor"
-            ? {
-                filters: [
-                  {
-                    name: "编辑器",
-                    extensions: [process.platform === "darwin" ? "app" : "exe"],
-                  },
-                ],
-              }
-            : {}),
+            z.enum(["directory", "file", "editor"]).parse(kind) === "directory"
+              ? ["openDirectory"]
+              : ["openFile"],
         })
-      ).filePaths[0] ?? null
-    );
+      ).filePaths[0] || null,
+  );
+  invoke("launchTarget", (value) => launchTarget(value));
+  invoke("plugins", async () => {
+    const catalog = host.catalog();
+    return {
+      ...catalog,
+      errors: [...catalog.errors, ...(settingsError ? [settingsError] : [])],
+    };
   });
-  const editorLaunches = new Serial();
-  invoke("launchTarget", (value) =>
-    editorLaunches.run(() => launchTarget(value, moduleRoot)),
+  invoke("prepareCases", (plugin, input) =>
+    host.prepareCases(id.parse(plugin), input),
   );
-  invoke("previewAutomation", (request) => executor.preview(request));
-  invoke("authorAutomation", (request) =>
-    authorNativeDocument(moduleRoot, request),
+  invoke("setupAction", (plugin, input) =>
+    host.setupAction(id.parse(plugin), input),
   );
-  invoke("startAutomation", (value) => executor.start(id.parse(value)));
-  invoke("listAutomation", () => executor.list());
-  invoke("readAutomation", (value) => executor.detail(id.parse(value)));
-  invoke("stopAutomation", (value) => executor.stop(id.parse(value)));
-  const savePreferences = async (value: unknown) => {
-    const input = settingsInputSchema.parse(value);
-    if (!isAbsolute(input.moduleRoot))
-      throw new Error("请选择自动化工具目录的完整路径");
-    const candidate =
-      resolve(input.moduleRoot) === resolve(moduleRoot)
-        ? adapter
-        : new PinkBuildAdapter(input.moduleRoot);
-    await candidate.load();
-    preferences = await settings.save(input);
-    moduleRoot = preferences.moduleRoot;
-    adapter = candidate;
-    settingsError = "";
-    return preferences;
+  invoke("taskAction", (ref, input) =>
+    host.taskAction(taskRefSchema.parse(ref), input),
+  );
+  invoke("previewTask", (plugin, input) =>
+    host.preview(id.parse(plugin), input as never),
+  );
+  invoke("startTask", (plugin, preview) =>
+    host.start(id.parse(plugin), id.parse(preview)),
+  );
+  invoke("listTasks", async () => {
+    const result = await host.list();
+    return {
+      ...result,
+      errors: [...result.errors, ...(settingsError ? [settingsError] : [])],
+    };
+  });
+  invoke("taskDetail", (value) => host.detail(taskRefSchema.parse(value)));
+  invoke("stopTask", (value) => host.stop(taskRefSchema.parse(value)));
+  invoke("readArtifact", (ref, artifact) =>
+    host.artifact(taskRefSchema.parse(ref), id.parse(artifact)),
+  );
+  invoke("importRecord", (value) =>
+    mutations.run(() => host.importRecord(value)),
+  );
+  const openDirectory = async (path: string) => {
+    if (!(await stat(path)).isDirectory()) throw new Error("目录不存在");
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
   };
+  invoke("openTaskDirectory", (ref) =>
+    openDirectory(host.runDirectory(taskRefSchema.parse(ref))),
+  );
   invoke("getSettings", async () => {
     if (settingsError) throw new Error(settingsError);
     return preferences;
   });
   invoke("saveSettings", (value) =>
-    mutations.run(() => savePreferences(value)),
+    mutations.run(async () => {
+      await host.assertCanChangeSettings();
+      const input = settingsInputSchema.parse(value);
+      preferences = await settings.save(input);
+      settingsError = "";
+      await host.shutdown();
+      host = createHost();
+      await host.load();
+      return preferences;
+    }),
   );
-  const openDirectory = async (path: string) => {
-    if (!(await stat(path)).isDirectory())
-      throw new Error("目录不存在，请核对设置或原记录位置");
-    const error = await shell.openPath(path);
-    if (error) throw new Error("无法打开目录：" + error);
-  };
   invoke("openSettingsDirectory", async (value) => {
-    const kind = z.enum(["output", "module", "data"]).parse(value);
+    const kind = z.enum(["output", "plugins", "data"]).parse(value);
     const path =
       kind === "output"
         ? preferences.outputDirectory
-        : kind === "module"
-          ? preferences.moduleRoot
+        : kind === "plugins"
+          ? preferences.pluginsDirectory
           : store.root;
-    if (kind === "output") await mkdir(path, { recursive: true });
+    await mkdir(path, { recursive: true });
     await openDirectory(path);
-  });
-  invoke("openAutomationDirectory", async (value) =>
-    openDirectory(await executor.runDirectory(id.parse(value))),
-  );
-  invoke("configureModule", async () => {
-    if (executor.active)
-      throw new Error("请等待当前配置检查收尾后再更换工具目录");
-    const root = (
-      await openDialog({
-        title: "选择可信的 PinK-Test 链路目录（将加载其共享合同模块）",
-        properties: ["openDirectory"],
-      })
-    ).filePaths[0];
-    if (!root) return null;
-    await mutations.run(() =>
-      savePreferences({
-        moduleRoot: root,
-        outputDirectory: preferences.outputDirectory,
-        nodePath: preferences.nodePath,
-      }),
-    );
-    return root;
   });
   invoke("pickProject", async () => {
     const folder = (
@@ -262,37 +227,6 @@ async function boot() {
       descriptors,
     );
   });
-  invoke("loadCatalog", async (pick) => {
-    const path = z.boolean().parse(pick) ? await pickJson() : undefined;
-    if (pick && !path) return null;
-    return adapter.load(path);
-  });
-  invoke("validateCatalog", async (token, document) =>
-    adapter.validate(id.parse(token), document as CatalogDocument),
-  );
-  invoke("saveCatalog", async (token, document, saveAs) =>
-    mutations.run(async () => {
-      const t = id.parse(token),
-        as = z.boolean().parse(saveAs);
-      const path = as
-        ? await saveDialog("build-cases.personal.json")
-        : undefined;
-      if (as && !path) return null;
-      if (!as) {
-        const confirmation = await dialog.showMessageBox(window, {
-          type: "question",
-          message: "保存到当前用例文件？",
-          detail:
-            "这会修改当前来源。建议优先另存个人副本。保存前会检查文件是否已被外部修改。",
-          buttons: ["取消", "保存当前文件"],
-          defaultId: 0,
-          cancelId: 0,
-        });
-        if (confirmation.response !== 1) return null;
-      }
-      return adapter.save(t, document as CatalogDocument, path);
-    }),
-  );
   invoke("exportRoute", async (value) => {
     const route = routeFileSchema.parse({
       ...(value as object),
@@ -462,13 +396,9 @@ async function boot() {
   );
 
   window = new BrowserWindow({
+    width: 1320,
+    height: 900,
     show: !webDevelopment,
-    width: 1120,
-    height: 820,
-    minWidth: 780,
-    minHeight: 620,
-    backgroundColor: "#202326",
-    title: "QA 工作台",
     webPreferences: {
       preload: join(directory, "../preload/index.cjs"),
       contextIsolation: true,
@@ -476,80 +406,82 @@ async function boot() {
       nodeIntegration: false,
     },
   });
-  window.removeMenu();
-  let closing = false;
-  window.on("close", (event) => {
-    if (!executor.active) return;
-    event.preventDefault();
-    if (closing) return;
-    closing = true;
-    window.setTitle("QA 工作台 · 正在停止检查并保存结果");
-    void executor.shutdown().catch((error) => {
-      window.setTitle("QA 工作台 · 停止请求失败：" + String(error));
-    });
-    const timer = setInterval(() => {
-      if (!executor.active) {
-        clearInterval(timer);
-        window.close();
-      }
-    }, 500);
-  });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event) => event.preventDefault());
-  window.webContents.session.setPermissionRequestHandler(
-    (_contents, _permission, callback) => callback(false),
+  window.webContents.on("will-navigate", (e) => e.preventDefault());
+  window.webContents.session.setPermissionRequestHandler((_c, _p, cb) =>
+    cb(false),
   );
-  window.webContents.on("will-prevent-unload", (event) => {
-    const choice = dialog.showMessageBoxSync(window, {
+  let closing = false;
+  let closePending = false;
+  let cleanupWebHost: (() => Promise<void>) | undefined;
+  const confirmDiscard = () =>
+    dialog.showMessageBoxSync(window, {
       type: "question",
-      message: "仍有未保存的修改或正在进行的保存操作。",
-      detail: "返回工作台保存后再退出，可以避免丢失修改。",
-      buttons: ["返回工作台", "放弃并退出"],
+      message: "仍有未保存修改，确认退出？",
+      buttons: ["返回保存", "放弃并退出"],
       defaultId: 0,
       cancelId: 0,
-    });
-    if (choice === 1) event.preventDefault();
+    }) === 1;
+  window.on("close", (event) => {
+    if (closing) return;
+    event.preventDefault();
+    if (closePending) return;
+    closePending = true;
+    void (async () => {
+      // Ask the renderer's existing unload guards before shutting down any plugin.
+      const canUnload: boolean = await window.webContents.executeJavaScript(
+        'window.dispatchEvent(new Event("beforeunload", { cancelable: true }))',
+      );
+      if (!canUnload && !confirmDiscard()) return;
+      await window.webContents.executeJavaScript(
+        "document.documentElement.inert = true",
+      );
+      try {
+        await host.shutdown();
+        await cleanupWebHost?.();
+        closing = true;
+        // Unload was already approved; prevent a second prompt after plugins are closed.
+        window.destroy();
+      } finally {
+        if (!closing && !window.isDestroyed())
+          await window.webContents.executeJavaScript(
+            "document.documentElement.inert = false",
+          );
+      }
+    })()
+      .catch((e) => dialog.showErrorBox("任务收尾失败", String(e)))
+      .finally(() => {
+        closePending = false;
+      });
+  });
+  window.webContents.on("will-prevent-unload", (event) => {
+    if (confirmDiscard()) event.preventDefault();
   });
   if (webDevelopment) {
     const infoPath = process.env.QA_WEB_BRIDGE_INFO;
     if (!infoPath || !isAbsolute(infoPath))
-      throw new Error("网页联调需要指定本机连接文件");
-    const cleanup = await startWebHost(
+      throw new Error("缺少本机连接文件位置");
+    cleanupWebHost = await startWebHost(
       infoPath,
       async (name, args) => {
         const handler = handlers.get(name);
-        if (!handler) throw new Error("未开放此本机操作");
+        if (!handler) throw new Error("未开放该操作");
         return handler(...args);
       },
       async () => {
-        await executor.shutdown();
-        // shutdown requests a cooperative stop; keep the host alive until
-        // configuration restoration and final files have finished.
-        const timer = setInterval(() => {
-          if (!executor.active) {
-            clearInterval(timer);
-            void cleanup().finally(() => window.close());
-          }
-        }, 250);
+        window.close();
       },
     );
-    app.on("before-quit", () => {
-      void cleanup();
-    });
   } else if (process.env.QA_DEV_URL === "http://127.0.0.1:5187")
     await window.loadURL(process.env.QA_DEV_URL);
   else await window.loadFile(join(directory, "../../dist/index.html"));
   app.on("second-instance", () => {
-    if (webDevelopment) return;
-    if (window.isMinimized()) window.restore();
+    window.show();
     window.focus();
   });
   app.on("window-all-closed", () => app.quit());
 }
-void boot().catch((error) => {
-  dialog.showErrorBox(
-    "QA 工作台启动失败",
-    error instanceof Error ? error.message : String(error),
-  );
+void boot().catch((e) => {
+  dialog.showErrorBox("QA 工作台启动失败", String(e));
   app.quit();
 });

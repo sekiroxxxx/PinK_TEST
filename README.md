@@ -1,5 +1,7 @@
 # PinK 回归自动化测试项目
 
+当前架构重构入口见 [工作台实施记录](docs/qa-workbench-architecture-upgrade.md)、[工作台说明](qa-workbench/README.md)和 [PinK 独立后端](plugins/pink-build/README.md)。保留两个 QA 入口；工作台与执行器独立构建。下方既有轮次记录为历史证据，不代表本次实机验收。
+
 面向测试组，围绕双方确认的 PinK 稳定功能回归链路，准备测试工程、业务用例及必要的自动化执行工具。目标是让版本更新后可以重复检查已有功能，及时发现退化。
 
 ## 仓库结构
@@ -16,7 +18,7 @@
 
 已确认采用独立 PinK-Test 的方向，不把 PinK 内部自动化基座设为强制依赖。[第一版框架方案](docs/pink-automation-framework-design.md)以既有构建工具和 E01 编辑链路为样本，说明分层、复用、新增和扩展方式；目前为设计草案，未实现公共框架或 E01 自动化。
 
-构建用例以[四组构建用例与平台配置设计](docs/pink-build-combination-design.md)及公共 JSON 为依据。四组目录已接入 v2 有序操作执行器。启动方式见[QA 工作台说明](qa-workbench/README.md)和[构建工具说明](tools/build-ui/README.md)。所选用例、材料、计划和结果需对应同一轮。各平台与专项的覆盖范围见[迁移对照](docs/pink-build-steps-migration.md)。
+构建用例以[四组构建用例与平台配置设计](docs/pink-build-combination-design.md)及公共 JSON 为依据。四组目录已接入 v2 有序操作执行器。启动方式见[QA 工作台说明](qa-workbench/README.md)和[构建工具说明](plugins/pink-build/README.md)。所选用例、材料、计划和结果需对应同一轮。各平台与专项的覆盖范围见[迁移对照](docs/pink-build-steps-migration.md)。
 
 ## 当前基线
 
@@ -47,13 +49,14 @@
 
 ## 文档入口
 
+- [QA 工作台与执行器需求及整体架构基线](docs/qa-workbench-executor-baseline.md)：2026-11-24 冻结需求，2026-11-26 确认全面重构的目标架构和代码布局，包含工作台前端、独立执行器后端、两套产品连接器及兼容验收条件。
 - [自动化测试需求基线](docs/pink-automation-requirements-baseline.md)：公共框架、独立链路、首批交付、构建覆盖目标、结果可信性及待确认事项；整体需求的冻结位置。
 - [独立自动化框架第一版方案](docs/pink-automation-framework-design.md)：既有构建工具适配、E01 编辑样本、公共执行与结果约定、复用及新增边界；先设计，不启动实现。
 - [首轮回归用例与 macOS 验证](docs/pink-regression-cases.md)：38条首轮、24条条件补测，两轮结果、分支检查点及不立即重测的macOS交接提示词；用例唯一维护位置。
 - [测试项目与材料设计草案](docs/pink-test-project-design.md)：38 条材料与初态映射、24 条额外材料需求、历史复用清点和独立恢复策略；仅四组缺失材料已获授权制作，其余保留设计状态。
 - [四组缺失材料与 macOS 交接](materials/initial-gaps-2026-10-16/README.md)：实际工程/输入文件、初态、修复路径、来源及接收提示词；不代表用例已通过。
 - [macOS 十条待补验执行文档](docs/pink-regression-macos-supplement-execution-2026-10-17.md)：十条操作/预期、材料定位、人工接管及验证启动提示词，附两轮原结果；仅交付文档，尚未补验，不扩大范围或新增自动化。
-- [构建工具使用说明](tools/build-ui/README.md)：独立依赖准备、一条命令运行、结果位置及当前支持边界。
+- [构建工具使用说明](plugins/pink-build/README.md)：独立依赖准备、一条命令运行、结果位置及当前支持边界。
 - [构建 UI 自动化设计](docs/pink-build-ui-automation-design.md)：单平台探测、独立命令实机结果、稳定 UI 入口、Webview 适配及全平台组合流程。当前构建验证做到本次任务的真实终态。
 - [四组用例、18 平台专属配置与材料](docs/pink-build-combination-design.md)：确认稿列出普通测试输入、全部平台搭配及第四组条件场景，文件/账号/服务前提单列；旧批次与结果折叠保留，未修改执行工具。
 - [Builder 测试仓库参考](docs/builder-ui-test-reference.md)：真实材料、配置与任务比较、产物核验和结果展示的可借鉴设计，以及 Creator 专属依赖和不宜照搬的边界。
@@ -82,7 +85,7 @@ $build = @{ CatalogFile = '.\tools\case-catalog\public-combinations.json'; Cases
 
 工具启动PinK时传入指定工程路径；已在 9222 端口运行的匹配实例可直接连接。普通启动实例不会被强制关闭，需先保存并正常退出。`-Project`指定并核对目标工程；连接已有实例时要求该工程已打开，不主动切换其工程。结果保存在 `results/<本轮时间>/result.json`，结束后保留 PinK、任务及输出。
 
-用 `-Cases` 选择目录中的用例 ID，也可用 `-Groups` 按组选择。切换工程、用例或材料后重新预览。已有 v2 步骤可通过 `-StepsFile` 启动，启动 JSON 可通过 `-RunConfig` 读取。完整参数见[工具使用说明](tools/build-ui/README.md)。
+用 `-Cases` 选择目录中的用例 ID，也可用 `-Groups` 按组选择。切换工程、用例或材料后重新预览。已有 v2 步骤可通过 `-StepsFile` 启动，启动 JSON 可通过 `-RunConfig` 读取。完整参数见[工具使用说明](plugins/pink-build/README.md)。
 
 ## 待办
 

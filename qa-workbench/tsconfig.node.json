@@ -14,7 +14,7 @@
     "src/main",
     "src/preload",
     "src/shared",
-    "src/integrations",
-    "src/development"
+    "src/development",
+    "src/domain"
   ]
 }

@@ -1,0 +1,67 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { createHash } = require('crypto');
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const own = (value, key) => value && Object.prototype.hasOwnProperty.call(value, key);
+const at = (value, keys) => keys.reduce((value, key) => own(value, key) ? value[key] : undefined, value);
+
+function persistedTasks(projectPath, { allowUninitialized = false } = {}) {
+    const file = path.join(projectPath, 'profiles/v2/packages/builder.json');
+    let stat;
+    try { stat = fs.lstatSync(file); }
+    catch (error) {
+        if (error.code === 'ENOENT' && allowUninitialized) return undefined;
+        throw error;
+    }
+    if (stat.isSymbolicLink()) throw new Error('CREATOR3_TASK_STORAGE_SYMLINK');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error('CREATOR3_TASK_STORAGE_INVALID');
+    const manager = stored.BuildTaskManager;
+    if (own(stored, 'BuildTaskManager') && (!manager || typeof manager !== 'object' || Array.isArray(manager))) {
+        throw new Error('CREATOR3_TASK_STORAGE_INVALID');
+    }
+    if (allowUninitialized && !own(manager, 'taskMap')) return undefined;
+    const map = manager && manager.taskMap;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('CREATOR3_TASK_MAP_MISSING');
+    for (const [id, task] of Object.entries(map)) {
+        if (!task || task.id !== id || !task.options || typeof task.options !== 'object') throw new Error('CREATOR3_TASK_RECORD_INVALID');
+    }
+    return map;
+}
+
+function failureMessage(task, apiTask) {
+    // detailMessage and the API error field can contain the final progress line,
+    // e.g. "Asset DB is resume!", after the native failure was already reported.
+    return task.message || apiTask.message || 'Creator returned ' + task.state + ' without a failure message';
+}
+function buildRoot(projectPath, value) {
+    if (typeof value !== 'string' || !value || /[\0\\]/.test(value)) throw new Error('CREATOR3_BUILD_PATH_INVALID');
+    if (value.startsWith('project://')) {
+        const relative = value.slice('project://'.length);
+        if (!relative || path.posix.isAbsolute(relative) || relative.split('/').includes('..')) throw new Error('CREATOR3_BUILD_PATH_INVALID');
+        return path.resolve(projectPath, relative);
+    }
+    if (!path.isAbsolute(value)) throw new Error('CREATOR3_BUILD_PATH_INVALID');
+    return path.resolve(value);
+}
+function outputDirectory(projectPath, options) {
+    if (!options || typeof options.outputName !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(options.outputName)) {
+        throw new Error('CREATOR3_OUTPUT_NAME_INVALID');
+    }
+    return path.join(buildRoot(projectPath, options.buildPath), options.outputName);
+}
+function readPackageSnapshot(projectPath, taskId, id) {
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('CREATOR3_PACKAGE_ID_INVALID');
+    const relative = 'profiles/v2/packages/' + id + '.json', file = path.join(projectPath, relative);
+    if (!fs.existsSync(file)) return;
+    if (fs.lstatSync(file).isSymbolicLink()) throw new Error('CREATOR3_PACKAGE_SNAPSHOT_SYMLINK');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const location = stored.builder ? ['builder', 'taskOptionsMap', taskId] : ['taskOptionsMap', taskId];
+    const value = at(stored, location);
+    if (value !== undefined) return { taskId, file: relative, path: location, value, hash: digest(value) };
+}
+
+module.exports = { persistedTasks, failureMessage, outputDirectory, readPackageSnapshot };

@@ -1,25 +1,37 @@
 import { useId, useState } from "react";
 
-export type ParameterSchema = {
-  type?: string;
-  const?: unknown;
-  enum?: unknown[];
-  oneOf?: ParameterSchema[];
-  properties?: Record<string, ParameterSchema>;
-  additionalProperties?: boolean | ParameterSchema;
-  items?: ParameterSchema;
-  required?: string[];
-  minimum?: number;
-  maximum?: number;
-  minLength?: number;
-  pattern?: string;
-  "x-reference"?: string;
-};
-
+import type { CaseDefinition, ParameterSchema } from "@qa/automation-contracts";
+export type { ParameterSchema } from "@qa/automation-contracts";
 export type ParameterReferences = Record<
   string,
   (string | { value: string; label: string })[]
 >;
+
+// Group only declared root fields. A stale or repeated reference cannot create
+// another input or hide a value that already belongs to the draft.
+function arrangeFields(
+  properties: Record<string, ParameterSchema>,
+  value: Record<string, unknown>,
+  fieldGroups: CaseDefinition["fieldGroups"],
+) {
+  const remaining = new Set([
+    ...Object.keys(properties),
+    ...Object.keys(value),
+  ]);
+  const groups: { title?: string; fieldIds: string[] }[] = [];
+  for (const group of fieldGroups ?? []) {
+    const fieldIds = group.fieldIds.filter(
+      (key) => Object.hasOwn(properties, key) && remaining.delete(key),
+    );
+    if (fieldIds.length) groups.push({ title: group.title, fieldIds });
+  }
+  if (remaining.size)
+    groups.push({
+      title: groups.length ? "其他字段" : undefined,
+      fieldIds: [...remaining],
+    });
+  return groups;
+}
 
 export function initialParameter(schema: ParameterSchema): unknown {
   if ("const" in schema) return schema.const;
@@ -158,6 +170,7 @@ function variantLabel(schema: ParameterSchema, labels: Record<string, string>) {
 }
 export function SchemaInput({
   schema,
+  fieldGroups,
   value,
   change,
   label,
@@ -166,6 +179,7 @@ export function SchemaInput({
   disabled = false,
 }: {
   schema: ParameterSchema;
+  fieldGroups?: CaseDefinition["fieldGroups"];
   value: unknown;
   change: (value: unknown) => void;
   label: string;
@@ -175,6 +189,40 @@ export function SchemaInput({
 }) {
   const uid = useId();
   const [newKey, setNewKey] = useState("");
+  const [pathError, setPathError] = useState("");
+  if (schema.type === "array" && schema.items?.enum) {
+    const values = Array.isArray(value) ? value : [];
+    const choices = schema.items.enum;
+    return (
+      <fieldset disabled={disabled}>
+        <legend>{label}</legend>
+        <div className="toolbar">
+          <button type="button" onClick={() => change([...choices])}>
+            全选
+          </button>
+          <button type="button" onClick={() => change([])}>
+            清空
+          </button>
+        </div>
+        {choices.map((choice, i) => (
+          <label className="schema-choice" key={i}>
+            <input
+              type="checkbox"
+              checked={values.includes(choice)}
+              onChange={(e) =>
+                change(
+                  e.target.checked
+                    ? [...values, choice]
+                    : values.filter((v) => v !== choice),
+                )
+              }
+            />
+            {schema.items?.enumLabels?.[String(choice)] || String(choice)}
+          </label>
+        ))}
+      </fieldset>
+    );
+  }
   if (!schema.type && !schema.oneOf && !schema.enum && !("const" in schema))
     schema = {
       oneOf: [
@@ -213,6 +261,7 @@ export function SchemaInput({
         </label>
         <SchemaInput
           schema={schema.oneOf[index]}
+          fieldGroups={fieldGroups}
           value={value}
           change={change}
           label={label}
@@ -247,7 +296,9 @@ export function SchemaInput({
           )}
           {schema.enum.map((item) => (
             <option key={JSON.stringify(item)} value={JSON.stringify(item)}>
-              {labels["choice:" + String(item)] || String(item)}
+              {schema.enumLabels?.[String(item)] ||
+                labels["choice:" + String(item)] ||
+                String(item)}
             </option>
           ))}
         </select>
@@ -266,63 +317,71 @@ export function SchemaInput({
         : schema.additionalProperties !== false
           ? {}
           : undefined;
-    const keys = [
-      ...new Set([
-        ...Object.keys(properties).filter(
-          (key) => required.has(key) || key in object,
-        ),
-        ...Object.keys(object),
-      ]),
-    ];
+    const groups = arrangeFields(properties, object, fieldGroups);
+    const available = (key: string) =>
+      Object.hasOwn(properties, key) &&
+      !required.has(key) &&
+      !Object.hasOwn(object, key);
+    const renderEntry = (key: string) => {
+      const child = Object.hasOwn(properties, key)
+        ? properties[key]
+        : additional;
+      return (
+        <div className="parameter-entry" key={key}>
+          {child ? (
+            <SchemaInput
+              schema={child}
+              value={object[key]}
+              change={(next) =>
+                change(
+                  completeParameterConstants(schema, {
+                    ...object,
+                    [key]: next,
+                  }),
+                )
+              }
+              label={child.title || labels[key] || key}
+              labels={labels}
+              references={references}
+              disabled={disabled}
+            />
+          ) : (
+            <p>
+              {key}：{JSON.stringify(object[key])}（原文保留）
+            </p>
+          )}
+          {!required.has(key) && (
+            <button
+              type="button"
+              className="text-button"
+              aria-label={"移除 " + (labels[key] || key)}
+              onClick={() => {
+                const next = { ...object };
+                delete next[key];
+                change(next);
+              }}
+            >
+              移除
+            </button>
+          )}
+        </div>
+      );
+    };
     return (
       <fieldset className="parameter-object" disabled={disabled}>
         <legend>{label}</legend>
-        {keys.map((key) => {
-          const child = properties[key] || additional;
+        {groups.map(({ title, fieldIds }, index) => {
+          const selected = fieldIds.filter((key) => !available(key));
+          if (!selected.length) return null;
+          if (title === undefined) return selected.map(renderEntry);
           return (
-            <div className="parameter-entry" key={key}>
-              {child ? (
-                <SchemaInput
-                  schema={child}
-                  value={object[key]}
-                  change={(next) =>
-                    change(
-                      completeParameterConstants(schema, {
-                        ...object,
-                        [key]: next,
-                      }),
-                    )
-                  }
-                  label={labels[key] || key}
-                  labels={labels}
-                  references={references}
-                  disabled={disabled}
-                />
-              ) : (
-                <p>
-                  {key}：{JSON.stringify(object[key])}（原文保留）
-                </p>
-              )}
-              {!required.has(key) && (
-                <button
-                  type="button"
-                  className="text-button"
-                  aria-label={"移除 " + (labels[key] || key)}
-                  onClick={() => {
-                    const next = { ...object };
-                    delete next[key];
-                    change(next);
-                  }}
-                >
-                  移除
-                </button>
-              )}
-            </div>
+            <fieldset key={index} className="parameter-object">
+              <legend>{title}</legend>
+              {selected.map(renderEntry)}
+            </fieldset>
           );
         })}
-        {Object.keys(properties).some(
-          (key) => !(key in object) && !required.has(key),
-        ) && (
+        {Object.keys(properties).some(available) && (
           <label className="field">
             补充参数
             <select
@@ -341,13 +400,21 @@ export function SchemaInput({
               }}
             >
               <option value="">选择要补充的参数</option>
-              {Object.keys(properties)
-                .filter((key) => !(key in object) && !required.has(key))
-                .map((key) => (
+              {groups.map(({ title, fieldIds }, index) => {
+                const options = fieldIds.filter(available).map((key) => (
                   <option key={key} value={key}>
-                    {labels[key] || key}
+                    {properties[key].title || labels[key] || key}
                   </option>
-                ))}
+                ));
+                if (!options.length) return null;
+                return title === undefined ? (
+                  options
+                ) : (
+                  <optgroup key={index} label={title}>
+                    {options}
+                  </optgroup>
+                );
+              })}
             </select>
           </label>
         )}
@@ -455,8 +522,8 @@ export function SchemaInput({
               请选择
             </option>
           )}
-          <option value="true">true · 是</option>
-          <option value="false">false · 否</option>
+          <option value="true">{schema.enumLabels?.true ?? "开启"}</option>
+          <option value="false">{schema.enumLabels?.false ?? "关闭"}</option>
         </select>
       </label>
     );
@@ -489,6 +556,26 @@ export function SchemaInput({
           )
         }
       />
+      {(schema.format === "file" || schema.format === "directory") && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={async () => {
+            setPathError("");
+            try {
+              const path = await window.qa.pickPath(
+                schema.format === "directory" ? "directory" : "file",
+              );
+              if (path) change(path);
+            } catch (e) {
+              setPathError(e instanceof Error ? e.message : String(e));
+            }
+          }}
+        >
+          选择位置
+        </button>
+      )}
+      {pathError && <span role="alert">{pathError}</span>}
       {suggestions?.length ? (
         <datalist id={uid}>
           {suggestions.map((item) =>

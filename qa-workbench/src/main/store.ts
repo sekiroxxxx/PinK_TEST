@@ -23,7 +23,7 @@ export class StateStore {
   private serial = new Serial();
   readonly file: string;
   constructor(readonly root: string) {
-    this.file = join(root, "workbench.json");
+    this.file = join(root, "personal-v2.json");
   }
   async read(): Promise<State> {
     try {

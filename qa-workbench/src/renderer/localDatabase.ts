@@ -1,4 +1,4 @@
-const databaseName = "qa-workbench-local-v2";
+const databaseName = "qa-workbench-architecture-v3";
 export const localStores = {
   state: "state",
   attachments: "attachments",

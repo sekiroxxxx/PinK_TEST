@@ -5,11 +5,7 @@ import {
   type ProjectSelection,
 } from "../shared/projectSelection";
 import type { DesktopBridge, Reply } from "../shared/bridge";
-import {
-  webHostMethods,
-  type HostInfo,
-  type WebHostMethod,
-} from "../shared/webDevelopment";
+import { webHostMethods, type WebHostMethod } from "../shared/webDevelopment";
 import {
   routeFileSchema,
   validateState,
@@ -50,28 +46,26 @@ async function hostCall<T>(
   if (!reply.ok) throw new Error(reply.error);
   return reply.value;
 }
-async function connectHost(): Promise<HostInfo | undefined> {
+async function connectHost(): Promise<boolean | undefined> {
   if (!import.meta.env.DEV) return;
   const status = await fetch("/__qa_dev__/status")
     .then((response) => response.json())
     .catch(() => null);
   if (status?.kind !== "qa-workbench-web-dev-status" || !status.connected)
     return;
-  const info = await hostCall<HostInfo>("hostInfo");
+  await hostCall("plugins");
   Object.assign(
     bridge,
     Object.fromEntries(
-      webHostMethods
-        .filter((method) => method !== "hostInfo")
-        .map((method) => [
-          method,
-          (...args: unknown[]) => hostCall(method, args),
-        ]),
+      webHostMethods.map((method) => [
+        method,
+        (...args: unknown[]) => hostCall(method, args),
+      ]),
     ),
   );
   hasHostAccess = true;
   localServiceMode = true;
-  return info;
+  return true;
 }
 export function chooseFile(
   accept = ".json",
@@ -157,25 +151,30 @@ const desktopOnly = async (): Promise<never> => {
 const bridge: DesktopBridge = {
   getSettings: async () => ({
     outputDirectory: "",
-    moduleRoot: "",
+    pluginsDirectory: "",
     nodePath: "",
-    dataPath: "当前浏览器独立存储，请使用个人备份",
+    dataPath: "当前浏览器独立存储",
     defaultOutputDirectory: "",
     outputDirectories: [],
   }),
   saveSettings: desktopOnly,
   openSettingsDirectory: desktopOnly,
-  openAutomationDirectory: desktopOnly,
-  previewAutomation: desktopOnly,
-  authorAutomation: desktopOnly,
-  startAutomation: desktopOnly,
-  listAutomation: async () => [],
-  readAutomation: desktopOnly,
-  stopAutomation: desktopOnly,
-  async launchTarget(request) {
-    if (!request.executable.trim()) throw new Error("请先选择编辑器程序。");
-    return { simulated: true, message: "模拟启动完成 · 未运行 EXE" };
-  },
+  plugins: async () => ({
+    plugins: [],
+    errors: ["未连接本机服务，人工工具仍可使用。自动化测试请连接桌面宿主。"],
+  }),
+  previewTask: desktopOnly,
+  prepareCases: desktopOnly,
+  setupAction: desktopOnly,
+  taskAction: desktopOnly,
+  startTask: desktopOnly,
+  listTasks: async () => ({ tasks: [], errors: [] }),
+  taskDetail: desktopOnly,
+  stopTask: desktopOnly,
+  readArtifact: desktopOnly,
+  openTaskDirectory: desktopOnly,
+  importRecord: desktopOnly,
+  launchTarget: desktopOnly,
   async pickProject(): Promise<ProjectSelection | null> {
     const files = await new Promise<File[] | null>((resolve) => {
       const input = document.createElement("input");
@@ -213,12 +212,10 @@ const bridge: DesktopBridge = {
     return recognizeProject(folder, folder + "/", "relative", descriptors);
   },
   async bootstrap() {
-    const host = await connectHost();
+    await connectHost();
     return {
       state: await initializeBrowserStore(),
       dataPath: "当前浏览器独立存储（可导入个人备份）",
-      moduleRoot: host?.moduleRoot || "",
-      modules: host?.modules || [],
     };
   },
   async saveState(value, revision) {
@@ -227,10 +224,6 @@ const bridge: DesktopBridge = {
   async pickPath() {
     return null;
   },
-  configureModule: desktopOnly,
-  loadCatalog: desktopOnly,
-  validateCatalog: desktopOnly,
-  saveCatalog: desktopOnly,
   async exportBackup() {
     const content = portable(await readBrowserEnvelope());
     if (new Blob([JSON.stringify(content, null, 2)]).size > 32 * 1024 * 1024)

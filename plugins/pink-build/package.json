@@ -1,0 +1,29 @@
+{
+  "name": "@qa/pink-build",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent PinK automation backend",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --test dist/plugin/*.test.js dist/executor/*.test.js dist/connectors/*.test.js",
+    "start": "node dist/cli/index.js",
+    "package": "npm run build && node scripts/package.mjs",
+    "format": "prettier --write executor connectors plugin cli scripts package.json tsconfig.json qa-plugin.json README.md",
+    "format:check": "prettier --check executor connectors plugin cli scripts package.json tsconfig.json qa-plugin.json README.md"
+  },
+  "dependencies": {
+    "playwright-core": "1.61.0-alpha-2026-06-04",
+    "zod": "4.6.7",
+    "@qa/automation-contracts": "file:../../contracts/automation"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,161 @@
+'use strict';
+
+const { UiError } = require('../execution/case-errors');
+
+// Collect presentation and control state only, never field values or secrets.
+async function readFormPresentation(frame) {
+    const observation = await frame.locator('.builder-form-page,.builder-field,input[id],textarea[id],select[id],button[id][aria-haspopup],button[id][role="combobox"]').evaluateAll(nodes => {
+        const closest = (node, selector) => {
+            for (; node; node = node.parentElement || node.getRootNode().host) if (node.matches(selector)) return node;
+            return null;
+        };
+        const visible = node => !!node && node.getClientRects().length > 0
+            && getComputedStyle(node).visibility !== 'hidden' && !closest(node, '[hidden],[aria-hidden="true"]');
+        const forms = nodes.filter(node => node.matches('.builder-form-page'));
+        const active = forms.filter(visible);
+        if (forms.length && active.length !== 1) return { error: active.length ? 'FORM_PRESENTATION_AMBIGUOUS' : 'FORM_PRESENTATION_UNAVAILABLE' };
+        if (active[0]?.getAttribute('aria-busy') === 'true') return { error: 'FORM_PRESENTATION_NOT_READY' };
+        const current = nodes.filter(node => !active.length || closest(node, '.builder-form-page') === active[0]);
+        const labelText = node => {
+            if (!node) return undefined;
+            const clone = (node.querySelector('.builder-field-label-text') || node).cloneNode(true);
+            clone.querySelectorAll('.builder-required,.builder-field-experiment,[aria-hidden="true"]').forEach(child => child.remove());
+            return clone.textContent.trim() || undefined;
+        };
+        const controls = current.filter(node => node.matches('input[id],textarea[id],select[id],button[id][aria-haspopup],button[id][role="combobox"]'));
+        const rows = current.filter(node => node.matches('.builder-field'));
+        const records = rows.map(row => {
+            const label = row.querySelector('.builder-field-label-text') || row.querySelector('.builder-field-label');
+            const linked = row.querySelector('label[for]');
+            const control = controls.find(node => closest(node, '.builder-field') === row && linked?.htmlFor === node.id)
+                || controls.find(node => closest(node, '.builder-field') === row);
+            return { row, label: labelText(label), control };
+        });
+        for (const control of controls) if (!records.some(record => record.control === control)) {
+            const record = records.find(record => record.row === closest(control, '.builder-field'));
+            if (record?.control && control.id === record.control.id + '-source'
+                && control.matches('button[role="combobox"]')) continue;
+            records.push({ control });
+        }
+        return { fields: records.map(({ row, label, control }) => {
+            const labelled = control && (control.labels && control.labels[0] || control.getRootNode().getElementById(control.getAttribute('aria-labelledby')));
+            const group = closest(row || control, '.builder-form-group');
+            const readonly = control ? control.readOnly === true || control.getAttribute('aria-readonly') === 'true' : undefined;
+            const controlVisible = control ? visible(control) : undefined;
+            return { id: control && control.id, label: labelText(labelled) || control && control.getAttribute('aria-label') || label || undefined,
+                controlType: control && (control.getAttribute('role') || (control.tagName === 'INPUT' ? control.type : control.tagName.toLowerCase())),
+                controlVisible,
+                editable: control ? controlVisible && !control.matches(':disabled') && !readonly && !closest(control, '[aria-disabled="true"]') : undefined,
+                group: group && group.getAttribute('aria-label') || undefined,
+                visible: visible(row || control), enabled: control ? !control.disabled && control.getAttribute('aria-disabled') !== 'true' : undefined,
+                valueMissing: control && control.willValidate && control.validity ? control.validity.valueMissing === true : false,
+                readonly };
+        }) };
+    });
+    if (observation.error || !observation.fields.length) throw new UiError(observation.error || 'FORM_PRESENTATION_UNAVAILABLE', 'Current form presentation is not observable');
+    return observation.fields;
+}
+
+async function readPlatformCards(frame) {
+    const ready = frame.locator('.platform-card,.home-scroll,.home-scenario-coming-soon,.home-empty-platforms')
+        .filter({ visible: true }).first();
+    const paint = () => frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+    const read = async () => {
+        await paint();
+        await ready.waitFor({ state: 'visible' });
+        if (await frame.locator('.home-empty-platforms [role="alert"]').filter({ visible: true }).count()) throw new Error('PLATFORM_CARDS_UNAVAILABLE');
+        return frame.locator('.platform-card').evaluateAll(nodes => nodes.filter(node => node.getClientRects().length
+            && getComputedStyle(node).visibility !== 'hidden').map(node => ({
+            label: ((node.querySelector('.platform-card-title') || {}).textContent || '').trim(),
+        })));
+    };
+    const cards = await read(), tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
+    const labels = await tabs.allTextContents(), selected = [];
+    for (let index = 0; index < labels.length; index++) if (await tabs.nth(index).getAttribute('aria-selected') === 'true') selected.push(index);
+    if (selected.length > 1) throw new Error('PLATFORM_TABS_AMBIGUOUS');
+    // No secondary selection is the current UI's unfiltered list.
+    if (!selected.length) return cards;
+    let owned = selected[0], failure;
+    try {
+        for (let index = 0; index < labels.length; index++) {
+            if (index === owned) continue;
+            if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
+                || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+            await tabs.nth(index).click(); owned = index;
+            if (await tabs.nth(index).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+            cards.push(...await read());
+        }
+    } catch (error) { failure = error; throw error; }
+    finally {
+        try {
+            if (owned !== selected[0]) {
+                if (JSON.stringify(await tabs.allTextContents()) !== JSON.stringify(labels)
+                    || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
+                await tabs.nth(selected[0]).click(); await paint();
+                if (await tabs.nth(selected[0]).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_RESTORE_FAILED');
+            }
+        } catch (cleanup) {
+            if (!failure) throw cleanup;
+            failure.details = { ...failure.details, navigationCleanup: { message: cleanup.message, code: cleanup.code } };
+        }
+    }
+    return cards.filter((card, index) => cards.findIndex(other => other.label === card.label) === index);
+}
+
+async function selectPlatformCard(frame, label) {
+    const cards = () => frame.locator('.platform-card').filter({ has: frame.getByText(label, { exact: true }) }).filter({ visible: true });
+    const click = async () => {
+        if (await cards().count() > 1) throw new Error('PLATFORM_CARD_AMBIGUOUS: ' + label);
+        if (await cards().count() !== 1) return false;
+        await cards().click(); return true;
+    };
+    if (await click()) return;
+    const tabs = frame.locator('.home-tabs [role="tab"]').filter({ visible: true });
+    for (let index = 0; index < await tabs.count(); index++) {
+        await tabs.nth(index).click();
+        await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+        if (await click()) return;
+    }
+    throw new Error('PLATFORM_CARD_UNAVAILABLE: ' + label);
+}
+
+function matchPlatformCards(platforms, category, cards) {
+    if (!Array.isArray(cards) || cards.some(card => typeof card.label !== 'string' || !card.label)
+        || new Set(cards.map(card => card.label)).size !== cards.length) throw new Error('PLATFORM_CARDS_UNAVAILABLE');
+    return cards.map(card => {
+        const matches = platforms.filter(platform => platform.categoryId === category
+            && [platform.titleZh, platform.title].includes(card.label));
+        if (matches.length > 1) throw new Error('PLATFORM_CARD_AMBIGUOUS: ' + card.label);
+        return { id: matches[0]?.hostId || matches[0]?.id, label: card.label, category };
+    });
+}
+
+async function observePlatformEntries(catalog, readCategory) {
+    if (!catalog || !Array.isArray(catalog.platforms) || !catalog.platforms.length) throw new Error('PLATFORM_CATALOG_UNAVAILABLE');
+    const categories = [...new Set((catalog.categories || []).map(category => category.id)
+        .concat(catalog.platforms.map(platform => platform.categoryId)))];
+    if (categories.some(id => typeof id !== 'string' || !id)) throw new Error('PLATFORM_CATALOG_UNAVAILABLE');
+    const entries = [];
+    for (const category of categories) {
+        entries.push(...matchPlatformCards(catalog.platforms, category, await readCategory(category)));
+    }
+    return { status: 'read', source: 'rendered-platform-cards', categories, entries };
+}
+
+function bindFormPresentation(metadata, presentation, declaredBindings = []) {
+    const fields = metadata.map(field => {
+        const controls = presentation.filter(control => control.id && control.id === field.id);
+        if (controls.length > 1) throw new Error('FORM_CONTROL_AMBIGUOUS: ' + field.id);
+        const control = controls[0];
+        return { ...field, ...(control || {}), label: control?.label || field.label,
+            visible: control ? control.visible : field.hidden === true ? false : undefined };
+    });
+    for (const control of presentation) if (!metadata.some(field => field.id && field.id === control.id)) {
+        const bindings = declaredBindings.filter(binding => binding.id && binding.id === control.id);
+        if (bindings.length > 1) throw new Error('FORM_CONTROL_AMBIGUOUS: ' + control.id);
+        if (bindings.length === 1) fields.push({ ...control, key: bindings[0].key, schemaMissing: true });
+        else if (control.label) fields.push(control);
+    }
+    return { status: 'read', source: 'current-form-and-rendered-controls', fields };
+}
+module.exports = { readFormPresentation, readPlatformCards, selectPlatformCard, matchPlatformCards, observePlatformEntries, bindFormPresentation };

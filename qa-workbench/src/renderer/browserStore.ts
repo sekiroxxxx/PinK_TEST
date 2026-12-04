@@ -1,28 +1,8 @@
 import { emptyState, validateState, type State } from "../shared/model";
-import { mountSchema } from "../shared/content";
 import { localStores, localTransaction } from "./localDatabase";
 
-export const legacyBrowserKey = "qa-workbench-browser-v1";
 const stateKey = "current";
 export type BrowserEnvelope = { state: State; files: Record<string, string> };
-
-function officialBaseline(): State {
-  const next = emptyState();
-  const raw = localStorage.getItem(legacyBrowserKey);
-  if (!raw) return next;
-  const previous = JSON.parse(raw) as { state?: { mounts?: unknown[] } };
-  next.mounts = (previous.state?.mounts || []).flatMap((value) => {
-    if (!value || typeof value !== "object") return [];
-    const candidate = value as { sourceName?: string; editor?: unknown };
-    if (
-      !candidate.editor ||
-      !["内置用例", "共享合同原生用例"].includes(candidate.sourceName || "")
-    )
-      return [];
-    return [mountSchema.parse(value)];
-  });
-  return next;
-}
 
 export function initializeBrowserStore() {
   return localTransaction<State>(
@@ -38,7 +18,7 @@ export function initializeBrowserStore() {
             result(validateState(request.result));
             return;
           }
-          const state = officialBaseline();
+          const state = emptyState();
           store.add(state, stateKey);
           result(state);
         } catch (error) {

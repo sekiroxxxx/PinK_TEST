@@ -3,7 +3,6 @@ import { access, mkdir, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { atomicWrite, json, readJson, Serial } from "./files.js";
-import { verifyNodeRuntime } from "./nodeRuntime.js";
 import {
   settingsInputSchema,
   type WorkbenchSettings,
@@ -11,7 +10,7 @@ import {
 
 const storedSchema = z
   .object({
-    moduleRoot: z.string().min(1).optional(),
+    pluginsDirectory: z.string().min(1).optional(),
     outputDirectory: z.string().min(1).optional(),
     nodePath: z.string().optional(),
     outputDirectories: z.array(z.string().min(1)).optional(),
@@ -34,9 +33,9 @@ export class SettingsStore {
   private serial = new Serial();
   constructor(
     readonly dataPath: string,
-    private defaults: { moduleRoot: string; nodePath: string },
+    private defaults: { pluginsDirectory: string; nodePath: string },
   ) {
-    this.file = join(dataPath, "settings.json");
+    this.file = join(dataPath, "settings-v2.json");
   }
   private async stored() {
     try {
@@ -44,7 +43,7 @@ export class SettingsStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
       throw new Error(
-        "设置读取失败，原文件已保留。请检查 settings.json 后重启。",
+        "设置读取失败，原文件已保留。请检查 settings-v2.json 后重启。",
         { cause: error },
       );
     }
@@ -64,7 +63,7 @@ export class SettingsStore {
       defaults = this.defaultValues();
     return {
       ...defaults,
-      moduleRoot: stored.moduleRoot || defaults.moduleRoot,
+      pluginsDirectory: stored.pluginsDirectory || defaults.pluginsDirectory,
       outputDirectory: stored.outputDirectory || defaults.outputDirectory,
       nodePath: stored.nodePath || defaults.nodePath,
       outputDirectories: distinctDirectories([
@@ -77,18 +76,18 @@ export class SettingsStore {
   async save(value: unknown): Promise<WorkbenchSettings> {
     return this.serial.run(async () => {
       const input = settingsInputSchema.parse(value);
-      if (!isAbsolute(input.outputDirectory) || !isAbsolute(input.moduleRoot))
+      if (
+        !isAbsolute(input.outputDirectory) ||
+        !isAbsolute(input.pluginsDirectory)
+      )
         throw new Error("请选择完整的本机目录路径");
-      if (!(await stat(input.moduleRoot)).isDirectory())
-        throw new Error("自动化工具位置不是目录");
+      if (!(await stat(input.pluginsDirectory)).isDirectory())
+        throw new Error("插件位置不是目录");
       if (
         input.nodePath &&
         (!isAbsolute(input.nodePath) || !(await stat(input.nodePath)).isFile())
       )
         throw new Error("请选择 Node.js 程序的完整路径");
-      await verifyNodeRuntime(
-        input.nodePath || this.defaults.nodePath || "node",
-      );
       const stored = await this.stored(),
         previous = await this.read();
       const outputDirectory = resolve(input.outputDirectory);
@@ -105,7 +104,7 @@ export class SettingsStore {
         json({
           ...stored,
           ...input,
-          moduleRoot: resolve(input.moduleRoot),
+          pluginsDirectory: resolve(input.pluginsDirectory),
           outputDirectory,
           outputDirectories: distinctDirectories([
             ...previous.outputDirectories,

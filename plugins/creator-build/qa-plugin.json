@@ -1,0 +1,4 @@
+{
+  "id": "creator-build",
+  "entry": "plugin/index.mjs"
+}
