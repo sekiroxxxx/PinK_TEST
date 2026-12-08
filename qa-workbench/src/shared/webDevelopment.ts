@@ -1,6 +1,7 @@
 export const webHostMethods = [
   "plugins",
   "pickPath",
+  "inspectBuildApp",
   "pickProject",
   "launchTarget",
   "previewTask",

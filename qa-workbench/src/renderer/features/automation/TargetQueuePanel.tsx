@@ -6,10 +6,12 @@ import type {
   SetupActionResult,
   TaskPreview,
   TaskRef,
+  AutomationTask,
   TargetQueue,
 } from "@qa/automation-contracts";
 import { DraftNotice, useDraft } from "../../components/useDraft";
 import { SchemaInput, initialParameter } from "../structured/SchemaInput";
+import { CreatorQueueStudio } from "./CreatorQueueStudio";
 import { message } from "./presentation";
 
 type Values = Record<string, unknown>;
@@ -113,16 +115,29 @@ function SetupForm({
 }
 
 export function TargetQueuePanel({
-  pluginId,
+  plugin,
+  plugins,
+  switchChain,
+  exit,
+  history,
   chain,
   queue,
   openTask,
+  sceneTarget,
+  onStarted,
 }: {
-  pluginId: string;
+  plugin: PluginDescriptor;
+  plugins: PluginDescriptor[];
+  switchChain: (p: string, c: string) => void;
+  exit: () => void;
+  history: () => void;
   chain: Chain;
   queue: TargetQueue;
   openTask: (ref: TaskRef) => void;
+  sceneTarget?: Values;
+  onStarted?: (task: AutomationTask) => void;
 }) {
+  const pluginId = plugin.id;
   const { itemsKey, itemIdKey } = queue;
   const arraySchema = chain.targetSchema.properties?.[itemsKey];
   const itemSchema = arraySchema?.items ?? {};
@@ -168,6 +183,7 @@ export function TargetQueuePanel({
     setPreview(undefined);
   }, [key]);
   const mounted = useRef(true);
+  const pending = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -178,6 +194,8 @@ export function TargetQueuePanel({
   const sharedSchema = withoutProperty(chain.targetSchema, itemsKey);
   const rowSchema = withoutProperty(itemSchema, itemIdKey);
   async function perform(action: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
     setBusy(true);
     setError("");
     try {
@@ -185,9 +203,94 @@ export function TargetQueuePanel({
     } catch (e) {
       setError(message(e));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   }
+  function review() {
+    void perform(async () => {
+      setPreview(undefined);
+      const requestId = crypto.randomUUID();
+      const plan = await window.qa.previewTask(pluginId, {
+        requestId,
+        title,
+        chainId: chain.id,
+        target,
+        collection: {
+          id: requestId,
+          title,
+          pluginId,
+          chainId: chain.id,
+          revision: chain.revision,
+          cases: [],
+        },
+      });
+      if (mounted.current) setPreview({ key, plan });
+    });
+  }
+  function start() {
+    if (!plan?.canStart) return;
+    void perform(async () => {
+      setPreview(undefined);
+      const task = await window.qa.startTask(pluginId, plan.id);
+      if (mounted.current) {
+        if (onStarted) onStarted(task);
+        else openTask({ pluginId: task.pluginId, taskId: task.id });
+      }
+    });
+  }
+  if (pluginId === "creator-build" && chain.id === "connect")
+    return (
+      <CreatorQueueStudio
+        plugin={plugin}
+        plugins={plugins}
+        switchChain={switchChain}
+        exit={exit}
+        history={history}
+        sceneTarget={sceneTarget}
+        rows={rows}
+        setRows={setRows}
+        createRow={makeRow}
+        idKey={itemIdKey}
+        rowSchema={rowSchema}
+        title={title}
+        rename={(v) => draft.setDraft({ ...draft.draft, title: v })}
+        plan={plan}
+        review={review}
+        start={start}
+        adjust={() => setPreview(undefined)}
+        busy={busy}
+        error={error}
+        draftNotice={
+          draft.storageError || !sceneTarget ? (
+            <DraftNotice {...draft} discard={() => draft.clearDraft()} />
+          ) : null
+        }
+        actions={
+          chain.setupActions?.some((a) => a.id !== "listCreators")
+            ? chain.setupActions
+                .filter((a) => a.id !== "listCreators")
+                .map((a) => (
+                  <SetupForm
+                    key={a.id}
+                    pluginId={pluginId}
+                    chainId={chain.id}
+                    action={a}
+                    defaults={{
+                      ...target,
+                      ...template,
+                      ...(sceneTarget && {
+                        dashboardPath: sceneTarget.dashboardPath,
+                      }),
+                    }}
+                    disabled={busy}
+                    add={(v) => setRows([...rows, makeRow(v)])}
+                  />
+                ))
+            : null
+        }
+      />
+    );
   return (
     <section className="collection-editor">
       <h2>{chain.title}</h2>
@@ -273,27 +376,7 @@ export function TargetQueuePanel({
           </button>
           <button
             disabled={!title.trim() || !rows.length}
-            onClick={() =>
-              void perform(async () => {
-                setPreview(undefined);
-                const requestId = crypto.randomUUID();
-                const plan = await window.qa.previewTask(pluginId, {
-                  requestId,
-                  title,
-                  chainId: chain.id,
-                  target,
-                  collection: {
-                    id: requestId,
-                    title,
-                    pluginId,
-                    chainId: chain.id,
-                    revision: chain.revision,
-                    cases: [],
-                  },
-                });
-                if (mounted.current) setPreview({ key, plan });
-              })
-            }
+            onClick={() => review()}
           >
             预览接入队列
           </button>
@@ -328,14 +411,7 @@ export function TargetQueuePanel({
             <button
               className="primary"
               disabled={!plan.canStart}
-              onClick={() =>
-                void perform(async () => {
-                  setPreview(undefined);
-                  const task = await window.qa.startTask(pluginId, plan.id);
-                  if (mounted.current)
-                    openTask({ pluginId: task.pluginId, taskId: task.id });
-                })
-              }
+              onClick={() => start()}
             >
               开始接入
             </button>

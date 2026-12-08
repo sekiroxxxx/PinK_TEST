@@ -12,6 +12,7 @@ const { readBuildReceipts, orderBuildRecords, caseTasks } = require('./build-rec
 const { compressionTargets, generatedName } = require('../planning/case-steps');
 const { lockedRemoteValue, supportsBundleLink } = require('../configuration/main-bundle-configuration');
 const { caseTemplate } = require('../configuration/case-templates');
+const { supportsAgcMaterial } = require('../configuration/agc-material');
 
 function resolveBuildTargets(identity, testCase, targets, schema) {
     const template = fieldDefinitions(identity, schema);
@@ -77,6 +78,7 @@ function normalizeCatalog(catalog) {
 }
 
 async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog,
+    refreshAndroidForm, androidToolsPending = [],
     openCategory, openPlatform, readCategory, readNative, readQueue }) {
     const report = { kind: 'creator-builder-observation', formatVersion: 1, status: 'failed', buildSubmitted: false,
         identity: { creatorVersion: host.version, os: host.os, builderUiVersion: host.builderUiVersion,
@@ -170,6 +172,7 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             : [...new Set([...report.catalog.platforms.map(platform => platform.id), ...registered])];
         const input = {
             catalog: report.catalog, registered, identity, platformIds: requestedPlatforms,
+            refreshAndroidForm, androidToolsPending,
             configuration: plan && { plan, approval, runId: run.id },
         };
         const callBuilder = async (method, args = []) => {
@@ -196,6 +199,10 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
                 lastResolvedIndex = index;
                 run.onProgress?.({ platformId: candidate.platform.platformId, state: 'configuring' });
                 return true;
+            }
+            if (build && method === 'agc-config-state' && resolved && resolved.id === args[0] && resolved.intent.agcMaterial
+                && supportsAgcMaterial(schemas.get(resolved.platform.platformId))) {
+                return builder.readAgcConfig(resolved.platform.platformId);
             }
             if (build && method === 'prepare-build') {
                 const [caseId] = args;

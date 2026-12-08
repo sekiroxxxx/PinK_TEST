@@ -11,7 +11,7 @@ const properties = {
     dashboardPath: string('Dashboard 安装路径'),
     template: { title: '新工程模板', type: 'string', enum: ['hello-world', 'gi'], enumLabels: { 'hello-world': 'Hello World', gi: 'GI' } },
     cleanup: { type: 'string', title: '接入后处置', enum: ['wait', 'close', 'handoff'],
-        enumLabels: { wait: '等待 QA 操作', close: '关闭本轮窗口', handoff: '交给 QA' } },
+        enumLabels: { wait: '等待 QA 操作', close: '关闭本轮窗口', handoff: '交给 QA 后自动继续' } },
 };
 export const targetQueue = { itemsKey: 'versionItems', itemIdKey: 'versionItemId', resultFields: [
     ['requestedVersion', '待测版本'], ['actualVersion', '实际版本'], ['projectPath', '工程路径'], ['state', '会话状态'],

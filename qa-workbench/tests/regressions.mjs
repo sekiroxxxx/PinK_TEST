@@ -52,7 +52,7 @@ try {
   page = await app.firstWindow();
   page.on("dialog", () => {});
   page.on("pageerror", (e) => errors.push(String(e)));
-  await page.getByRole("heading", { name: "今天，从哪里开始？" }).waitFor();
+  await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
   const initialHistory = await page.evaluate(() => window.qa.listTasks());
   assert.ok(initialHistory.errors.some((error) => error.includes(badHistory)));
   await page.locator("summary[aria-label='更多功能']").click();

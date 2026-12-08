@@ -1,4 +1,4 @@
-import { resumeCollection } from "./automation-navigation.mjs";
+import { chooseChain, resumeCollection } from "./automation-navigation.mjs";
 import assert from "node:assert/strict";
 import {
   copyFile,
@@ -43,7 +43,7 @@ try {
   const label = (name) => page.getByLabel(name, { exact: true });
   async function openEditor() {
     await page.getByRole("button", { name: /自动化测试/ }).click();
-    await page.locator('[data-chain="fixture:build"]').click();
+    await chooseChain(page, "fixture:build");
   }
   async function save() {
     await button("保存个人集合").click();
@@ -161,7 +161,22 @@ try {
   await label("目标版本").fill("another-version");
   saved = await save();
   await page.reload();
-  await openEditor();
+  await page.getByRole("button", { name: /自动化测试/ }).click();
+  await button("集合与草稿").click();
+  await button("用于测试").click();
+  const round = page.getByRole("dialog", { name: "准备本轮测试" });
+  await round.getByRole("button", { name: "选择范围" }).click();
+  const includedMember = round.getByRole("checkbox").first();
+  await includedMember.uncheck();
+  assert.equal(await button("预览执行计划").isDisabled(), true);
+  await includedMember.check();
+  await button("仅调整本轮参数").click();
+  assert.equal(
+    await round.getByLabel("MD5", { exact: true }).inputValue(),
+    "false",
+  );
+  await round.getByLabel("MD5", { exact: true }).selectOption("true");
+  await button("取消本轮").click();
   await resumeCollection(page, saved.collection.id);
   assert.equal(await label("MD5").inputValue(), "false");
   assert.equal(await label("游戏名称").count(), 0);

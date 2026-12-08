@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
-import { prepareCases as observeCases } from '../executor/index.mjs';
-import { chainId, pluginId, definitionFor, describe, normalizeTarget, preparePreview } from './cases.mjs';
+import { prepareCases as observeCases, configureAndroidTools } from '../executor/index.mjs';
+import openPaasGame from '../executor/core/configuration/openpaas-game.js';
+import androidApiLevel from '../executor/core/configuration/android-api-level.js';
+import { inspectAndroidToolPaths, androidToolsResult } from '../executor/adapters/creator3/android-tools.mjs';
+import { androidToolsAction, chainId, pluginId, definitionFor, describe, normalizeTarget, preparePreview } from './cases.mjs';
 import { WorkbenchSession } from './session.mjs';
 import { applyProgress, applyReport, archivedDetail, archivedTask, newTask, writeJson } from './results.mjs';
 import { connectChain, connectionPreview } from './connect-definition.mjs';
@@ -35,13 +38,32 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                 session = await sessions.acquire(target, randomUUID());
                 const report = await prepare(session, { platformIds: target.platformIds });
                 const definitions = report.cases.map(row => definitionFor(row, report.identity));
-                const diagnostics = (report.platforms || []).filter(row => row.status !== 'read').map(row => ({
+                const platforms = report.platforms || [];
+                const gameDiagnostic = platforms.find(row => row.id === 'openpaas' && row.status === 'read')
+                    ?.fieldDiagnostics?.find(field => field.key === openPaasGame.gameKey);
+                const diagnostics = platforms.filter(row => row.status !== 'read').map(row => ({
                     targetId: row.id, status: row.status === 'unavailable' ? 'not-applicable' : 'blocked', reason: row.reason || row.status,
                 }));
+                if (gameDiagnostic) diagnostics.push({ targetId: openPaasGame.gameKey, status: 'blocked',
+                    reason: 'OpenPaaS 游戏候选未就绪（' + gameDiagnostic.reason.split('\n')[0] + '）' });
+                const apiLevels = platforms.filter(row => row.status === 'read').flatMap(row =>
+                    (row.fieldDiagnostics || []).filter(field => androidApiLevel.androidApiLevelControlId(field.key)).map(field => ({
+                        targetId: row.id + ' / ' + field.key,
+                        status: 'blocked', reason: 'Builder 暂未提供可选的 Target API Level（' + field.reason.split('\n')[0] + '）',
+                    })));
+                diagnostics.push(...apiLevels);
+                for (const row of platforms.filter(row => row.status === 'read')) {
+                    for (const field of row.fieldDiagnostics || []) {
+                        if (!field.required || field.key === openPaasGame.gameKey || androidApiLevel.androidApiLevelControlId(field.key)
+                            || ['FIELD_PROTECTED', 'FIELD_ENVIRONMENT_MATERIAL', 'FIELD_HIDDEN', 'FIELD_READONLY'].includes(field.reason)) continue;
+                        diagnostics.push({ targetId: row.id + ' / ' + field.key, status: 'blocked',
+                            reason: 'Builder 必填项暂不可生成：' + field.title + '（' + field.reason.split('\n')[0] + '）' });
+                    }
+                }
                 if (report.error || report.tasks?.error) diagnostics.push({ status: 'unknown', reason: report.error || report.tasks.error });
                 if ((!definitions.length || report.status !== 'passed') && !diagnostics.length)
                     diagnostics.push({ status: 'blocked', reason: '未完整取得所选平台的用例定义' });
-                result = { status: definitions.length ? (report.status === 'passed' ? 'ready' : 'partial') : 'failed',
+                result = { status: definitions.length ? (report.status === 'passed' && !diagnostics.length ? 'ready' : 'partial') : 'failed',
                     actualTarget: { ...report.identity, ...actualTarget(session.status()) }, definitions, diagnostics };
             } catch (error) {
                 session ||= error.session;
@@ -135,15 +157,21 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
     }
 
     async function runQueue(state, plan, runner) {
-        await runner.run();
+        try { await runner.run(); }
+        catch (error) { runner.interrupt(error); }
         await state.writes;
         const { task, directory } = state;
         const record = { kind: 'qa-automation-record', schemaVersion: 1, plugin: { id: pluginId, name: 'Creator 构建测试', version },
             request: plan.request, preview: plan.preview, task, cases: [], logs: [task.phase.label, ...task.errors].join('\n'), artifacts: [] };
         state.record = record;
-        await writeJson(directory, 'record.json', record);
+        let archived = false;
+        try { await writeJson(directory, 'record.json', record); archived = true; }
+        catch (error) {
+            task.errors.push('队列归档写入失败：' + error.message);
+            record.logs = [task.phase.label, ...task.errors].join('\n');
+        }
         await writeJson(directory, 'task.json', task);
-        runs.delete(task.id);
+        if (archived) runs.delete(task.id);
     }
 
     return {
@@ -154,6 +182,19 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         },
         prepareCases: prepareDefinitions,
         async setupAction({ chainId: chain, actionId, input }) {
+            if (chain === chainId && actionId === androidToolsAction) {
+                const inspected = await inspectAndroidToolPaths(input);
+                if (!inspected.requested.length) return androidToolsResult(inspected.rejected);
+                const owner = claim();
+                owner.done = (async () => {
+                    const target = await normalizeTarget(input);
+                    try {
+                        const session = await sessions.acquire(target, randomUUID());
+                        return await configureAndroidTools(session, input, inspected);
+                    } finally { await sessions.release(); }
+                })();
+                try { return await owner.done; } finally { busy = undefined; }
+            }
             if (chain !== 'connect' || !['listCreators','addCreator'].includes(actionId)) throw new Error('未知的接入准备操作');
             const absolute = value => typeof value === 'string' && isAbsolute(value);
             if (!absolute(input?.dashboardPath) || actionId === 'addCreator' && !absolute(input?.creatorPath))
@@ -200,6 +241,10 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
             owner.abort = state.abort;
             if (plan.queue) {
                 state.queue = new ConnectionRun(task, plan.queue, sessions, () => {
+                    task.actualTarget.queueCheckpoint = {
+                        at: new Date().toISOString(), phase: task.phase,
+                        versionItemId: state.queue.row?.versionItemId,
+                    };
                     const snapshot = structuredClone(task);
                     state.writes = state.writes.then(() => writeJson(state.directory, 'task.json', snapshot)).catch(error => {
                         if (!task.errors.includes(error.message)) task.errors.push(error.message);

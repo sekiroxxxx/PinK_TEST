@@ -228,6 +228,23 @@ test("archive read failure retains the live backend payload and never repairs ba
     assert.ok(detail.task.errors.some((e) => e.includes("归档读取失败")));
     assert.equal((await stat(file)).isDirectory(), true);
     await host.shutdown();
+    await rename(join(root, "plugins", "live"), join(root, "removed"));
+    const reopened = new PluginHost({
+      pluginsDirectory: join(root, "plugins"),
+      outputDirectory: join(root, "out"),
+      dataDirectory: join(root, "data"),
+      nodePath: process.execPath,
+    });
+    await reopened.load();
+    const lastKnown = await reopened.detail({
+      pluginId: "live",
+      taskId: "same-id",
+    });
+    assert.equal(lastKnown.task.lifecycle, "unknown");
+    assert.equal(lastKnown.record, undefined);
+    assert.ok(lastKnown.task.errors.some((e) => e.includes("归档读取失败")));
+    assert.equal((await stat(file)).isDirectory(), true);
+    await reopened.shutdown();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -1,0 +1,157 @@
+.build-progress-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.build-progress-header ol {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.build-progress-header li {
+  display: flex;
+  align-items: center;
+}
+.build-progress-header li:not(:last-child)::after {
+  flex: 1;
+  height: 1px;
+  margin-inline: 5px;
+  background: var(--line);
+  content: "";
+}
+.build-progress-header li button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 3px 4px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: 12px;
+}
+.build-progress-header li button[aria-current="step"] {
+  color: var(--focus);
+  font-weight: 700;
+  background: var(--selection);
+}
+.build-progress-header li button[data-tone="blocked"],
+.build-progress-header li button[data-tone="unknown"] {
+  color: var(--text);
+}
+.build-progress-header li button span {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  font-size: 10px;
+}
+.build-progress-header li button[data-tone="done"] span {
+  color: var(--focus);
+  background: var(--selection);
+}
+.build-progress-header > .text-button {
+  flex: none;
+  margin-left: auto;
+}
+.build-progress-compact {
+  display: none;
+}
+.build-progress-panel {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 15px;
+  background: var(--control);
+}
+.build-progress-panel header,
+.build-progress-panel dl > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.build-progress-panel header {
+  justify-content: space-between;
+}
+.build-progress-panel header strong {
+  color: var(--focus);
+  font-size: 13px;
+}
+.build-progress-panel h3 {
+  margin: 6px 0 8px;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+.build-progress-panel dl,
+.build-progress-panel dd {
+  margin: 0;
+}
+.build-progress-panel dt {
+  flex: 0 0 4.25em;
+  color: var(--muted);
+  font-size: 12px;
+}
+.build-progress-panel dd {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.build-progress-panel progress {
+  display: block;
+  width: min(100%, 380px);
+  margin-bottom: 8px;
+  accent-color: var(--focus);
+}
+.build-stage-details details {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+.build-stage-details summary {
+  cursor: pointer;
+}
+@media (min-width: 741px) {
+  .build-studio[data-stage-progress="true"] {
+    grid-template-areas: "stages stages stages" "directory editor inspector" "status status status";
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .build-studio > .build-progress-header {
+    grid-area: stages;
+  }
+  .studio-task[data-stage-progress="true"] {
+    grid-template-areas: "rail head head" "rail stages stages" "rail err err" "rail body monitor";
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+  }
+  .studio-task > .build-progress-header {
+    grid-area: stages;
+  }
+}
+@media (max-width: 940px) {
+  .build-progress-header ol {
+    display: none;
+  }
+  .build-progress-compact {
+    display: block;
+    font-size: 12px;
+  }
+}
+.build-progress-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.build-progress-actions small {
+  flex: 1 1 180px;
+}

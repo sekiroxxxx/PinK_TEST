@@ -9,6 +9,89 @@ import { message } from "./presentation";
 type Target = Record<string, unknown>;
 type Chain = PluginDescriptor["chains"][number];
 
+function CreatorSetupAction({
+  pluginId,
+  chain,
+  action,
+  target,
+}: {
+  pluginId: string;
+  chain: Chain;
+  action: NonNullable<Chain["setupActions"]>[number];
+  target: Target;
+}) {
+  const [values, setValues] = useState<Target>({});
+  const [result, setResult] = useState<SetupActionResult>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const targetFields = chain.targetSchema.properties ?? {};
+  const fields = Object.entries(action.inputSchema.properties ?? {}).filter(
+    ([key]) => !Object.hasOwn(targetFields, key),
+  );
+  const input = Object.fromEntries(
+    Object.entries(values).filter(([, value]) =>
+      typeof value === "string" ? value.trim() : value !== undefined,
+    ),
+  );
+  async function apply() {
+    setBusy(true);
+    setError("");
+    setResult(undefined);
+    try {
+      setResult(
+        await window.qa.setupAction(pluginId, {
+          chainId: chain.id,
+          actionId: action.id,
+          input: { ...target, ...input },
+        }),
+      );
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details>
+      <summary>{action.title}</summary>
+      <fieldset className="plain-fieldset" disabled={busy}>
+        {action.inputSchema.description && (
+          <p>{action.inputSchema.description}</p>
+        )}
+        {fields.map(([key, schema]) => (
+          <SchemaInput
+            key={key}
+            label={schema.title || key}
+            schema={schema}
+            value={values[key]}
+            change={(value) => {
+              setValues({ ...values, [key]: value });
+              setResult(undefined);
+              setError("");
+            }}
+          />
+        ))}
+        <button
+          type="button"
+          disabled={busy || !Object.keys(input).length}
+          onClick={() => void apply()}
+        >
+          {busy ? "正在应用…" : action.title}
+        </button>
+        {error && <p role="alert">{error}</p>}
+        {result && (
+          <div role="status">
+            <p>{result.message}</p>
+            {result.items?.map((item, index) => (
+              <p key={index}>{item.title}</p>
+            ))}
+          </div>
+        )}
+      </fieldset>
+    </details>
+  );
+}
+
 function DashboardInstallations({
   pluginId,
   chainId,
@@ -44,7 +127,7 @@ function DashboardInstallations({
   return (
     <div className="creator-installations">
       <button disabled={busy || !path} onClick={() => void list()}>
-        {busy ? "正在读取安装列表…" : "读取 Dashboard 安装列表"}
+        {busy ? "正在开启 Dashboard 并读取版本…" : "开启 Dashboard 并读取版本"}
       </button>
       {error && (
         <p role="alert" className="error-text">
@@ -147,9 +230,21 @@ export function CreatorBuildTarget({
           )}
           <div className="creator-target-fields">
             {Object.keys(properties)
-              .filter((k) => k !== "launchMode" && k !== "dashboardPath")
+              .filter(
+                (k) =>
+                  !["launchMode", "dashboardPath", "platformIds"].includes(k),
+              )
               .map(field)}
           </div>
+          {chain.setupActions?.map((action) => (
+            <CreatorSetupAction
+              key={action.id + JSON.stringify(target)}
+              pluginId={plugin.id}
+              chain={chain}
+              action={action}
+              target={target}
+            />
+          ))}
         </>
       )}
     </div>

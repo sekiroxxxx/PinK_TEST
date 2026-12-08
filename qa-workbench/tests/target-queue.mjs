@@ -1,3 +1,4 @@
+import { chooseChain } from "./automation-navigation.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, copyFile, writeFile, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -34,7 +35,7 @@ try {
   const button = (name) => page.getByRole("button", { name, exact: true });
   const run = async () => {
     await page.getByRole("button", { name: /自动化测试/ }).click();
-    await page.locator('[data-chain="sample-queue:verify"]').click();
+    await chooseChain(page, "sample-queue:verify");
   };
   await run();
   await page.getByText("读取可用目标", { exact: true }).first().click();
@@ -90,12 +91,18 @@ try {
   app = await launch();
   page = await app.firstWindow();
   await page.getByRole("button", { name: /自动化测试/ }).click();
-  await page.getByText(/尚未接入执行器/).waitFor();
+  await page.getByRole("button", { name: "测试记录", exact: true }).waitFor();
+  await button("切换业务链路").click();
+  await page
+    .getByRole("dialog", { name: "切换业务链路" })
+    .getByText("当前没有可用的执行器链路。")
+    .waitFor();
   assert.equal(
     await page.locator('[data-chain="sample-queue:verify"]').count(),
     0,
   );
-  await button("运行历史").click();
+  await page.keyboard.press("Escape");
+  await button("测试记录").click();
   await page.locator("button.run-row").filter({ hasText: "样例接入" }).click();
   await row(0).getByText("已交接", { exact: true }).waitFor();
   await row(1).getByText("已关闭", { exact: true }).waitFor();

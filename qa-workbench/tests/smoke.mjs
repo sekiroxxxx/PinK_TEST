@@ -1,4 +1,4 @@
-import { resumeCollection } from "./automation-navigation.mjs";
+import { chooseChain, resumeCollection } from "./automation-navigation.mjs";
 import { _electron } from "playwright-core";
 import electron from "electron";
 import {
@@ -42,7 +42,7 @@ async function launch() {
   });
   const page = await app.firstWindow();
   page.on("pageerror", (e) => errors.push(String(e)));
-  await page.getByRole("heading", { name: "今天，从哪里开始？" }).waitFor();
+  await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
   return { app, page };
 }
 let app, page;
@@ -156,6 +156,7 @@ try {
   assert.equal(state.runs[0].issues[0].attachments.length, 1);
   assert.ok(state.runs[0].finishedAt);
   assert.equal(state.mounts[0].content.groups[0].units[0].steps.length, 1);
+  await page.locator('summary[aria-label="更多功能"]').click();
   await page.getByRole("button", { name: "备忘录", exact: true }).click();
   dialog = page.getByRole("dialog");
   await dialog
@@ -210,13 +211,11 @@ try {
     await readFile(restored.runs[0].issues[0].attachments[0].path, "utf8"),
     "isolated smoke evidence",
   );
-  await page.locator("button.brand").click();
   await page.getByRole("button", { name: /自动化测试/ }).click();
-  await page.locator('[data-chain="fixture:runtime"]').click();
+  await chooseChain(page, "fixture:runtime");
   await page.getByRole("button", { name: "预览执行计划", exact: true }).click();
   await page.getByText(/实际展开 待确认/).waitFor();
-  await page.getByRole("button", { name: "新建测试", exact: true }).click();
-  await page.locator('[data-chain="fixture:chain"]').click();
+  await chooseChain(page, "fixture:chain");
   await page
     .getByRole("checkbox", { name: "接口联调字段（模拟数据）", exact: true })
     .check();
@@ -263,14 +262,36 @@ try {
     "invalid optional backend settings",
   );
   ({ app, page } = await launch());
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (...args) {
+      if (sessionStorage.getItem("simulate-draft-read-error"))
+        throw new Error("测试注入：无法读取草稿");
+      return open.apply(this, args);
+    };
+  });
+  await page.evaluate(() =>
+    sessionStorage.setItem("simulate-draft-read-error", "1"),
+  );
+  await page.waitForFunction(() =>
+    window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+  );
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const retryDrafts = page.getByRole("button", { name: "重试读取草稿" });
+  await retryDrafts.waitFor();
   await page.getByRole("button", { name: /自动化测试/ }).click();
-  await page.getByRole("button", { name: "运行历史", exact: true }).click();
+  await page.getByRole("button", { name: "测试记录", exact: true }).click();
   await page
     .getByRole("button")
     .filter({ hasText: "我的接口联调链路" })
     .last()
     .click();
   await page.getByText("样例分项 · 失败", { exact: true }).waitFor();
+  await page.evaluate(() =>
+    sessionStorage.removeItem("simulate-draft-read-error"),
+  );
+  await retryDrafts.click();
+  await retryDrafts.waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({
@@ -287,6 +308,7 @@ try {
         "人工补查关联执行实例",
         "报告失败保留结果",
         "移除插件后回看",
+        "草稿读取失败仍可查看归档，重试恢复",
       ],
     }),
   );

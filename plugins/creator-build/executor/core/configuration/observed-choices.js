@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('util');
 
 // This function consumes the current host's choice identities. It does not
 // infer compatibility from labels or select a substitute for an explicit target.
-function assessObservedChoice({ choices, target, current }) {
+function validateObservedChoices(choices) {
     const invalid = () => { throw Object.assign(new Error('OBSERVED_CHOICES_INVALID'), { code: 'OBSERVED_CHOICES_INVALID' }); };
     if (!Array.isArray(choices)) invalid();
     for (let i = 0; i < choices.length; i++) {
@@ -15,9 +15,19 @@ function assessObservedChoice({ choices, target, current }) {
             || choice.enabled === true && choice.disabled === true
             || choices.slice(0, i).some(previous => isDeepStrictEqual(previous.value, choice.value))) invalid();
     }
-    const match = choices.find(choice => isDeepStrictEqual(choice.value, target));
-    if (!match || match.enabled === false || match.disabled === true) return { status: 'unavailable', reason: match ? 'TARGET_DISABLED' : 'TARGET_NOT_OFFERED' };
+    return choices;
+}
+
+const isAvailable = choice => choice.enabled !== false && choice.disabled !== true;
+
+function availableObservedChoices(choices) {
+    return validateObservedChoices(choices).filter(isAvailable);
+}
+
+function assessObservedChoice({ choices, target, current }) {
+    const match = validateObservedChoices(choices).find(choice => isDeepStrictEqual(choice.value, target));
+    if (!match || !isAvailable(match)) return { status: 'unavailable', reason: match ? 'TARGET_DISABLED' : 'TARGET_NOT_OFFERED' };
     return { status: 'available', alreadySelected: isDeepStrictEqual(current, target) };
 }
 
-module.exports = { assessObservedChoice };
+module.exports = { assessObservedChoice, availableObservedChoices };

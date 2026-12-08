@@ -166,6 +166,7 @@ const bridge: DesktopBridge = {
   previewTask: desktopOnly,
   prepareCases: desktopOnly,
   setupAction: desktopOnly,
+  inspectBuildApp: desktopOnly,
   taskAction: desktopOnly,
   startTask: desktopOnly,
   listTasks: async () => ({ tasks: [], errors: [] }),

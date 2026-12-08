@@ -1,14 +1,18 @@
 import { useEffect, useState } from "react";
-import type { AutomationTask, TaskRef } from "@qa/automation-contracts";
-export function useTasks() {
+import type { AutomationTask } from "@qa/automation-contracts";
+export function useTasks(visible = true) {
   const [tasks, setTasks] = useState<AutomationTask[]>([]),
-    [errors, setErrors] = useState<string[]>([]);
+    [errors, setErrors] = useState<string[]>([]),
+    [loading, setLoading] = useState(true);
   useEffect(() => {
+    if (!visible) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    async function read() {
+    async function read(source?: "archive") {
       try {
-        const result = await window.qa.listTasks();
+        const result = source
+          ? await window.qa.listTasks(source)
+          : await window.qa.listTasks();
         if (live) {
           setTasks(result.tasks);
           setErrors(result.errors);
@@ -16,13 +20,19 @@ export function useTasks() {
       } catch (e) {
         if (live) setErrors([e instanceof Error ? e.message : String(e)]);
       }
-      if (live) timer = setTimeout(read, 1500);
+      if (!live) return;
+      if (source === "archive") {
+        void read();
+      } else {
+        setLoading(false);
+        timer = setTimeout(read, 1500);
+      }
     }
-    void read();
+    void read("archive");
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, []);
-  return { tasks, errors };
+  }, [visible]);
+  return { tasks, errors, loading };
 }

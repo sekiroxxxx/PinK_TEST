@@ -17,6 +17,11 @@ const failures = new Map<
 const listeners = new Set<() => void>();
 let revision = 0;
 let initialization: Promise<void> | undefined;
+let loaded = false;
+let resolveDrafts: () => void;
+export const draftsReady = new Promise<void>((resolve) => {
+  resolveDrafts = resolve;
+});
 function changed() {
   revision++;
   listeners.forEach((listener) => listener());
@@ -44,9 +49,19 @@ export function initializeDraftStore() {
         cursor.continue();
       };
     },
-  ).then(() => {
-    changed();
-  });
+  )
+    .then(() => {
+      loaded = true;
+      resolveDrafts();
+      changed();
+    })
+    .catch((error: PersistenceError) => {
+      // A failed cursor may already have visited some rows. Never edit from a partial snapshot.
+      values.clear();
+      versions.clear();
+      initialization = undefined;
+      throw error;
+    });
   return initialization;
 }
 export function readStoredDraft(key: string) {
@@ -70,6 +85,7 @@ export function writeStoredDraft(
   value: unknown,
   critical = true,
 ): string {
+  if (!loaded) return "草稿尚未读取，当前操作未保存。";
   if (
     value == null &&
     !values.has(key) &&

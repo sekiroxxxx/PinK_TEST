@@ -1,0 +1,66 @@
+'use strict';
+
+const segment = /^[a-z\d_][a-z\d_-]*$/i;
+const safePath = path => typeof path === 'string'
+    && path.split('.').every(key => segment.test(key) && !['__proto__', 'constructor', 'prototype'].includes(key));
+const scalarTypes = { text: 'string', boolean: 'boolean', number: 'number' };
+
+function projectField(properties, path, field, id) {
+    const [key, ...rest] = path;
+    if (!Object.hasOwn(properties, key)) properties[key] = rest.length ? { type: 'object' } : {};
+    const property = properties[key];
+    if (rest.length) {
+        if (property.type === 'object') projectField(property.properties ||= {}, rest, field, id);
+        return;
+    }
+    if (id) property.builderControlId = 'field-' + id;
+    if (field.hidden !== undefined) property.hidden = field.hidden;
+    if (field.readonly || field.unsupported) property.builderReadonly = true;
+    if (field.required) property.builderRequired = true;
+    if (field.label) property.title = field.label;
+    if (field.kind === 'object' && field.properties) {
+        property.type = 'object';
+        property.properties ||= {};
+        for (const [child, model] of Object.entries(field.properties)) {
+            if (safePath(child) && !child.includes('.')) {
+                projectField(property.properties, [child], field.readonly || field.unsupported ? { ...model, readonly: true } : model,
+                    id && id + '-' + child);
+            }
+        }
+        return;
+    }
+    if (field.kind === 'select') {
+        const choices = field.choices || [];
+        const type = typeof choices[0]?.value;
+        if (!['string', 'number', 'boolean'].includes(type)
+            || choices.some(choice => typeof choice.value !== type || !choice.label)
+            || new Set(choices.map(choice => choice.value)).size !== choices.length
+            || new Set(choices.map(choice => choice.label)).size !== choices.length) return;
+        property.type = type;
+        property.enum = choices.map(choice => choice.value);
+        property.enumDescriptions = choices.map(choice => choice.label);
+        property.builderMenu = true;
+    } else if (Object.hasOwn(scalarTypes, field.kind)) {
+        property.type = field.kind === 'number' && property.type === 'integer' ? 'integer' : scalarTypes[field.kind];
+        if (field.minimum !== undefined) property.minimum = field.minimum;
+        if (field.maximum !== undefined) property.maximum = field.maximum;
+        delete property.enum;
+        delete property.enumDescriptions;
+    }
+}
+
+function projectBuilderForm(schema, fields) {
+    const plugins = schema.platformOptions?.plugins || [];
+    for (const field of fields) {
+        const binding = field.binding;
+        const localKey = binding ? binding.key : field.id;
+        if (!safePath(localKey)) continue;
+        const matches = binding ? plugins.filter(plugin => plugin.pluginId === binding.pluginId
+            && plugin.optionsKey === 'packages.' + binding.pluginId) : [];
+        const properties = binding ? matches.length === 1 && matches[0].properties : schema.common?.properties;
+        if (properties) projectField(properties, localKey.split('.'), field, field.id);
+    }
+    return schema;
+}
+
+module.exports = { projectBuilderForm };

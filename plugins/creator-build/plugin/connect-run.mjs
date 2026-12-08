@@ -28,6 +28,10 @@ export class ConnectionRun {
         this.checkpoint();
     }
 
+    event(event, label, fields = {}) {
+        this.row?.history.push({ at: new Date().toISOString(), event, label, ...fields });
+    }
+
     actions() {
         if (this.stopped || !this.row || this.pending) return [];
         let ids = [];
@@ -52,13 +56,13 @@ export class ConnectionRun {
         if (!this.actions().some(a => a.id === actionId && a.targetId === targetId))
             throw new Error('当前版本项已变化或动作不可用');
         this.requests.set(requestId, key);
-        this.row.history.push({ at: new Date().toISOString(), event: 'action-request', requestId, actionId, targetId });
+        this.event('action-request', 'QA 请求 · ' + titles[actionId], { requestId, actionId, targetId });
         this.pending = actionId;
         if (actionId === 'handoff') {
             this.row.handoffRequested = true;
             this.row.cleanupState = 'handoff-requested';
             this.publish('handoff-requested', '已请求 QA 接手，后续版本等待');
-        }
+        } else this.checkpoint();
         this.wake?.();
     }
 
@@ -66,6 +70,7 @@ export class ConnectionRun {
         if (this.phase === 'finished' || this.stopped) return;
         this.stopped = true;
         this.task.lifecycle = 'stopping';
+        this.event('stop-request', 'QA 请求停止后续派发');
         this.publish('stopping', '停止后续派发，等待当前窗口处置');
         this.wake?.();
     }
@@ -92,6 +97,7 @@ export class ConnectionRun {
     async processItem(item) {
         const row = this.row;
         this.phase = 'opening';
+        this.event('dispatch', '开始接入此版本项');
         this.publish('opening', '正在接入 ' + item.version);
         const session = await this.sessions.openVersionItem(item, this.task.id, snapshot => this.observe(row, snapshot));
         const status = session.status();
@@ -112,8 +118,15 @@ export class ConnectionRun {
                 if (this.stopped) next = 'handoff';
             }
             this.phase = 'handling';
-            if (next === 'handoff') row.handoffRequested = true;
             row.cleanupState = next + '-requested';
+            const handoffSource = this.stopped ? 'stop' : row.handoffRequested ? 'manual' : 'scheduled';
+            if (next === 'handoff') {
+                this.event('handoff-start', {
+                    stop: '停止后的窗口交接',
+                    manual: '按 QA 请求交接窗口',
+                    scheduled: '按预设交接窗口',
+                }[handoffSource], { source: handoffSource });
+            }
             this.publish('handling', '正在处置 ' + item.version);
             if (next === 'reconnect') {
                 await this.session.connect();
@@ -126,10 +139,12 @@ export class ConnectionRun {
             }
             row.cleanupState = row.state;
             if (next === 'close' || next === 'handoff') {
+                if (next === 'handoff') this.event('handoff-confirmed', '已交给 QA，交接时确认窗口仍在运行', { source: handoffSource });
                 if (next === 'handoff' && item.launchMode === 'dashboard') this.sessions.keepDashboard = true;
+                this.checkpoint();
                 this.session = undefined;
                 this.phase = 'settled';
-                return next === 'handoff';
+                return;
             }
             next = 'wait';
         }
@@ -142,8 +157,7 @@ export class ConnectionRun {
         for (const [index, item] of this.queue.entries()) {
             if (this.stopped || unknown) break;
             this.row = task.actualTarget.versionItems[index];
-            let pause;
-            try { pause = await this.processItem(item); }
+            try { await this.processItem(item); }
             catch (error) {
                 const session = this.session || error.session;
                 unknown = error.outcome === 'unknown' || Boolean(session && session.status().processState !== 'closed');
@@ -156,15 +170,16 @@ export class ConnectionRun {
                 }
                 this.row.state = unknown ? 'unknown' : 'blocked';
                 this.row.cleanupState = unknown ? 'unconfirmed' : 'not-needed';
+                this.event('item-error', unknown ? '此版本项现场待确认' : '此版本项受阻', { phase: task.phase.label, reason: error.message });
                 if (unknown) this.sessions.uncertain = error.message;
                 blocked = true;
-                pause = this.row.handoffRequested;
             }
             this.session = undefined;
             this.pending = undefined;
             task.counts.completed++;
             this.checkpoint();
-            if (pause && index + 1 < this.queue.length && !this.stopped && !unknown) {
+            // Only an explicit QA request requires confirmation before the next item.
+            if (this.row.handoffRequested && index + 1 < this.queue.length && !this.stopped && !unknown) {
                 this.phase = 'paused';
                 this.publish('paused', '后续版本等待明确继续');
                 await this.command();
@@ -172,10 +187,7 @@ export class ConnectionRun {
         }
         this.phase = 'finished';
         this.row = undefined;
-        for (const row of task.actualTarget.versionItems.filter(row => row.state === 'pending')) {
-            row.state = 'skipped';
-            row.reason = unknown ? '前一项现场待确认' : '本轮已停止';
-        }
+        this.skipPending(unknown ? '前一项现场待确认' : '本轮已停止');
         try {
             const dashboard = await this.sessions.finishDashboard(unknown);
             if (dashboard) task.actualTarget.dashboard = dashboard;
@@ -189,5 +201,32 @@ export class ConnectionRun {
         task.outcome = unknown ? 'unknown' : this.stopped ? 'stopped' : blocked ? 'blocked' : 'passed';
         task.finishedAt = new Date().toISOString();
         this.publish(task.outcome, { unknown: '现场待确认', stopped: '已停止队列', blocked: '接入存在受阻项', passed: '版本接入完成' }[task.outcome]);
+    }
+
+    skipPending(reason) {
+        for (const row of this.task.actualTarget.versionItems.filter(row => row.state === 'pending')) {
+            row.state = 'skipped';
+            row.reason = reason;
+        }
+    }
+
+    interrupt(error) {
+        const { task, row } = this;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.event('interrupted', '执行器异常中断', { phase: task.phase.label, reason });
+        if (row && !['closed', 'handed-off'].includes(row.state)) {
+            row.state = 'unknown';
+            row.cleanupState = 'unconfirmed';
+            row.reason = reason;
+        }
+        this.skipPending('执行器异常中断，后续项未派发');
+        this.phase = 'finished';
+        this.row = undefined;
+        this.sessions.uncertain = reason;
+        task.errors.push(reason);
+        task.lifecycle = 'unknown';
+        task.outcome = 'unknown';
+        task.finishedAt = new Date().toISOString();
+        this.publish('unknown', '执行器异常中断，现场待确认');
     }
 }

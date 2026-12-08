@@ -13,7 +13,6 @@ import { sequenceOf } from "./routes/RouteSequence";
 
 export function ManualEntry({
   state,
-  back,
   view,
   edit,
   start,
@@ -22,7 +21,6 @@ export function ManualEntry({
   continuation,
 }: {
   state: State;
-  back: () => void;
   view: (id: string, unit?: string) => void;
   edit: (id: string, unit?: string) => void;
   start: (mount: Mount, ids: string[]) => void;
@@ -41,9 +39,6 @@ export function ManualEntry({
   const hasDraft = readDraft("content:new") != null;
   return (
     <section className="entry-page">
-      <button className="text-button" onClick={back}>
-        ← 返回工作台
-      </button>
       <div className="page-heading">
         <div>
           <p className="eyebrow">自己测试</p>

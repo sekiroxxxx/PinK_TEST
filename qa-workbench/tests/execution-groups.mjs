@@ -1,4 +1,4 @@
-import { resumeCollection } from "./automation-navigation.mjs";
+import { chooseChain, resumeCollection } from "./automation-navigation.mjs";
 import assert from "node:assert/strict";
 import {
   copyFile,
@@ -47,7 +47,7 @@ try {
   const result = (name) => region(name + " · 组合结果");
   async function openEditor(chain) {
     await page.getByRole("button", { name: /自动化测试/ }).click();
-    await page.locator('[data-chain="' + pluginId + ":" + chain + '"]').click();
+    await chooseChain(page, pluginId + ":" + chain);
   }
   async function saved() {
     await button("保存个人集合").click();
@@ -213,6 +213,88 @@ try {
   await button("← 返回").click();
   await page.getByText("当前集合的记录", { exact: true }).waitFor();
   assert.equal(await page.locator("button.run-row").count(), 1);
+  // One saved collection can be prepared with temporary inputs while its editor has another draft.
+  await resumeCollection(page, snapshot.collection.id);
+  await button("2. 基线（1 项）").click();
+  await label("设计宽度").fill("961");
+  await button("切换集合").click();
+  await original.getByRole("button", { name: "用于测试", exact: true }).click();
+  const preparation = page.getByRole("dialog", { name: "准备本轮测试" });
+  await preparation.getByRole("button", { name: "预览执行计划" }).click();
+  await plan("基线").getByText("960", { exact: true }).waitFor();
+  await plan("基线").getByRole("button", { name: "调整此组" }).click();
+  await preparation.getByLabel("设计宽度", { exact: true }).fill("962");
+  await button("更改目标").click();
+  await preparation.getByLabel("测试工程", { exact: true }).fill("工程 B");
+  await button("选择范围").click();
+  await preparation.getByRole("checkbox", { name: /对照/ }).uncheck();
+  await button("预览执行计划").click();
+  await plan("基线").getByText("962", { exact: true }).waitFor();
+  assert.equal(await plan("对照").count(), 0);
+  await button("返回调整").click();
+  assert.equal(
+    await preparation.getByLabel("测试工程", { exact: true }).inputValue(),
+    "工程 B",
+  );
+  assert.equal(
+    await preparation.getByLabel("设计宽度", { exact: true }).inputValue(),
+    "962",
+  );
+  await button("预览执行计划").click();
+  await button("开始执行").click();
+  await result("基线").waitFor();
+  const temporary = await page.evaluate(async () => {
+    const { tasks } = await window.qa.listTasks();
+    const task = tasks.find((t) => t.requestedTarget.projectPath === "工程 B");
+    return { pluginId: task.pluginId, taskId: task.id };
+  });
+  await writeFile(
+    join(root, "data/plugins", pluginId, temporary.taskId + ".finish"),
+    "ok",
+  );
+  await result("基线")
+    .getByText("原生任务 native-" + base.groupId + " · success")
+    .waitFor();
+  const round = await page.evaluate(
+    async (ref) => (await window.qa.taskDetail(ref)).record,
+    temporary,
+  );
+  assert.equal(round.request.target.projectPath, "工程 B");
+  assert.deepEqual(
+    round.request.collection.groups.map((g) => g.groupId),
+    [base.groupId],
+  );
+  assert.equal(
+    round.request.collection.groups[0].members[0].instanceId,
+    base.members[0].instanceId,
+  );
+  assert.deepEqual(round.request.collection.groups[0].members[0].parameters, {
+    md5: false,
+    width: 962,
+  });
+  assert.deepEqual(
+    round.request.definitions,
+    snapshot.definitions.filter((d) => d.id === "web"),
+  );
+  assert.deepEqual(
+    await page.evaluate(
+      async (id) =>
+        (await window.qa.bootstrap()).state.automationCollections.find(
+          (s) => s.collection.id === id,
+        ),
+      snapshot.collection.id,
+    ),
+    snapshot,
+  );
+  await button("← 返回").click();
+  await original.getByRole("button", { name: "用于测试" }).click();
+  await button("预览执行计划").click();
+  await plan("基线").getByText("960", { exact: true }).waitFor();
+  await plan("对照").waitFor();
+  await button("返回调整").click();
+  await button("取消本轮").click();
+  await original.getByRole("button", { name: "继续编辑", exact: true }).click();
+  assert.equal(await label("设计宽度").inputValue(), "961");
   await page.reload();
   await openEditor("fixed");
   await button("新建执行组合").click();
@@ -273,6 +355,7 @@ try {
       root,
       checks: [
         "create/scope/copy/reorder/save/reopen",
+        "saved 960 / editor 961 / archived round 962, new target and entire-group scope",
         "unsaved width 961 and active baseline survive switching collections and preview return",
         "record detail returns to the same collection history",
         "explicit false and independent overrides",

@@ -30,7 +30,8 @@ export function ManualRun({
   report,
   saveRoute,
   viewSource,
-  goHome,
+  selectedId,
+  selectItem: setSelected,
   back,
   backLabel,
   newRound,
@@ -40,7 +41,8 @@ export function ManualRun({
   setReviewing,
 }: {
   run: Run;
-  goHome: () => void;
+  selectedId?: string;
+  selectItem: (id: string) => void;
   back?: () => void;
   backLabel?: string;
   newRound?: () => void;
@@ -58,13 +60,11 @@ export function ManualRun({
 }) {
   const [add, setAdd] = useState(false);
   const [showIssues, setShowIssues] = useState(false);
-  const [selected, setSelected] = useState(
-    () =>
-      run.items.find((i) => i.status === "unchecked")?.id ||
-      run.items[0]?.id ||
-      "",
-  );
-  const item = run.items.find((i) => i.id === selected) || run.items[0];
+  const item =
+    run.items.find((i) => i.id === selectedId) ??
+    run.items.find((i) => i.status === "unchecked") ??
+    run.items[0];
+  const selected = item?.id;
   const [issueFor, setIssueFor] = useState<string | null>(null);
   const [reviewFor, setReviewFor] = useState<string | null>(null);
   const [issueEdit, setIssueEdit] = useState<Issue | null>(null);
@@ -98,7 +98,7 @@ export function ManualRun({
   return (
     <section>
       <div className="run-navigation">
-        <button className="text-button" onClick={back || goHome}>
+        <button className="text-button" onClick={back}>
           ← {backLabel || "返回工作台"}
         </button>
         <span

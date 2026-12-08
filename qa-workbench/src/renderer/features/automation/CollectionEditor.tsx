@@ -35,6 +35,7 @@ import {
   type EditorDraft,
 } from "./collectionDrafts";
 import { CreatorBuildTarget } from "./CreatorBuildTarget";
+import { requestCollectionPreview } from "./previewCollection";
 
 export function CollectionEditor({
   plugin,
@@ -45,7 +46,6 @@ export function CollectionEditor({
   collectionId,
   openCollection,
   switchCollection,
-  onlyConnect,
   history,
 }: {
   plugin: PluginDescriptor;
@@ -55,7 +55,6 @@ export function CollectionEditor({
   collectionId: string;
   openCollection: (id: string) => void;
   switchCollection: () => void;
-  onlyConnect?: () => void;
   history: () => void;
   openTask: (r: TaskRef) => void;
 }) {
@@ -155,7 +154,9 @@ export function CollectionEditor({
   );
   const canEdit = !dynamic || availableCases.length > 0;
   const showTarget = !canEdit || editTarget || chain.selectionMode === "target";
-  const runtimeTarget = draft.draft.target;
+  const runtimeTarget = creator
+    ? { ...draft.draft.target, platformIds: [] }
+    : draft.draft.target;
   const launchLabel =
     chain.targetSchema.properties?.launchMode?.enumLabels?.[
       String(runtimeTarget.launchMode)
@@ -181,21 +182,12 @@ export function CollectionEditor({
     draft.setDraft((d) => ({ ...d, collection }));
   async function previewCollection(collection: Collection) {
     setPreview(undefined);
-    const members = collectionMembers(collection);
-    const value = await window.qa.previewTask(plugin.id, {
-      requestId: crypto.randomUUID(),
-      chainId: chain.id,
-      title: collection.title,
-      target: draft.draft.target,
+    const value = await requestCollectionPreview(
+      chain,
       collection,
-      ...(dynamic && {
-        definitions: availableCases.filter((c) =>
-          members.some(
-            (m) => m.caseId === c.id && m.caseRevision === c.revision,
-          ),
-        ),
-      }),
-    });
+      runtimeTarget,
+      availableCases,
+    );
     if (mounted.current) setPreview({ key, value, collection });
   }
   function returnToEditor(groupId?: string, instanceId?: string) {
@@ -262,7 +254,7 @@ export function CollectionEditor({
     try {
       result = await window.qa.prepareCases(plugin.id, {
         chainId: chain.id,
-        target: draft.draft.target,
+        target: runtimeTarget,
       });
     } catch (e) {
       if (mounted.current) setPreparation({ targetKey, error: message(e) });
@@ -329,11 +321,6 @@ export function CollectionEditor({
               : chain.description}
           </p>
         </div>
-        {!canEdit && onlyConnect && (
-          <button className="text-button" onClick={onlyConnect}>
-            仅接入与交接
-          </button>
-        )}
       </div>
       {current && error && (
         <p role="alert" className="error-text">

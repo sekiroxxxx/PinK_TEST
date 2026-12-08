@@ -1,11 +1,19 @@
-import { TaskContinuation } from "../features/automation/TaskContinuation";
-import { Home } from "./Home";
+import {
+  lastPositions,
+  moduleOf,
+  rememberChain,
+  storePositions,
+  type WorkPositions,
+  type WorkModule,
+} from "../features/workspace/navigationMemory";
+import { StudioIcon } from "../features/automation/StudioIcon";
+import { ManualTarget } from "./ManualTarget";
 import { RecordsPage } from "../features/records/RecordsPage";
 import {
   createManualRun,
   createAutomationFollowUp,
 } from "../../domain/manual/sessions";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import type {
   AutomationRecord,
   AutomationTask,
@@ -21,7 +29,6 @@ import type {
 } from "../../shared/model";
 import type { TestContent, Mount } from "../../shared/content";
 import { ProjectChooser } from "../features/targets/ProjectChooser";
-import { targetLabel, editorName } from "../features/targets/testTarget";
 import { ProjectDialog } from "../features/targets/ProjectDialog";
 import { SettingsDialog } from "../features/workspace/SettingsDialog";
 import { ManualRun } from "../features/manual/ManualRun";
@@ -76,9 +83,32 @@ function definitionItems(run: Run) {
   );
 }
 export function Workbench() {
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const [draftIssue, setDraftIssue] = useState("");
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [state, setState] = useState<State | null>(null);
-  const [page, setPage] = useState<Page>({ kind: "home" });
+  const bookmarks = useRef<WorkPositions | null>(null);
+  if (!bookmarks.current) bookmarks.current = lastPositions();
+  const positions = bookmarks.current;
+  const [page, setPage] = useState<Page>(() => positions[positions.active]);
+  const autoVisible = moduleOf(page) === "automatic";
+  const autoVisited = useRef(autoVisible);
+  if (autoVisible) autoVisited.current = true;
+  const visiblePage = useRef(page);
+  visiblePage.current = page;
+  const buildRoute =
+    page.kind === "automation-entry" &&
+    page.automation &&
+    "pluginId" in page.automation &&
+    ["creator-build", "pink-build"].includes(page.automation.pluginId ?? "");
+  useEffect(() => {
+    if (!import.meta.env.DEV || !buildRoute) return;
+    const previous = document.title;
+    document.title = "QA 工作台 · 自动化构建开发版";
+    return () => {
+      document.title = previous;
+    };
+  }, [buildRoute]);
   const [modal, setModal] = useState<
     | ""
     | "project"
@@ -109,8 +139,30 @@ export function Workbench() {
   function navigate(next: Page) {
     if (pageKey(page) !== pageKey(next))
       scrollPositions.current.set(pageKey(page), window.scrollY);
+    const module = moduleOf(next);
+    if (module) {
+      positions[module] = next;
+      positions.active = module;
+      if (next.kind === "automation-entry" && next.automation)
+        rememberChain(next.automation);
+      storePositions(positions);
+    }
     setPage(next);
     setFeedback({ text: "", error: false });
+  }
+  function switchModule(module: WorkModule) {
+    if (moduleOf(page) === module) {
+      if (module === "automatic" && page.kind === "automation-run")
+        navigate(
+          page.back.kind === "automation-entry"
+            ? page.back
+            : { kind: "automation-entry" },
+        );
+      if (module === "manual" && page.kind !== "manual-entry")
+        navigate({ kind: "manual-entry" });
+      return;
+    }
+    navigate(positions[module]);
   }
   useEffect(() => {
     window.document.documentElement.dataset.theme = theme;
@@ -145,13 +197,31 @@ export function Workbench() {
       setBusy(false);
     }
   }
+  async function readDrafts() {
+    try {
+      await initializeDraftStore();
+      setDraftIssue("");
+    } catch (e) {
+      setDraftIssue(e instanceof Error ? e.message : String(e));
+    }
+  }
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    void Promise.all([window.qa.bootstrap(), initializeDraftStore()])
-      .then(([value]) => {
+    void readDrafts();
+    void window.qa
+      .bootstrap()
+      .then((value) => {
         setBootstrap(value);
         setState(value.state);
+        const remembered = positions.manual;
+        if (
+          remembered.kind === "manual-run" &&
+          !value.state.runs.some((r) => r.id === remembered.id)
+        ) {
+          positions.manual = { kind: "manual-entry" };
+          if (positions.active === "manual") navigate(positions.manual);
+        }
       })
       .catch(fail);
   }, []);
@@ -217,6 +287,8 @@ export function Workbench() {
     });
   }
   function showRecords(sourceId = "", mode: RecordMode = "all") {
+    setModal("");
+    setPreparation(null);
     navigate({
       kind: "records",
       sourceId,
@@ -392,50 +464,30 @@ export function Workbench() {
   const recordsSource = page.kind === "records" ? page.sourceId : "";
   const recordMode = page.kind === "records" ? page.mode : "all";
   const recordSource = state.mounts.find((item) => item.id === recordsSource);
-  const showManual = recordMode !== "automation" && !recordsSource;
-  const showAuto = recordMode !== "manual";
   const recordTitle = recordsSource
     ? (recordSource?.name || "来源已移除") + " · 运行记录"
     : "测试记录";
-  const backPage: Page = "back" in page ? page.back : { kind: "home" };
-  return (
+  const backPage: Page = "back" in page ? page.back : { kind: "manual-entry" };
+  const autoPage = positions.automatic;
+  function navigateAuto(next: Page) {
+    if (moduleOf(visiblePage.current) === "automatic") navigate(next);
+    else {
+      positions.automatic = next;
+      if (next.kind === "automation-entry" && next.automation)
+        rememberChain(next.automation);
+      storePositions(positions);
+    }
+  }
+  const content = (
     <Feedback.Provider value={feedback}>
-      <fieldset
-        className="application"
-        disabled={busy}
-        aria-busy={busy}
-        onClick={(event) => {
-          (event.target as HTMLElement)
-            .closest("button")
-            ?.closest("details.more-menu")
-            ?.removeAttribute("open");
-        }}
+      <Suspense
+        fallback={
+          <p role="status">
+            {draftIssue ? "读取草稿后可以继续编辑。" : "正在读取草稿…"}
+          </p>
+        }
       >
-        <header className="app-header">
-          <button className="brand" onClick={() => navigate({ kind: "home" })}>
-            <span className="brand-mark">✓</span> QA 工作台
-          </button>
-          <div className="header-tools">
-            <button onClick={() => showRecords()}>测试记录</button>
-            <button onClick={() => setModal("memo")}>备忘录</button>
-            <details className="more-menu">
-              <summary aria-label="更多功能">•••</summary>
-              <div>
-                <button onClick={() => setModal("settings")}>设置</button>
-                <button onClick={() => setModal("backup")}>备份与恢复</button>
-                <button
-                  onClick={() => setTheme(theme === "light" ? "dark" : "light")}
-                >
-                  切换深浅主题
-                </button>
-              </div>
-            </details>
-          </div>
-        </header>
-        <main
-          className={page.kind === "home" ? "main home-main" : "main"}
-          data-page={page.kind}
-        >
+        <main className="main" data-page={page.kind}>
           {feedback.text && (
             <div
               role={feedback.error ? "alert" : "status"}
@@ -466,43 +518,27 @@ export function Workbench() {
               </button>
             </div>
           )}
-          {page.kind === "home" && (
-            <Home
-              state={state}
-              manual={() => navigate({ kind: "manual-entry" })}
-              automation={() => navigate({ kind: "automation-entry" })}
-              selectTarget={() => setModal("project")}
-              selectEnvironment={(environment) =>
-                void commit({
-                  ...state,
-                  selectedProjectId: environment.projectId,
-                  selectedEnvironmentId: environment.id,
-                })
-              }
-              launch={(environment) => void launchSelected(environment)}
-              continuation={
-                <>
-                  {continueTests()}
-                  <TaskContinuation
-                    open={(ref) =>
-                      navigate({
-                        kind: "automation-run",
-                        id: ref.taskId,
-                        pluginId: ref.pluginId,
-                        back: page,
-                      })
-                    }
-                  />
-                </>
-              }
-            />
-          )}
           {page.kind === "manual-entry" && (
             <>
               <ManualEntry
-                continuation={continueTests("manual")}
+                continuation={
+                  <>
+                    {continueTests("manual")}
+                    <ManualTarget
+                      state={state}
+                      selectTarget={() => setModal("project")}
+                      selectEnvironment={(environment) =>
+                        void commit({
+                          ...state,
+                          selectedProjectId: environment.projectId,
+                          selectedEnvironmentId: environment.id,
+                        })
+                      }
+                      launch={(environment) => void launchSelected(environment)}
+                    />
+                  </>
+                }
                 state={state}
-                back={() => navigate({ kind: "home" })}
                 view={(id, unit) => viewCases("manual", id, unit)}
                 edit={(id, unit) => editCases("manual", id, unit)}
                 start={(mount, ids) => prepare(mount, ids)}
@@ -511,39 +547,54 @@ export function Workbench() {
               />
             </>
           )}
-          {(page.kind === "automation-entry" ||
-            page.kind === "automation-run") && (
-            <AutomationWorkspace
-              location={
-                page.kind === "automation-entry" ? page.automation : undefined
-              }
-              navigate={(automation) =>
-                navigate({ kind: "automation-entry", automation })
-              }
-              back={() =>
-                navigate(
-                  page.kind === "automation-run" ? page.back : { kind: "home" },
-                )
-              }
-              reference={
-                page.kind === "automation-run"
-                  ? { pluginId: page.pluginId, taskId: page.id }
-                  : undefined
-              }
-              saved={state.automationCollections}
-              save={(automationCollections) =>
-                commit({ ...state, automationCollections })
-              }
-              openTask={(ref) =>
-                navigate({
-                  kind: "automation-run",
-                  id: ref.taskId,
-                  pluginId: ref.pluginId,
-                  back: page,
-                })
-              }
-              follow={(record, item) => void followRecord(record, item)}
-            />
+          {autoVisited.current && (
+            <div hidden={!autoVisible} className="automation-page-slot">
+              <Suspense
+                fallback={
+                  <p role="status">
+                    {draftIssue ? "读取草稿后可以继续编辑。" : "正在读取草稿…"}
+                  </p>
+                }
+              >
+                <AutomationWorkspace
+                  visible={autoVisible}
+                  key={catalogRevision}
+                  location={
+                    autoPage.kind === "automation-entry"
+                      ? autoPage.automation
+                      : undefined
+                  }
+                  navigate={(automation) =>
+                    navigateAuto({ kind: "automation-entry", automation })
+                  }
+                  back={() =>
+                    navigate(
+                      autoPage.kind === "automation-run"
+                        ? autoPage.back
+                        : { kind: "automation-entry" },
+                    )
+                  }
+                  reference={
+                    autoPage.kind === "automation-run"
+                      ? { pluginId: autoPage.pluginId, taskId: autoPage.id }
+                      : undefined
+                  }
+                  saved={state.automationCollections}
+                  save={(automationCollections) =>
+                    commit({ ...state, automationCollections })
+                  }
+                  openTask={(ref) =>
+                    navigateAuto({
+                      kind: "automation-run",
+                      id: ref.taskId,
+                      pluginId: ref.pluginId,
+                      back: autoPage,
+                    })
+                  }
+                  follow={(record, item) => void followRecord(record, item)}
+                />
+              </Suspense>
+            </div>
           )}
           {location?.mode === "manual" && (
             <ChainWorkspace
@@ -601,7 +652,10 @@ export function Workbench() {
                 if (page.kind === "manual-run")
                   navigate({ ...page, reviewing });
               }}
-              goHome={() => navigate({ kind: "home" })}
+              selectedId={page.kind === "manual-run" ? page.itemId : undefined}
+              selectItem={(itemId) => {
+                if (page.kind === "manual-run") navigate({ ...page, itemId });
+              }}
               back={() => navigate(backPage)}
               backLabel={returnLabel(backPage)}
               finished={() => {
@@ -721,7 +775,8 @@ export function Workbench() {
           <SettingsDialog
             close={() => setModal("")}
             backup={() => setModal("backup")}
-            saved={(settings) => {
+            saved={() => {
+              setCatalogRevision((n) => n + 1);
               setModal("");
               notify("设置已保存，仅对新计划生效");
             }}
@@ -764,7 +819,8 @@ export function Workbench() {
                     (next) => {
                       if (next) {
                         setState(next);
-                        navigate({ kind: "home" });
+                        setCatalogRevision((n) => n + 1);
+                        navigate({ kind: "manual-entry" });
                         setPreparation(null);
                         setModal("");
                         notify("记录已恢复，请核对本机目标路径");
@@ -778,7 +834,78 @@ export function Workbench() {
             </footer>
           </Dialog>
         )}
-      </fieldset>
+      </Suspense>
     </Feedback.Provider>
+  );
+  return (
+    <fieldset
+      className="application"
+      disabled={busy}
+      aria-busy={busy}
+      onClick={(event) => {
+        (event.target as HTMLElement)
+          .closest("button")
+          ?.closest("details.more-menu")
+          ?.removeAttribute("open");
+      }}
+    >
+      <nav className="workbench-dock" aria-label="工作台导航">
+        <span className="dock-mark" title="QA 工作台" aria-label="QA 工作台">
+          ✓
+        </span>
+        <button
+          aria-current={moduleOf(page) === "manual" ? "page" : undefined}
+          onClick={() => switchModule("manual")}
+        >
+          <StudioIcon name="manual" />
+          自己测试
+        </button>
+        <button
+          aria-current={moduleOf(page) === "automatic" ? "page" : undefined}
+          onClick={() => switchModule("automatic")}
+        >
+          <StudioIcon name="library" />
+          自动化测试
+        </button>
+        <div className="dock-spacer" />
+        <button
+          aria-label="测试记录"
+          aria-current={page.kind === "records" ? "page" : undefined}
+          onClick={() => {
+            if (page.kind !== "records")
+              showRecords(
+                "",
+                positions.active === "manual" ? "manual" : "automation",
+              );
+          }}
+        >
+          <StudioIcon name="history" />
+          记录
+        </button>
+        <details className="more-menu dock-menu">
+          <summary aria-label="更多功能">
+            <StudioIcon name="more" />
+            更多
+          </summary>
+          <div>
+            <button onClick={() => setModal("memo")}>备忘录</button>
+            <button onClick={() => setModal("settings")}>设置</button>
+            <button onClick={() => setModal("backup")}>备份与恢复</button>
+            <button
+              onClick={() => setTheme(theme === "light" ? "dark" : "light")}
+            >
+              切换深浅主题
+            </button>
+          </div>
+        </details>
+      </nav>
+      {draftIssue && (
+        <div className="notice" role="alert">
+          {draftIssue}{" "}
+          <button onClick={() => void readDrafts()}>重试读取草稿</button>
+        </div>
+      )}
+      {content}
+    </fieldset>
   );
 }

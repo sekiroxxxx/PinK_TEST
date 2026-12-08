@@ -31,7 +31,7 @@ const fixed = {
 };
 const fixedCases = [fixed, { ...fixed, id: "shortcuts", title: "快捷键检查" }];
 const pluginId = "group-fixture";
-const descriptor = {
+const baseDescriptor = {
   kind: "qa-automation-plugin",
   protocolVersion: 1,
   id: pluginId,
@@ -47,16 +47,21 @@ const descriptor = {
     supportsPrepareCases: id === "build",
     targetSchema: {
       type: "object",
-      properties: {},
+      properties: { projectPath: { type: "string", title: "测试工程" } },
+      required: ["projectPath"],
       additionalProperties: false,
     },
-    targetDefaults: {},
+    targetDefaults: { projectPath: "工程 A" },
     cases: id === "build" ? [] : fixedCases,
     presets: [],
   })),
 };
 
-export async function createPlugin(context) {
+export async function createPlugin(context, identity = pluginId) {
+  const descriptor = { ...baseDescriptor, id: identity };
+  return groupPlugin(context, identity, descriptor);
+}
+async function groupPlugin(context, pluginId, descriptor) {
   await mkdir(context.dataDirectory, { recursive: true });
   const plans = new Map(),
     tasks = new Map();

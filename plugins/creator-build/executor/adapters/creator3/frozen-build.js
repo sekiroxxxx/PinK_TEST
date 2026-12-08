@@ -4,6 +4,7 @@ const path = require('path');
 const { isDeepStrictEqual } = require('util');
 const { outputDirectory, persistedTasks, readPackageSnapshot, failureMessage } = require('./task-evidence');
 const { readFieldValue } = require('../../core/configuration/case-fields');
+const { readLegacyOpenPaasTimeout } = require('../../core/configuration/openpaas-form');
 const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { runtimePlatformId, matchesBuildPlatform, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
@@ -75,7 +76,11 @@ function createBuildSession(projectPath, builder) {
                     const [, plugin, ...fields] = key.split('.');
                     if (!packages.has(plugin)) packages.set(plugin, readPackageSnapshot(projectPath, native.id, plugin)?.value);
                     const snapshot = packages.get(plugin);
-                    if (snapshot !== undefined) value = readFieldValue(snapshot, fields.join('.'));
+                    if (snapshot !== undefined) {
+                        const field = fields.join('.');
+                        value = readFieldValue(snapshot, field);
+                        if (value === undefined && plugin === 'openpaas') value = readLegacyOpenPaasTimeout(snapshot, field);
+                    }
                     if (!terminal && value === undefined) { pending = true; return [key, value]; }
                 }
                 if (!isDeepStrictEqual(value, expected)) mismatch = true;

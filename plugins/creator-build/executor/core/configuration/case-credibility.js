@@ -1,7 +1,7 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('util');
-const { assessObservedChoice } = require('./observed-choices');
+const { assessObservedChoice, availableObservedChoices } = require('./observed-choices');
 const { lockedRemoteValue, supportsBundleLink } = require('./main-bundle-configuration');
 const { caseTemplate } = require('./case-templates');
 
@@ -56,9 +56,15 @@ function fieldResult(observation, template, purpose, { explicit, target, require
         ...(control.group ? { group: control.group } : {}) };
     const verified = { ...result, status: 'verified', binding, before };
     if (template.control === 'game') {
-        const allowedValues = control.choices.map(choice => choice.value);
-        if (explicit && !allowedValues.includes(target)) return blocked('OPENPAAS_GAME_UNAVAILABLE');
-        return { ...verified, allowedValues };
+        try {
+            const allowedValues = availableObservedChoices(control.choices).map(choice => choice.value);
+            if (explicit && !allowedValues.includes(target)) return blocked('OPENPAAS_GAME_UNAVAILABLE');
+            if (!allowedValues.length) return unavailable('OPENPAAS_GAMES_UNAVAILABLE');
+            return { ...verified, allowedValues };
+        } catch (error) {
+            if (error.code !== 'OBSERVED_CHOICES_INVALID') throw error;
+            return blocked(error.code);
+        }
     }
     if (template.control === 'number') {
         const constraints = { minimum: field.minimum, maximum: field.maximum, exclusiveMinimum: field.exclusiveMinimum,
@@ -91,7 +97,7 @@ function fieldResult(observation, template, purpose, { explicit, target, require
     try {
         const required = requiredChoices.filter(value => !field.values.includes(value) || assess(value).status !== 'available');
         if (required.length) return blocked('REQUIRED_CHOICES_UNAVAILABLE', { missingValues: required });
-        if (!field.values.includes(before) || assess(before).status !== 'available') {
+        if (!field.values.includes(before) || !template.androidApiLevel && assess(before).status !== 'available') {
             return unavailable('CURRENT_CHOICE_UNVERIFIED');
         }
         if (explicit) {

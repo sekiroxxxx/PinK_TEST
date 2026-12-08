@@ -25,6 +25,7 @@ export interface DesktopBridge {
   bootstrap(): Promise<Bootstrap>;
   saveState(state: State, expectedRevision: number): Promise<State>;
   pickPath(kind: "file" | "directory" | "editor"): Promise<string | null>;
+  inspectBuildApp(path: string): Promise<{ exists: boolean; version?: string }>;
   pickProject(): Promise<ProjectSelection | null>;
   launchTarget(request: LaunchRequest): Promise<LaunchResult>;
   plugins(): Promise<PluginCatalog>;
@@ -39,7 +40,9 @@ export interface DesktopBridge {
   ): Promise<PrepareCasesResult>;
   previewTask(pluginId: string, request: TaskRequest): Promise<TaskPreview>;
   startTask(pluginId: string, previewId: string): Promise<AutomationTask>;
-  listTasks(): Promise<{ tasks: AutomationTask[]; errors: string[] }>;
+  listTasks(
+    source?: "archive",
+  ): Promise<{ tasks: AutomationTask[]; errors: string[] }>;
   taskDetail(ref: TaskRef): Promise<TaskDetail>;
   stopTask(ref: TaskRef): Promise<void>;
   importRecord(record: AutomationRecord): Promise<void>;

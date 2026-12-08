@@ -12,3 +12,7 @@ createRoot(document.getElementById("root")!).render(
     <App />
   </React.StrictMode>,
 );
+
+import "./features/workspace/shell.css";
+
+import "./features/automation/buildEditor.css";

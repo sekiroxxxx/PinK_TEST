@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPlugin } from '../plugin/index.mjs';
 
-async function fixture(t, { fail, hold = false, cleanup = 'wait' } = {}) {
+async function fixture(t, { fail, hold = false, holdHandoff = false, cleanup = 'wait' } = {}) {
     const dir = await mkdtemp(join(tmpdir(), 'creator-queue-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const items = [], calls = [];
@@ -17,6 +17,7 @@ async function fixture(t, { fail, hold = false, cleanup = 'wait' } = {}) {
             ...(i ? {} : { dashboardPath: dir }), cleanup: i ? 'close' : cleanup });
     }
     const gate = Promise.withResolvers(), starting = Promise.withResolvers();
+    const handoffGate = Promise.withResolvers(), handingOff = Promise.withResolvers();
     const sessions = {
         async openVersionItem(item, taskId, emit) {
             const id = item.versionItemId;
@@ -30,10 +31,20 @@ async function fixture(t, { fail, hold = false, cleanup = 'wait' } = {}) {
                 if (fail === 'launch') throw Object.assign(new Error('启动归属不明'), { outcome: 'unknown' });
             }
             set('connected');
-            return { status: () => ({ ...data }), disconnect: async () => set('disconnected'), connect: async () => set('connected'),
+            let brokenStatus = false;
+            return { status: () => {
+                if (brokenStatus) throw new Error('会话回报中断');
+                return { ...data };
+            }, disconnect: async () => set('disconnected'), connect: async () => set('connected'),
                 close: async () => { data.processState = 'closed'; return set('closed'); },
                 handoff: async () => {
+                    handingOff.resolve();
+                    if (holdHandoff) await handoffGate.promise;
                     if (fail === 'handoff') throw Object.assign(new Error('交接待确认'), { outcome: 'unknown' });
+                    if (fail === 'unexpected') {
+                        brokenStatus = true;
+                        throw new Error('交接失败');
+                    }
                     return set('handed-off');
                 } };
         },
@@ -51,8 +62,47 @@ async function fixture(t, { fail, hold = false, cleanup = 'wait' } = {}) {
         assert.fail('queue state not reached: '+JSON.stringify(await detail()));
     }
     const act = (actionId,targetId,requestId = actionId + targetId) => plugin.taskAction(task.id,{requestId,actionId,targetId});
-    return { context,plugin,sessions,task,request,gate,starting,detail,until,act,calls };
+    return { context,plugin,sessions,task,request,gate,starting,handingOff,handoffGate,detail,until,act,calls };
 }
+
+test('preset handoff keeps A open and automatically starts B after confirmation', async t => {
+    const f = await fixture(t, { cleanup: 'handoff', holdHandoff: true });
+    await f.handingOff.promise;
+    try {
+        const pending = await f.detail();
+        assert.equal(pending.task.actualTarget.versionItems[0].cleanupState, 'handoff-requested');
+        assert.equal(pending.task.actualTarget.versionItems[1].state, 'pending');
+        assert.deepEqual(pending.actions, []);
+        assert.ok(!f.calls.includes('B:starting'));
+    } finally {
+        f.handoffGate.resolve();
+    }
+    const { task, record } = await f.until(d => d.record);
+    assert.equal(task.outcome, 'passed');
+    assert.equal(task.actualTarget.versionItems[0].cleanupState, 'handed-off');
+    assert.equal(task.actualTarget.versionItems[1].cleanupState, 'closed');
+    assert.ok(task.actualTarget.versionItems[0].history.some(e => e.event === 'handoff-confirmed' && e.source === 'scheduled'));
+    assert.equal(record.preview.plannedSubmissions, 0);
+    assert.deepEqual(f.calls, ['A:starting', 'A:connected', 'A:handed-off', 'B:starting', 'B:connected', 'B:closed']);
+    await f.plugin.shutdown();
+});
+
+test('active takeover overrides A preset and waits for explicit continue', async t => {
+    const f = await fixture(t, { cleanup: 'handoff', hold: true });
+    await f.starting.promise;
+    await f.act('handoff', 'A');
+    f.gate.resolve();
+    const paused = await f.until(d => d.actions?.some(a => a.id === 'continue'));
+    assert.equal(paused.task.actualTarget.versionItems[0].cleanupState, 'handed-off');
+    assert.ok(paused.task.actualTarget.versionItems[0].history.some(e => e.event === 'handoff-confirmed' && e.source === 'manual'));
+    assert.equal(paused.task.actualTarget.versionItems[1].state, 'pending');
+    assert.ok(!f.calls.includes('B:starting'));
+    await f.act('continue', 'A');
+    const { task } = await f.until(d => d.record);
+    assert.equal(task.outcome, 'passed');
+    assert.ok(f.calls.includes('B:starting'));
+    await f.plugin.shutdown();
+});
 
 test('takeover during A startup pauses B until an item-bound, single-use continue; archived controls expire', async t => {
     const f=await fixture(t,{hold:true,cleanup:'close'});
@@ -105,7 +155,68 @@ for(const fail of ['launch','handoff']) test('uncertain '+fail+' keeps later ver
     const f=await fixture(t,{fail,cleanup:'handoff'});
     const done=await f.until(d=>d.record);
     assert.equal(done.task.lifecycle,'unknown');assert.equal(done.task.actualTarget.versionItems[1].state,'skipped');
+    assert.equal(done.actions, undefined);
+    assert.ok(done.task.actualTarget.versionItems[0].history.some(e => e.event === 'item-error' && e.reason));
     assert.ok(!f.calls.includes('B:starting'));assert.ok(!f.calls.includes('A:closed'));await f.plugin.shutdown();
+});
+
+test('an unfinished handoff is readable after losing the live runner', async t => {
+    const f = await fixture(t, { cleanup: 'handoff', holdHandoff: true });
+    await f.handingOff.promise;
+    const fresh = createPlugin(f.context);
+    try {
+        let saved;
+        for (let attempt = 0; attempt < 100; attempt++) {
+            saved = await fresh.detail(f.task.id);
+            if (saved.task.actualTarget.versionItems[0].history.some(e => e.event === 'handoff-start')) break;
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        const [a, b] = saved.task.actualTarget.versionItems;
+        assert.equal(saved.task.lifecycle, 'unknown');
+        assert.equal(saved.record, undefined);
+        assert.equal(saved.actions, undefined);
+        assert.equal(saved.task.actualTarget.queueCheckpoint.phase.id, 'handling');
+        assert.equal(saved.task.actualTarget.queueCheckpoint.versionItemId, 'A');
+        assert.equal(a.cleanupState, 'handoff-requested');
+        assert.equal(b.state, 'pending');
+        assert.ok(!a.history.some(e => e.event === 'handoff-confirmed'));
+    } finally {
+        await f.plugin.stop(f.task.id);
+        f.handoffGate.resolve();
+        await f.plugin.shutdown();
+        await fresh.shutdown();
+    }
+});
+
+test('unexpected session failure is archived with interruption and undispatched items', async t => {
+    const f = await fixture(t, { cleanup: 'handoff', fail: 'unexpected' });
+    const { task, record } = await f.until(d => d.record);
+    const [a, b] = task.actualTarget.versionItems;
+    assert.equal(task.lifecycle, 'unknown');
+    assert.match(task.phase.label, /异常中断/);
+    assert.equal(a.cleanupState, 'unconfirmed');
+    assert.ok(a.history.some(e => e.event === 'interrupted' && e.reason === '会话回报中断'));
+    assert.equal(b.state, 'skipped');
+    assert.ok(!f.calls.includes('B:starting'));
+    assert.equal(record.preview.plannedSubmissions, 0);
+    await f.plugin.shutdown();
+});
+
+test('queue report write failure leaves a final checkpoint with the actual handoff result', async t => {
+    const f = await fixture(t, { cleanup: 'handoff', holdHandoff: true });
+    await f.handingOff.promise;
+    const directory = join(f.context.outputDirectory, f.task.id);
+    try {
+        await mkdir(join(directory, 'record.json'));
+    } finally {
+        f.handoffGate.resolve();
+    }
+    await f.until(d => d.task.errors.some(e => e.includes('队列归档写入失败')));
+    await f.plugin.shutdown();
+    const task = JSON.parse(await readFile(join(directory, 'task.json'), 'utf8'));
+    assert.equal(task.lifecycle, 'finished');
+    assert.equal(task.actualTarget.versionItems[0].cleanupState, 'handed-off');
+    assert.ok(task.errors.some(e => e.includes('队列归档写入失败')));
 });
 
 test('stop requested during launch settles that window and never starts the next version', async t => {

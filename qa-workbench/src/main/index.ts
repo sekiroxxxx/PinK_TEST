@@ -9,6 +9,8 @@ import {
   extname,
 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -129,6 +131,32 @@ async function boot() {
       ).filePaths[0] || null,
   );
   invoke("launchTarget", (value) => launchTarget(value));
+  invoke("inspectBuildApp", async (value) => {
+    const path = z.string().min(1).parse(value);
+    if (!isAbsolute(path)) return { exists: false };
+    const entry = await stat(path).catch(() => undefined);
+    if (!entry) return { exists: false };
+    if (
+      process.platform === "darwin" &&
+      entry.isDirectory() &&
+      extname(path).toLowerCase() === ".app"
+    ) {
+      const result = await promisify(execFile)(
+        "/usr/bin/plutil",
+        [
+          "-extract",
+          "CFBundleShortVersionString",
+          "raw",
+          "-o",
+          "-",
+          join(path, "Contents", "Info.plist"),
+        ],
+        { timeout: 3000 },
+      ).catch(() => undefined);
+      return { exists: true, version: result?.stdout.trim() || undefined };
+    }
+    return { exists: entry.isFile() };
+  });
   invoke("plugins", async () => {
     const catalog = host.catalog();
     return {
@@ -151,8 +179,10 @@ async function boot() {
   invoke("startTask", (plugin, preview) =>
     host.start(id.parse(plugin), id.parse(preview)),
   );
-  invoke("listTasks", async () => {
-    const result = await host.list();
+  invoke("listTasks", async (source) => {
+    const result = await host.list(
+      z.literal("archive").optional().parse(source),
+    );
     return {
       ...result,
       errors: [...result.errors, ...(settingsError ? [settingsError] : [])],

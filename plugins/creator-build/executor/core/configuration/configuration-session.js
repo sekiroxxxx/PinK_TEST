@@ -2,50 +2,22 @@
 
 const { UiError } = require('../execution/case-errors');
 const { choiceValue, choiceLabel } = require('./choice-binding');
+const { withChoiceMenu } = require('./choice-menu');
 const { selectedGame, applyOpenPaasGame } = require('./openpaas-game');
 
 // Metadata supplies value identities; the opened control supplies availability.
 // The caller limits observation to supported fields.
 async function readRenderedChoices(control, frame, metadata, key) {
-    if (await control.count() !== 1 || !await control.isVisible()) {
-        throw new UiError('UI_CHOICES_UNAVAILABLE', 'Missing unique visible choice control: ' + key);
-    }
-    // A popup can repeat the trigger's accessible label. Bind the trigger before opening it.
-    const id = await control.getAttribute('id');
-    control = id ? frame.locator('[id=' + JSON.stringify(id) + ']')
-        : control.and(frame.locator('button,[role="combobox"]'));
-    if (await control.count() !== 1 || await control.getAttribute('role') === 'listbox') {
-        throw new UiError('UI_CHOICE_CONTROL_UNBOUND', 'Choice trigger has no unique identity: ' + key);
-    }
-    if (!await control.isEnabled()) throw new UiError('UI_CONTROL_NOT_EDITABLE', 'Choice control is not editable: ' + key);
     const declaredActions = metadata.actions === undefined ? [] : metadata.actions;
     if (!Array.isArray(declaredActions) || declaredActions.some(action => !action || typeof action.id !== 'string' || !action.id
         || typeof action.label !== 'string' || !action.label || action.enabled !== undefined && typeof action.enabled !== 'boolean')
         || new Set(declaredActions.map(action => action.id)).size !== declaredActions.length) {
         throw new UiError('UI_CHOICE_ACTIONS_INVALID', 'Choice action metadata is invalid: ' + key);
     }
-    const selectedText = (await control.innerText()).trim();
-    const selectedValue = choiceValue(metadata, selectedText, key);
-    if (declaredActions.some(action => action.label === selectedText)) throw new UiError('UI_CHOICE_AMBIGUOUS', 'Selected value conflicts with a declared action: ' + key);
-    let opened = false, listbox, failure, observation;
-    try {
-        if (await control.getAttribute('aria-expanded') === 'true') {
-            throw new UiError('UI_CHOICE_MENU_ALREADY_OPEN', 'Choice menu was already open: ' + key);
-        }
-        await control.click(); opened = true;
-        const ids = (await control.getAttribute('aria-controls') || '').trim().split(/\s+/).filter(Boolean);
-        if (ids.length !== 1) throw new UiError('UI_CHOICE_MENU_UNBOUND', 'Choice menu has no unique control association: ' + key);
-        listbox = frame.locator('[id=' + JSON.stringify(ids[0]) + ']');
-        if (await listbox.count() !== 1 || await listbox.getAttribute('role') !== 'listbox') {
-            throw new UiError('UI_CHOICE_MENU_UNBOUND', 'Associated choice list is unavailable: ' + key);
-        }
-        await listbox.waitFor({ state: 'visible' });
-        const visible = await listbox.getByRole('option', { includeHidden: true }).evaluateAll(nodes => nodes.filter(node => {
-            const style = getComputedStyle(node);
-            return node.getClientRects().length && style.display !== 'none' && style.visibility !== 'hidden'
-                && !node.closest('[hidden],[aria-hidden="true"]');
-        }).map(node => ({ label: (node.innerText || '').trim(), enabled: !node.matches(':disabled')
-            && node.getAttribute('aria-disabled') !== 'true' && !node.hasAttribute('data-disabled') })));
+    return withChoiceMenu(control, frame, key, ({ selected, options: visible }) => {
+        const selectedValue = choiceValue(metadata, selected, key);
+        if (declaredActions.some(action => action.label === selected))
+            throw new UiError('UI_CHOICE_AMBIGUOUS', 'Selected value conflicts with a declared action: ' + key);
         const options = [], actions = [];
         for (const option of visible) {
             const matches = declaredActions.filter(action => action.label === option.label);
@@ -64,38 +36,10 @@ async function readRenderedChoices(control, frame, metadata, key) {
             throw new UiError('UI_CHOICES_AMBIGUOUS', 'Rendered choices are empty or duplicate: ' + key);
         }
         if (new Set(actions.map(action => action.id)).size !== actions.length) throw new UiError('UI_CHOICES_AMBIGUOUS', 'Rendered actions are duplicate: ' + key);
-        observation = { source: 'rendered-options', selectedValue, options, actions };
-        return observation;
-    } catch (error) {
-        failure = error instanceof UiError ? error
-            : new UiError('UI_CHOICE_OBSERVATION_FAILED', 'Could not inspect the rendered choices: ' + key);
-        throw failure;
-    } finally {
-        if (opened) {
-            try {
-                if (listbox) {
-                    // A tooltip may consume Escape before the menu receives it.
-                    if (await listbox.isVisible()) await control.click();
-                    await listbox.waitFor({ state: 'hidden' });
-                } else await control.press('Escape');
-                if (await control.getAttribute('aria-expanded') === 'true') throw new Error('Choice menu remains open');
-                if (choiceValue(metadata, (await control.innerText()).trim(), key) !== selectedValue) {
-                    throw new UiError('UI_CHOICE_INSPECTION_CHANGED_VALUE', 'Reading choices changed the selection: ' + key);
-                }
-                if (observation) observation.inspection = { source: 'current-menu', controlBound: true,
-                    menuBound: true, closed: true, selectionUnchanged: true };
-            } catch (error) {
-                const cleanup = error instanceof UiError ? error
-                    : new UiError('UI_CHOICE_MENU_RESTORE_FAILED', 'Choice inspection did not restore the menu state: ' + key);
-                if (cleanup !== error) cleanup.cause = error;
-                if (failure) failure.choiceCleanupError = { code: cleanup.code, message: cleanup.message };
-                else {
-                    cleanup.choiceCleanupError = { code: cleanup.code, message: cleanup.message };
-                    throw cleanup;
-                }
-            }
-        }
-    }
+        return { source: 'rendered-options', selectedValue, options, actions, inspection: {
+            source: 'current-menu', controlBound: true, menuBound: true, closed: true, selectionUnchanged: true,
+        } };
+    });
 }
 
 function createFormDriver({ control, frame, metadata, wait, flush, readSavedGame }) {
@@ -106,8 +50,8 @@ function createFormDriver({ control, frame, metadata, wait, flush, readSavedGame
             const current = await selectedGame(locator);
             return current || (!rendered && await readSavedGame()) || '';
         }
-        if (field.type === 'boolean') return locator.isChecked();
         if (field.control === 'enum') return choiceValue(metadata(field), (await locator.innerText()).trim(), field.key);
+        if (field.type === 'boolean') return locator.isChecked();
         const value = await locator.inputValue();
         return field.type === 'number' ? Number(value) : value;
     }
@@ -123,12 +67,12 @@ function createFormDriver({ control, frame, metadata, wait, flush, readSavedGame
         let inputPerformed = false;
         let actual, stage = 'control';
         try {
-            if (field.type === 'boolean') await locator.setChecked(value);
-            else if (field.control === 'enum') {
+            if (field.control === 'enum') {
                 const label = choiceLabel(metadata(field), value, field.key);
                 await locator.click();
                 await frame().getByRole('option', { name: label, exact: true }).click();
-            } else { await locator.fill(String(value)); inputPerformed = true; await locator.press('Tab'); }
+            } else if (field.type === 'boolean') await locator.setChecked(value);
+            else { await locator.fill(String(value)); inputPerformed = true; await locator.press('Tab'); }
             inputPerformed = true;
             await wait(async () => (actual = await read(field)), current => current === value, 'UI target did not settle: ' + field.key);
             stage = 'saved';

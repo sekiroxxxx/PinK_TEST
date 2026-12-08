@@ -1,50 +1,21 @@
 'use strict';
 
 const { UiError } = require('../execution/case-errors');
+const { withChoiceMenu } = require('./choice-menu');
 
 const gameKey = 'packages.openpaas.appid';
 // The built-in form renders existing games as "ID (name)" and actions as text.
 const gameId = label => /^(\d+)\s+[(（](.+)[)）]$/u.exec(label)?.[1];
 
-async function withGameMenu(control, frame, visit) {
-    if (await control.getAttribute('aria-expanded') === 'true') {
-        throw new UiError('UI_CHOICE_MENU_ALREADY_OPEN', 'OpenPaaS game menu is already open');
+function gameChoices(options) {
+    const choices = options.flatMap(option => {
+        const value = option.enabled && gameId(option.label);
+        return value ? [{ ...option, value }] : [];
+    });
+    if (new Set(choices.map(choice => choice.value)).size !== choices.length) {
+        throw new UiError('OPENPAAS_GAME_AMBIGUOUS', 'OpenPaaS game IDs are ambiguous in this menu');
     }
-    let list, picked = false;
-    await control.click();
-    try {
-        const listId = await control.getAttribute('aria-controls');
-        list = frame.locator('[role="listbox"][id=' + JSON.stringify(listId || '') + ']');
-        await list.waitFor({ state: 'visible' });
-        const choices = (await list.getByRole('option').evaluateAll(options => options.map(option => ({
-            label: (option.innerText || '').trim(),
-            enabled: option.getAttribute('aria-disabled') !== 'true' && !option.matches(':disabled'),
-        })))).flatMap(option => {
-            const value = option.enabled && gameId(option.label);
-            return value ? [{ ...option, value }] : [];
-        });
-        if (new Set(choices.map(choice => choice.value)).size !== choices.length) {
-            throw new UiError('OPENPAAS_GAME_AMBIGUOUS', 'OpenPaaS game IDs are ambiguous in this menu');
-        }
-        return await visit(choices, async (choice, onClick) => {
-            const option = list.getByRole('option', { name: choice.label, exact: true });
-            if (await option.count() !== 1) throw new UiError('OPENPAAS_GAME_AMBIGUOUS', 'OpenPaaS game has no unique menu item');
-            onClick();
-            picked = true;
-            await option.click();
-        });
-    } finally {
-        if (!picked) {
-            try {
-                if (list && await list.isVisible()) await control.click();
-                else await control.press('Escape');
-                if (list) await list.waitFor({ state: 'hidden' });
-                if (await control.getAttribute('aria-expanded') === 'true') throw new Error('OpenPaaS game menu remains open');
-            } catch (error) {
-                throw Object.assign(new UiError('OPENPAAS_GAME_MENU_RESTORE_FAILED', error.message), { stopObservation: true });
-            }
-        }
-    }
+    return choices;
 }
 
 async function selectedGame(control) {
@@ -52,13 +23,13 @@ async function selectedGame(control) {
 }
 
 async function readOpenPaasGames(control, frame) {
-    const selected = await selectedGame(control);
-    const choices = await withGameMenu(control, frame, options => options);
-    if (await selectedGame(control) !== selected) {
-        throw Object.assign(new UiError('OPENPAAS_GAME_CHANGED', 'Opening the game menu changed its selection'), { stopObservation: true });
-    }
-    if (!choices.length) throw new UiError('OPENPAAS_GAMES_UNAVAILABLE', 'The Builder menu has no selectable existing game');
-    return { selected, choices };
+    return withChoiceMenu(control, frame, gameKey, ({ selected: label, options }) => {
+        const selected = gameId(label) || '';
+        const choices = gameChoices(options);
+        if (!choices.length) throw new UiError('OPENPAAS_GAMES_UNAVAILABLE', 'The Builder menu has no selectable existing game');
+        const current = choices.find(choice => choice.value === selected);
+        return { selected, choices: current ? [current, ...choices.filter(choice => choice !== current)] : choices };
+    });
 }
 
 async function applyOpenPaasGame({ control, frame, value, wait, flush }) {
@@ -70,10 +41,10 @@ async function applyOpenPaasGame({ control, frame, value, wait, flush }) {
     };
     page.on('console', onMessage);
     try {
-        await withGameMenu(control, frame, async (choices, pick) => {
-            const choice = choices.find(item => item.value === value);
+        await withChoiceMenu(control, frame, gameKey, async ({ options, pick }) => {
+            const choice = gameChoices(options).find(item => item.value === value);
             if (!choice) throw new UiError('OPENPAAS_GAME_UNAVAILABLE', 'The selected game is unavailable in the current Builder menu');
-            await pick(choice, () => { inputPerformed = true; });
+            await pick(choice.label, () => { inputPerformed = true; });
         });
         await wait(async () => accepted && await selectedGame(control) === value
             && await control.getAttribute('aria-invalid') !== 'true', trueValue => trueValue === true);
@@ -81,7 +52,7 @@ async function applyOpenPaasGame({ control, frame, value, wait, flush }) {
         await flush();
         return true;
     } catch (error) {
-        if (inputPerformed) error.stopObservation = true;
+        if (inputPerformed || error.choiceCleanupError || error.code === 'UI_CHOICE_MENU_ALREADY_OPEN') error.stopObservation = true;
         throw Object.assign(error, { inputPerformed, fieldStage: stage });
     } finally {
         page.off('console', onMessage);

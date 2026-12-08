@@ -2,6 +2,9 @@
 
 const { caseTemplate } = require('./case-templates');
 const { gameKey } = require('./openpaas-game');
+const { readLegacyOpenPaasTimeout, uploadTimeoutKey } = require('./openpaas-form');
+const { agcConfigField } = require('./agc-material');
+const { androidApiLevelControlId } = require('./android-api-level');
 
 const own = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key);
 const identifier = /^[a-z\d_][a-z\d_.-]*$/i;
@@ -14,9 +17,16 @@ function validFieldKey(key) {
             && !['__proto__', 'prototype', 'constructor'].includes(part));
 }
 
-function readFieldValue(values, key) {
+function readOptionPath(values, key) {
     if (own(values, key)) return values[key];
     return key.split('.').reduce((current, part) => own(current, part) ? current[part] : undefined, values);
+}
+
+function readFieldValue(values, key) {
+    const value = readOptionPath(values, key);
+    const openPaasPrefix = 'packages.openpaas.';
+    if (value !== undefined || !key.startsWith(openPaasPrefix)) return value;
+    return readLegacyOpenPaasTimeout(readOptionPath(values, 'packages.openpaas'), key.slice(openPaasPrefix.length));
 }
 
 function schemaFields(identity, schema) {
@@ -24,26 +34,30 @@ function schemaFields(identity, schema) {
     if (!base || !schema) return [];
     const aliases = new Map(Object.keys(base).map(purpose => [base[purpose].key, purpose]));
     const fields = [];
-    function visit(node, key, binding, ancestor, builtinGame = false) {
+    function visit(node, key, binding, ancestor, builtinView = false) {
         const presentation = node?.editPresentationOptions;
         if (!node) return;
-        const game = builtinGame && key === gameKey && node.type === 'string';
-        const reason = ancestor || (node.sensitive === true || key && privateField.test(key) && !game ? 'FIELD_PROTECTED'
+        const game = builtinView && key === gameKey && node.type === 'string';
+        const uploadTimeout = builtinView && key === uploadTimeoutKey && node.type === 'string';
+        const reason = ancestor || (node.sensitive === true || key && privateField.test(key) && !game && !uploadTimeout ? 'FIELD_PROTECTED'
+            : builtinView && key === agcConfigField ? 'FIELD_ENVIRONMENT_MATERIAL'
             : key && (!validFieldKey(key) || restricted.test(key.split('.').pop())) ? 'FIELD_PROTECTED'
                 : node.hidden === true && !game ? 'FIELD_HIDDEN'
                     : presentation?.readonly || presentation?.disabled ? 'FIELD_READONLY' : undefined);
         if (node.properties && typeof node.properties === 'object') {
             for (const [name, child] of Object.entries(node.properties))
-                visit(child, key ? key + '.' + name : name, binding, reason, builtinGame);
+                visit(child, key ? key + '.' + name : name, binding, reason, builtinView);
             return;
         }
         if (!key) return;
         const type = node.type === 'integer' ? 'number' : node.type;
         const primitive = ['boolean', 'string', 'number'].includes(type);
-        const control = game ? 'game' : primitive && (Array.isArray(node.enum) && type !== 'boolean' ? 'menu'
+        const androidApiLevel = Boolean(builtinView && ['string', 'number'].includes(type) && androidApiLevelControlId(key));
+        const control = game ? 'game' : primitive && (androidApiLevel || node.builderMenu || Array.isArray(node.enum) && type !== 'boolean' ? 'menu'
             : { boolean: 'toggle', string: 'text', number: 'number' }[type]);
         const purpose = aliases.get(key) || key;
         fields.push({ purpose, key, type, control, property: node, binding: { key, ...binding },
+            ...(androidApiLevel && { androidApiLevel }),
             unavailable: reason || (!control ? 'FIELD_CONTROL_UNSUPPORTED' : undefined) });
     }
     visit(schema.common, '', { schemaOwner: 'common' });
@@ -53,8 +67,8 @@ function schemaFields(identity, schema) {
         for (const plugin of schema.platformOptions?.plugins || []) {
             const prefix = 'packages.' + plugin.pluginId;
             const reason = /^[a-z\d_-]+$/i.test(plugin.pluginId) && plugin.optionsKey === prefix ? undefined : 'FIELD_BINDING_UNVERIFIED';
-            const builtinGame = plugin.pluginId === 'openpaas' && plugin.builtin === true && Boolean(plugin.views?.length);
-            visit(plugin, prefix, { schemaOwner: 'platform', pluginId: plugin.pluginId, optionsKey: plugin.optionsKey }, reason, builtinGame);
+            const builtinView = plugin.builtin === true && Boolean(plugin.views?.length);
+            visit(plugin, prefix, { schemaOwner: 'platform', pluginId: plugin.pluginId, optionsKey: plugin.optionsKey }, reason, builtinView);
         }
     }
     const counts = new Map();

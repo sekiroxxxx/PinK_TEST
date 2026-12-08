@@ -16,6 +16,7 @@ export function CollectionLibrary({
   scope,
   plugins,
   open,
+  prepare,
   history,
 }: {
   saved: SavedCollection[];
@@ -23,6 +24,7 @@ export function CollectionLibrary({
   scope: { pluginId?: string; chainId?: string };
   plugins: PluginDescriptor[];
   open: (pluginId: string, chainId: string, id: string) => void;
+  prepare: (saved: SavedCollection) => void;
   history: (collection: CollectionRef) => void;
 }) {
   const entries = new Map<
@@ -45,7 +47,7 @@ export function CollectionLibrary({
   return (
     <section>
       <h2>个人集合与草稿</h2>
-      {!rows.length && <p>当前范围没有个人集合或用例草稿。</p>}
+      {!rows.length && <p>当前范围没有个人集合或集合编辑草稿。</p>}
       {rows.map(({ base, draft }) => {
         const value = (draft ?? base)!,
           c = value.collection;
@@ -61,14 +63,31 @@ export function CollectionLibrary({
           >
             <div className="section-heading">
               <div>
-                <h3>{c.title}</h3>
+                <h3>{base?.collection.title ?? c.title}</h3>
                 <small>
                   {plugin?.name ?? base?.pluginName ?? c.pluginId} ·{" "}
                   {chain?.title ?? c.chainId} ·{" "}
-                  {draft ? "本地草稿" : "个人集合"}
+                  {base
+                    ? draft
+                      ? "个人集合 · 有编辑草稿"
+                      : "个人集合"
+                    : "本地草稿"}
+                  {base &&
+                    draft &&
+                    draft.collection.title !== base.collection.title &&
+                    " · 草稿名：" + draft.collection.title}
                 </small>
               </div>
               <div className="toolbar">
+                {base && (
+                  <button
+                    className="primary"
+                    disabled={!chain || !!chain.targetQueue}
+                    onClick={() => prepare(base)}
+                  >
+                    用于测试
+                  </button>
+                )}
                 <button
                   disabled={!chain}
                   onClick={() => open(c.pluginId, c.chainId, c.id)}

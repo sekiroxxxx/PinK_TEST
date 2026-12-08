@@ -20,7 +20,8 @@
     "test:regressions": "node tests/regressions.mjs",
     "test:prepared": "node tests/prepared-cases.mjs",
     "test:queue": "node tests/target-queue.mjs",
-    "test:groups": "node tests/execution-groups.mjs"
+    "test:groups": "node tests/execution-groups.mjs",
+    "test:studio": "node tests/build-studio.mjs"
   },
   "dependencies": {
     "@qa/automation-contracts": "file:../contracts/automation",

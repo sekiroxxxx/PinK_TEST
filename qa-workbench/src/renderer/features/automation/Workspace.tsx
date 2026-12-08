@@ -9,12 +9,30 @@ import {
 import type { SavedCollection } from "../../../domain/automation/collections";
 import type { AutomationLocation } from "../navigation";
 import { chooseFile } from "../../browserBridge";
-import { readDraft, useDraftRevision } from "../../components/useDraft";
+import {
+  readDraft,
+  replaceStoredDraft,
+  useDraftRevision,
+} from "../../components/useDraft";
+import { Dialog } from "../../components/Dialog";
+import { lastChain } from "../workspace/navigationMemory";
+import { ChainPicker } from "./ChainPicker";
+import { BuildStudio } from "./BuildStudio";
+import {
+  buildDraftSchema,
+  freshMaterialTarget,
+  isBuildStudio,
+  loadBuildSelection,
+  newTestChains,
+  roundKey,
+} from "./buildStudioModel";
 import { draftFailure } from "../../draftStore";
 import { statusLabels, taskKey, message } from "./presentation";
+import { TaskContinuation } from "./TaskContinuation";
 import { TaskView } from "./TaskView";
 import { CollectionEditor } from "./CollectionEditor";
 import { CollectionLibrary } from "./CollectionLibrary";
+import { SavedRunPreparation } from "./SavedRunPreparation";
 import { collectionDraftKey } from "./collectionDrafts";
 import { TargetQueuePanel } from "./TargetQueuePanel";
 import { useTasks } from "./useTasks";
@@ -26,6 +44,7 @@ export function AutomationWorkspace({
   follow,
   reference,
   recordsOnly = false,
+  visible = true,
   saved,
   save,
   location,
@@ -39,6 +58,7 @@ export function AutomationWorkspace({
   ) => void;
   reference?: TaskRef;
   recordsOnly?: boolean;
+  visible?: boolean;
   saved: SavedCollection[];
   save: (values: SavedCollection[]) => Promise<boolean>;
   location?: AutomationLocation;
@@ -48,7 +68,10 @@ export function AutomationWorkspace({
   const [catalogErrors, setCatalogErrors] = useState<string[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
-  const { tasks, errors } = useTasks();
+  const [preparing, setPreparing] = useState<SavedCollection>();
+  const [loadChoice, setLoadChoice] = useState<SavedCollection>();
+
+  const { tasks, errors, loading: tasksLoading } = useTasks(visible);
   useDraftRevision();
   useEffect(() => {
     let live = true;
@@ -72,11 +95,46 @@ export function AutomationWorkspace({
       live = false;
     };
   }, []);
+  useEffect(() => {
+    if (
+      !visible ||
+      !loaded ||
+      recordsOnly ||
+      reference ||
+      (location && location.view !== "new")
+    )
+      return;
+    const available = plugins.flatMap((p) =>
+      newTestChains(p).map((c) => ({ p, c })),
+    );
+    const first =
+      available.find(
+        ({ p, c }) => p.id === "creator-build" && c.id === "build",
+      ) ?? available[0];
+    if (first) enterChain(first.p.id, first.c.id);
+  }, [visible, loaded, plugins, recordsOnly, reference, location]);
   if (reference)
     return (
       <TaskView
         key={reference.pluginId + ":" + reference.taskId}
         reference={reference}
+        visible={visible}
+        studioNavigate={
+          plugins.some((p) => p.id === reference.pluginId)
+            ? (studioPage, chainId) =>
+                navigate?.(
+                  studioPage === "history"
+                    ? { view: "history", pluginId: reference.pluginId, chainId }
+                    : {
+                        view: "round",
+                        pluginId: reference.pluginId,
+                        chainId,
+                        collectionId: crypto.randomUUID(),
+                        studioPage,
+                      },
+                )
+            : undefined
+        }
         back={back}
         follow={follow}
       />
@@ -96,17 +154,81 @@ export function AutomationWorkspace({
     current.view === "new"
       ? {}
       : { pluginId: current.pluginId, chainId: current.chainId };
+  const preparePlugin = plugins.find(
+    (p) => p.id === preparing?.collection.pluginId,
+  );
+  const prepareChain = preparePlugin?.chains.find(
+    (c) => c.id === preparing?.collection.chainId && !c.targetQueue,
+  );
+  function prepare(value: SavedCollection) {
+    if (isBuildStudio(value.collection.pluginId, value.collection.chainId)) {
+      const queued = buildDraftSchema.safeParse(
+        readDraft(
+          roundKey(value.collection.pluginId, value.collection.chainId),
+        ),
+      );
+      if (
+        queued.success &&
+        (queued.data.collection.groups?.length ||
+          queued.data.collection.cases.length)
+      ) {
+        setLoadChoice(value);
+        return;
+      }
+      loadRound(value, false);
+      return;
+    }
+    setPreparing(structuredClone(value));
+  }
+  function loadRound(value: SavedCollection, append: boolean) {
+    try {
+      const c = value.collection,
+        def = plugins
+          .find((p) => p.id === c.pluginId)
+          ?.chains.find((ch) => ch.id === c.chainId);
+      if (!def || def.revision !== c.revision)
+        throw new Error("请先在集合编辑中核对当前修订");
+      const key = roundKey(c.pluginId, c.chainId),
+        raw = readDraft(key);
+      const currentRound = raw
+        ? buildDraftSchema.parse(raw)
+        : {
+            target: freshMaterialTarget(value.target),
+            collection: { ...c, cases: [], groups: undefined },
+          };
+      const next = loadBuildSelection(
+        currentRound,
+        value,
+        append,
+        !!def.supportsPrepareCases,
+        currentRound.definitions ?? def.cases,
+      );
+      const issue = replaceStoredDraft(key, next);
+      if (issue) throw new Error(issue);
+      setLoadChoice(undefined);
+      go({
+        view: "round",
+        pluginId: c.pluginId,
+        chainId: c.chainId,
+        collectionId: next.collection.id,
+      });
+    } catch (e) {
+      setError(message(e));
+    }
+  }
   const failure =
-    current.view === "editor" &&
-    draftFailure(
-      chain?.targetQueue
-        ? "target-queue:" + current.pluginId + ":" + current.chainId
-        : collectionDraftKey({
-            pluginId: current.pluginId,
-            chainId: current.chainId,
-            id: current.collectionId,
-          }),
-    );
+    current.view === "round"
+      ? draftFailure(roundKey(current.pluginId, current.chainId))
+      : current.view === "editor" &&
+        draftFailure(
+          chain?.targetQueue
+            ? "target-queue:" + current.pluginId + ":" + current.chainId
+            : collectionDraftKey({
+                pluginId: current.pluginId,
+                chainId: current.chainId,
+                id: current.collectionId,
+              }),
+        );
   function go(next: AutomationLocation) {
     if (failure) {
       setError("当前草稿保存失败，请在原处重试或丢弃后再切换。");
@@ -122,10 +244,21 @@ export function AutomationWorkspace({
   ) {
     go({ view: "editor", pluginId, chainId, collectionId });
   }
-  const connectionChain =
-    plugin?.id === "creator-build" && chain?.id === "build"
-      ? plugin.chains.find((c) => c.id === "connect" && c.targetQueue)
-      : undefined;
+  function enterChain(pluginId: string, chainId: string) {
+    const savedLocation = lastChain(pluginId, chainId);
+    if (savedLocation) {
+      go(savedLocation);
+      return;
+    }
+    if (isBuildStudio(pluginId, chainId))
+      go({
+        view: "round",
+        pluginId,
+        chainId,
+        collectionId: crypto.randomUUID(),
+      });
+    else openEditor(pluginId, chainId);
+  }
   const visibleTasks = tasks.filter(
     (t) =>
       current.view === "history" &&
@@ -144,198 +277,326 @@ export function AutomationWorkspace({
       setError(message(e));
     }
   }
+  const studio =
+    (current.view === "round" || current.view === "editor") &&
+    chain &&
+    plugin &&
+    (isBuildStudio(plugin.id, chain.id) ||
+      (plugin.id === "creator-build" &&
+        chain.id === "connect" &&
+        chain.targetQueue));
   return (
-    <section className="automation-workspace" data-page="automation-entry">
-      {!recordsOnly && (
-        <button
-          className="text-button"
-          onClick={() => {
-            if (!failure) back();
-            else setError("请先重试保存或丢弃草稿。");
-          }}
+    <section
+      className={
+        "automation-workspace" +
+        (!studio && !recordsOnly ? " generic-workspace" : "")
+      }
+      data-page="automation-entry"
+    >
+      {recordsOnly && <h2>自动化记录</h2>}
+      {!recordsOnly && !studio && (
+        <nav
+          className="automation-nav compact-route-nav"
+          aria-label="自动化导航"
         >
-          ← 返回工作台
-        </button>
-      )}
-      <div className="page-heading">
-        <h1>{recordsOnly ? "自动化记录" : "自动化测试"}</h1>
-      </div>
-      {!recordsOnly && (
-        <nav className="automation-nav" aria-label="自动化导航">
-          {(["new", "resume", "history"] as const).map((view) => (
-            <button
-              key={view}
-              aria-current={current.view === view ? "page" : undefined}
-              onClick={() => go(view === "new" ? { view } : { view, ...scope })}
-            >
-              {
-                { new: "新建测试", resume: "继续编辑", history: "运行历史" }[
-                  view
-                ]
-              }
+          <ChainPicker
+            plugins={plugins}
+            pluginId={scope.pluginId}
+            chainId={scope.chainId}
+            choose={enterChain}
+          />
+          {chain && plugin && (
+            <button onClick={() => enterChain(plugin.id, chain.id)}>
+              本轮工作
             </button>
-          ))}
+          )}
+          {current.view === "editor" &&
+            chain &&
+            !chain.targetQueue &&
+            plugin && (
+              <button onClick={() => openEditor(plugin.id, chain.id)}>
+                新一轮测试
+              </button>
+            )}
+          <button
+            aria-current={current.view === "resume" ? "page" : undefined}
+            onClick={() => go({ view: "resume", ...scope })}
+          >
+            集合与草稿
+          </button>
+          <button
+            aria-current={current.view === "history" ? "page" : undefined}
+            onClick={() => go({ view: "history", ...scope })}
+          >
+            运行历史
+          </button>
         </nav>
       )}
-      {error && (
-        <p role="alert" className="error-text">
-          {error}
-        </p>
-      )}
-      {[...new Set([...catalogErrors, ...errors])].map((e) => (
-        <p role="status" className="notice" key={e}>
-          {e}
-        </p>
-      ))}
-      {current.view === "new" && (
-        <section className="automation-chains" aria-label="选择业务链路">
-          {plugins.flatMap((p) =>
-            p.chains.map((c) => (
+      <div className="automation-workbody">
+        {error && (
+          <p role="alert" className="error-text">
+            {error}
+          </p>
+        )}
+        {[...new Set([...catalogErrors, ...errors])].map((e) => (
+          <p role="status" className="notice" key={e}>
+            {e}
+          </p>
+        ))}
+        {current.view === "new" && (
+          <p role="status">
+            {loaded && !plugins.some((p) => newTestChains(p).length)
+              ? "当前没有可用的业务链路。可查看已保存的集合和运行历史，或在设置中更换插件目录。"
+              : "正在打开工作区…"}
+          </p>
+        )}
+        {(current.view === "resume" || current.view === "history") &&
+          current.pluginId && (
+            <div className="toolbar">
+              <strong>
+                {plugin?.name ?? current.pluginId} ·{" "}
+                {chain?.title ?? current.chainId}
+              </strong>
+              {current.collectionId && <span>当前集合的记录</span>}
               <button
-                className="automation-chain"
-                key={p.id + ":" + c.id}
-                data-chain={p.id + ":" + c.id}
-                onClick={() => openEditor(p.id, c.id)}
+                className="text-button"
+                onClick={() => go({ view: current.view })}
               >
-                <small>{p.name}</small>
-                <strong>
-                  {p.id === "creator-build" && c.id === "connect"
-                    ? "仅接入与交接"
-                    : c.title}
-                </strong>
-                <span>{c.description}</span>
+                查看全部链路
               </button>
-            )),
+            </div>
           )}
-          {loaded && !plugins.length && (
-            <p>
-              尚未接入执行器。可在设置中选择插件目录，或进入运行历史回看归档。
+        {current.view === "resume" && (
+          <>
+            <TaskContinuation
+              tasks={tasks.filter(
+                (t) =>
+                  (!scope.pluginId || t.pluginId === scope.pluginId) &&
+                  (!scope.chainId || t.chainId === scope.chainId),
+              )}
+              open={openTask}
+            />
+            {plugins.flatMap((p) =>
+              p.chains.flatMap((c) => {
+                if (
+                  !isBuildStudio(p.id, c.id) ||
+                  (scope.pluginId && scope.pluginId !== p.id) ||
+                  (scope.chainId && scope.chainId !== c.id)
+                )
+                  return [];
+                const key = roundKey(p.id, c.id);
+                const round = buildDraftSchema.safeParse(readDraft(key));
+                if (!round.success) return [];
+                return [
+                  <button
+                    key={key}
+                    data-round={p.id + ":" + c.id}
+                    className="run-row"
+                    onClick={() =>
+                      go({
+                        view: "round",
+                        pluginId: p.id,
+                        chainId: c.id,
+                        collectionId: round.data.collection.id,
+                        studioPage: "work",
+                      })
+                    }
+                  >
+                    <strong>{round.data.collection.title}</strong>
+                    <span>{p.name} · 继续本轮</span>
+                  </button>,
+                ];
+              }),
+            )}
+            <CollectionLibrary
+              saved={saved}
+              save={save}
+              plugins={plugins}
+              scope={scope}
+              open={openEditor}
+              prepare={prepare}
+              history={(c) =>
+                go({
+                  view: "history",
+                  pluginId: c.pluginId,
+                  chainId: c.chainId,
+                  collectionId: c.id,
+                })
+              }
+            />
+            {plugins
+              .filter((p) => !scope.pluginId || p.id === scope.pluginId)
+              .flatMap((p) =>
+                p.chains
+                  .filter(
+                    (c) =>
+                      c.targetQueue &&
+                      (!scope.chainId || scope.chainId === c.id),
+                  )
+                  .map((c) => {
+                    const key = "target-queue:" + p.id + ":" + c.id;
+                    const draft = readDraft(key) as { title?: string } | null;
+                    if (!draft) return null;
+                    return (
+                      <button
+                        className="run-row"
+                        key={key}
+                        onClick={() => openEditor(p.id, c.id)}
+                      >
+                        <strong>{draft.title || c.title}</strong>
+                        <span>{p.name} · 继续准备队列</span>
+                      </button>
+                    );
+                  }),
+              )}
+          </>
+        )}
+        {(current.view === "editor" || current.view === "round") &&
+          plugin &&
+          chain &&
+          (chain.targetQueue ? (
+            <TargetQueuePanel
+              plugins={plugins}
+              switchChain={enterChain}
+              exit={() => go({ view: "resume" })}
+              history={() => go({ view: "history", ...scope })}
+              key={plugin.id + ":" + chain.id}
+              plugin={plugin}
+              chain={chain}
+              queue={chain.targetQueue}
+              openTask={openTask}
+            />
+          ) : isBuildStudio(plugin.id, chain.id) ? (
+            <BuildStudio
+                visible={visible}
+              plugins={plugins}
+              switchChain={enterChain}
+              key={[
+                current.view,
+                plugin.id,
+                chain.id,
+                current.collectionId,
+              ].join(":")}
+              plugin={plugin}
+              chain={chain}
+              round={current.view === "round"}
+              collectionId={current.collectionId}
+              saved={saved}
+              save={save}
+              openTask={openTask}
+              page={current.studioPage ?? "work"}
+              historyId={current.historyId}
+              tasks={tasks}
+              tasksLoading={tasksLoading}
+              switchPage={(studioPage, historyId) =>
+                go({ ...current, studioPage, historyId })
+              }
+              openSaved={(id) => openEditor(plugin.id, chain.id, id)}
+              useSaved={prepare}
+              useDraftInRound={(v) => loadRound(v, true)}
+              exit={() => go({ view: "resume" })}
+            />
+          ) : (
+            <CollectionEditor
+              key={plugin.id + ":" + chain.id + ":" + current.collectionId}
+              plugin={plugin}
+              chain={chain}
+              collectionId={current.collectionId}
+              saved={saved}
+              save={save}
+              openTask={openTask}
+              openCollection={(id) => openEditor(plugin.id, chain.id, id)}
+              switchCollection={() => go({ view: "resume", ...scope })}
+              history={() =>
+                go({
+                  view: "history",
+                  ...scope,
+                  collectionId: current.collectionId,
+                })
+              }
+            />
+          ))}
+        {(current.view === "editor" || current.view === "round") &&
+          loaded &&
+          !chain && (
+            <p role="status">
+              当前链路不可用，可在「继续编辑」查看已保存的集合快照。
             </p>
           )}
-        </section>
-      )}
-      {(current.view === "resume" || current.view === "history") &&
-        current.pluginId && (
-          <div className="toolbar">
-            <strong>
-              {plugin?.name ?? current.pluginId} ·{" "}
-              {chain?.title ?? current.chainId}
-            </strong>
-            {current.collectionId && <span>当前集合的记录</span>}
-            <button
-              className="text-button"
-              onClick={() => go({ view: current.view })}
-            >
-              查看全部链路
-            </button>
-          </div>
-        )}
-      {current.view === "resume" && (
-        <>
-          <CollectionLibrary
-            saved={saved}
-            save={save}
-            plugins={plugins}
-            scope={scope}
-            open={openEditor}
-            history={(c) =>
-              go({
-                view: "history",
-                pluginId: c.pluginId,
-                chainId: c.chainId,
-                collectionId: c.id,
-              })
-            }
-          />
-          {plugins
-            .filter((p) => !scope.pluginId || p.id === scope.pluginId)
-            .flatMap((p) =>
-              p.chains
-                .filter(
-                  (c) =>
-                    c.targetQueue && (!scope.chainId || scope.chainId === c.id),
-                )
-                .map((c) => {
-                  const key = "target-queue:" + p.id + ":" + c.id;
-                  const draft = readDraft(key) as { title?: string } | null;
-                  if (!draft) return null;
-                  return (
-                    <button
-                      className="run-row"
-                      key={key}
-                      onClick={() => openEditor(p.id, c.id)}
-                    >
-                      <strong>{draft.title || c.title}</strong>
-                      <span>{p.name} · 继续准备队列</span>
-                    </button>
-                  );
-                }),
+        {current.view === "history" && (
+          <section>
+            <div className="section-heading">
+              <h2>任务与运行记录</h2>
+              <button onClick={() => void importRecord()}>导入本轮记录</button>
+            </div>
+            {visibleTasks.map((t) => (
+              <button
+                className="run-row"
+                key={taskKey(t)}
+                onClick={() => openTask({ pluginId: t.pluginId, taskId: t.id })}
+              >
+                <strong>{t.title}</strong>
+                <span>
+                  {t.pluginId} · {t.phase.label} · {statusLabels[t.outcome]}
+                </span>
+                <small>{new Date(t.startedAt).toLocaleString()}</small>
+              </button>
+            ))}
+            {!visibleTasks.length && (
+              <p>
+                {tasksLoading
+                  ? "正在读取任务记录…"
+                  : "当前范围还没有自动化任务。"}
+              </p>
             )}
-        </>
-      )}
-      {current.view === "editor" &&
-        plugin &&
-        chain &&
-        (chain.targetQueue ? (
-          <TargetQueuePanel
-            key={plugin.id + ":" + chain.id}
-            pluginId={plugin.id}
-            chain={chain}
-            queue={chain.targetQueue}
-            openTask={openTask}
+          </section>
+        )}
+        {loadChoice && (
+          <Dialog title="载入已有集合" onClose={() => setLoadChoice(undefined)}>
+            <p>
+              当前已有本轮配置。使用「{loadChoice.collection.title}
+              」的保存值，继续沿用本轮目标。
+            </p>
+            <div className="toolbar">
+              <button onClick={() => setLoadChoice(undefined)}>取消</button>
+              <button onClick={() => loadRound(loadChoice, false)}>
+                替换本轮
+              </button>
+              <button
+                className="primary"
+                onClick={() => loadRound(loadChoice, true)}
+              >
+                追加到本轮
+              </button>
+            </div>
+            {error && (
+              <p role="alert" className="error-text">
+                {error}
+              </p>
+            )}
+          </Dialog>
+        )}
+        {preparing && preparePlugin && prepareChain && (
+          <SavedRunPreparation
+            saved={preparing}
+            plugin={preparePlugin}
+            chain={prepareChain}
+            close={() => setPreparing(undefined)}
+            edit={() => {
+              setPreparing(undefined);
+              openEditor(
+                preparePlugin.id,
+                prepareChain.id,
+                preparing.collection.id,
+              );
+            }}
+            openTask={(ref) => {
+              setPreparing(undefined);
+              openTask(ref);
+            }}
           />
-        ) : (
-          <CollectionEditor
-            key={plugin.id + ":" + chain.id + ":" + current.collectionId}
-            plugin={plugin}
-            chain={chain}
-            onlyConnect={
-              connectionChain
-                ? () => openEditor(plugin.id, connectionChain.id)
-                : undefined
-            }
-            collectionId={current.collectionId}
-            saved={saved}
-            save={save}
-            openTask={openTask}
-            openCollection={(id) => openEditor(plugin.id, chain.id, id)}
-            switchCollection={() => go({ view: "resume", ...scope })}
-            history={() =>
-              go({
-                view: "history",
-                ...scope,
-                collectionId: current.collectionId,
-              })
-            }
-          />
-        ))}
-      {current.view === "editor" && loaded && !chain && (
-        <p role="status">
-          当前链路不可用，可在「继续编辑」查看已保存的集合快照。
-        </p>
-      )}
-      {current.view === "history" && (
-        <section>
-          <div className="section-heading">
-            <h2>任务与运行记录</h2>
-            <button onClick={() => void importRecord()}>导入本轮记录</button>
-          </div>
-          {visibleTasks.map((t) => (
-            <button
-              className="run-row"
-              key={taskKey(t)}
-              onClick={() => openTask({ pluginId: t.pluginId, taskId: t.id })}
-            >
-              <strong>{t.title}</strong>
-              <span>
-                {t.pluginId} · {t.phase.label} · {statusLabels[t.outcome]}
-              </span>
-              <small>{new Date(t.startedAt).toLocaleString()}</small>
-            </button>
-          ))}
-          {!visibleTasks.length && <p>当前范围还没有自动化任务。</p>}
-        </section>
-      )}
+        )}
+      </div>
     </section>
   );
 }

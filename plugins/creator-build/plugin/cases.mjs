@@ -3,29 +3,42 @@ import { isAbsolute } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import digest from '../executor/core/content-digest.js';
 import credibility from '../executor/core/configuration/case-credibility.js';
+import agc from '../executor/core/configuration/agc-material.js';
 import { lockedRemoteValue } from '../executor/core/configuration/main-bundle-configuration.js';
 import { createCaseExecution } from '../executor/index.mjs';
 
 export const pluginId = 'creator-build';
 export const chainId = 'build';
 export const chainRevision = '1';
+export const androidToolsAction = 'configureAndroidTools';
 const text = title => ({ type: 'string', title, minLength: 1 });
 const platformIdPattern = /^[a-z\d][a-z\d_.-]*$/i;
 const caseId = platform => [pluginId, platform.categoryId, platform.platformId].join('.');
 
 export function describe(version) {
+    const targetSchema = { type: 'object', additionalProperties: false,
+        required: ['launchMode', 'creatorPath', 'version', 'projectPath', 'platformIds'],
+        properties: {
+            launchMode: { type: 'string', title: '启动方式', enum: ['dashboard', 'direct'],
+                enumLabels: { dashboard: 'Dashboard', direct: 'Creator 直启' } },
+            dashboardPath: text('Dashboard 安装路径'), creatorPath: text('Creator 安装路径'),
+            version: text('Creator 版本'), projectPath: text('工程路径'),
+            platformIds: { type: 'array', title: '平台 ID（留空获取全部）', items: text('平台 ID') },
+            agcServiceConfigPath: { ...text('华为 AGC 服务配置文件'), format: 'file',
+                description: '华为 AGC 缺少有效配置时使用本轮提供的 JSON 文件。' },
+            replaceAgcServiceConfig: { type: 'boolean', title: '允许替换未通过校验的 AGC 配置' },
+        } };
     return { kind: 'qa-automation-plugin', protocolVersion: 1, id: pluginId, name: 'Creator 构建测试', version,
         chains: [{ id: chainId, title: 'Builder 平台构建', description: '获取实际 Builder 字段，编辑用例后构建所选平台。',
             revision: chainRevision, selectionMode: 'cases', supportsPrepareCases: true, supportsExecutionGroups: true,
-            targetSchema: { type: 'object', additionalProperties: false,
-                required: ['launchMode', 'creatorPath', 'version', 'projectPath', 'platformIds'],
-                properties: {
-                    launchMode: { type: 'string', title: '启动方式', enum: ['dashboard', 'direct'],
-                        enumLabels: { dashboard: 'Dashboard', direct: 'Creator 直启' } },
-                    dashboardPath: text('Dashboard 安装路径'), creatorPath: text('Creator 安装路径'),
-                    version: text('Creator 版本'), projectPath: text('工程路径'),
-                    platformIds: { type: 'array', title: '平台 ID（留空获取全部）', items: text('平台 ID') },
-                } },
+            targetSchema,
+            setupActions: [{ id: androidToolsAction, title: '配置 Android SDK / NDK', inputSchema: {
+                ...targetSchema, description: '应用后会更新 Creator 的工具路径偏好。',
+                properties: { ...targetSchema.properties,
+                    sdkPath: { ...text('Android SDK 目录'), format: 'directory' },
+                    ndkPath: { ...text('Android NDK 目录'), format: 'directory' },
+                },
+            } }],
             targetDefaults: { launchMode: 'dashboard', dashboardPath: '/Applications/CocosDashboard.app',
                 creatorPath: '/Applications/Cocos/Creator/3.8.7/CocosCreator.app', version: '3.8.7',
                 projectPath: '', platformIds: [] }, cases: [], presets: [],
@@ -44,7 +57,9 @@ export async function normalizeTarget(target) {
         throw new Error('请填写不重复的有效平台 ID，或留空获取全部');
     return { launchMode: target.launchMode, version: target.version, creatorPath: await realpath(target.creatorPath),
         projectPath: await realpath(target.projectPath), platformIds: [...platformIds],
-        ...(target.launchMode === 'dashboard' && { dashboardPath: await realpath(target.dashboardPath) }) };
+        ...(target.launchMode === 'dashboard' && { dashboardPath: await realpath(target.dashboardPath) }),
+        ...(target.agcServiceConfigPath !== undefined && { agcServiceConfigPath: target.agcServiceConfigPath }),
+        ...(target.replaceAgcServiceConfig !== undefined && { replaceAgcServiceConfig: target.replaceAgcServiceConfig }) };
 }
 
 function schemaFor(field) {
@@ -128,11 +143,19 @@ function readyMember(request, member, target, ids) {
     return resolveMember(request, member, target);
 }
 
+function previewMaterial(selection, target) {
+    if (selection.platform.platformId !== agc.agcPlatform) return;
+    return agc.previewAgcMaterial(agc.selectAgcMaterial({
+        projectPath: target.projectPath, supplied: target.agcServiceConfigPath, replaceExisting: target.replaceAgcServiceConfig,
+        legacy: selection.steps.find(step => step.purpose === agc.agcConfigField),
+    }));
+}
+
 function buildGroup(input, request, target, ids, makeExecution, preview) {
     const { groupId, title } = input;
     const group = { groupId, title, members: [] }, items = [];
     const values = new Map();
-    let reason = input.members.length ? '' : '请选择平台用例';
+    let reason = input.members.length ? '' : '请选择平台用例', materialHint;
     for (const member of input.members) {
         const item = { id: member.instanceId, instanceId: member.instanceId, groupId, title: member.caseId, status: 'ready' };
         items.push(item);
@@ -157,11 +180,12 @@ function buildGroup(input, request, target, ids, makeExecution, preview) {
             const first = group.members[0];
             const merged = stepsFor({ parameters: Object.fromEntries(values) }, first.definition);
             group.selection = { platform: first.selection.platform, ...merged };
+            materialHint = previewMaterial(group.selection, target);
             group.execute = makeExecution({ cases: [group.selection] }, { expectedTarget: target });
         } catch (error) { reason = error.message; }
     }
     preview.groups.push({ groupId, title, status: reason ? 'blocked' : 'ready', plannedSubmissions: reason ? 0 : 1,
-        ...(reason && { reason }) });
+        ...((reason || materialHint) && { reason: reason || materialHint }) });
     for (const item of items) {
         if (reason) { item.status = 'blocked'; item.reason ||= '本组受阻：' + reason; }
         else preview.expectedItems.push({ id: item.id, instanceId: item.instanceId, groupId, title: item.title });
@@ -204,8 +228,9 @@ export function preparePreview(request, target, makeExecution = createCaseExecut
                 const id = row.selection.platform.platformId;
                 if (platforms.has(id)) throw new Error('本轮每个平台支持一个构建组合');
                 platforms.add(id);
+                const hint = previewMaterial(row.selection, target);
                 members.push(row);
-                preview.items.push({ id: member.instanceId, title: row.definition.title, status: 'ready' });
+                preview.items.push({ id: member.instanceId, title: row.definition.title, status: 'ready', ...(hint && { reason: hint }) });
             } catch (error) {
                 preview.items.push({ id: member.instanceId, title: member.caseId, status: 'blocked', reason: error.message });
                 preview.reason ||= error.message;

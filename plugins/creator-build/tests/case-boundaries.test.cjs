@@ -9,6 +9,8 @@ const { join, resolve } = require('node:path');
 const { test } = require('node:test');
 const { bindCaseSteps } = require('../executor/core/planning/case-generation');
 const { applyObservedCase } = require('../executor/core/configuration/apply-observed-case');
+const { readFieldValue } = require('../executor/core/configuration/case-fields');
+const { createBuildSession } = require('../executor/adapters/creator3/frozen-build');
 const { checkWebEntryPoint } = require('../executor/core/evidence/build-output-path');
 const { buildPlan } = require('../executor/core/execution/builder-ui');
 const { observeBuilder } = require('../executor/core/execution/builder-observation');
@@ -91,6 +93,64 @@ test('a saved-value failure preserves the confirmed control value and can restor
     assert.equal(checked, true);
 });
 
+test('a blocked OpenPaaS build restores a timeout that started in the legacy string format', async () => {
+    const key = 'packages.openpaas.networkTimeout.Websocket';
+    const timeoutFields = ['XMLHttpRequest', 'Websocket', 'uploadFile', 'downloadFile'];
+    const legacy = '6000';
+    const defaults = Object.fromEntries(timeoutFields.map(field => [field, legacy]));
+    const options = { networkTimeout: legacy };
+    const preferences = { packages: { openpaas: options, another: { networkTimeout: legacy } } };
+    for (const field of timeoutFields) assert.equal(readFieldValue(preferences, 'packages.openpaas.networkTimeout.' + field), legacy);
+    assert.equal(readFieldValue(preferences, 'packages.openpaas.networkTimeout.unsupported'), undefined);
+    assert.equal(readFieldValue(preferences, 'packages.another.networkTimeout.Websocket'), undefined);
+    let displayed = legacy;
+    const locator = { filter() { return this; }, count: async () => 1, isVisible: async () => true,
+        isEnabled: async () => true, inputValue: async () => displayed,
+        async fill(value) { displayed = value; },
+        async press() {
+            // Builder saves an object when a child of a legacy timeout is edited.
+            const saved = typeof options.networkTimeout === 'string' ? defaults : options.networkTimeout;
+            options.networkTimeout = { ...saved, Websocket: displayed };
+        },
+    };
+    let restore;
+    const result = await applyObservedCase({
+        identity: { adapter: 'creator3' }, template: { [key]: { control: 'text', type: 'string', property: {} } },
+        testCase: { platform: { categoryId: 'game', platformId: 'openpaas' }, requirements: [],
+            operations: [{ purpose: key, binding: { key, controlId: 'timeout' }, before: legacy, target: '7000' }] },
+        frame: { locator: () => locator }, ownsForm: async () => true,
+        api: async method => method === 'saved-fields' ? { [key]: readFieldValue(preferences, key) } : true,
+        waitFor: async condition => assert.equal(await condition(), true),
+        onRecovery: recover => { restore = recover; },
+    });
+    assert.deepEqual(result.saved, { [key]: '7000' });
+    assert.deepEqual(await restore(), { status: 'passed' });
+    assert.equal(displayed, legacy);
+    assert.deepEqual(options.networkTimeout, defaults);
+});
+
+test('a legacy OpenPaaS timeout reads consistently before submission and from the native package snapshot', async t => {
+    const project = realpathSync(mkdtempSync(join(tmpdir(), 'creator-sud-timeout-')));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    const key = 'packages.openpaas.networkTimeout.Websocket';
+    const id = 'test-task';
+    const settings = { buildMode: 'normal', buildPath: 'project://build', outputName: 'sud',
+        packages: { openpaas: { networkTimeout: '6000' } } };
+    const build = createBuildSession(project, { preferences: { get: async () => settings } });
+    const prepared = await build.prepare({ platform: { platformId: 'openpaas' },
+        operations: [{ binding: { key }, target: '6000' }] }, ['openpaas']);
+    const profile = join(project, 'profiles/v2/packages');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, 'openpaas.json'), JSON.stringify({ builder: {
+        taskOptionsMap: { [id]: { networkTimeout: '6000' } },
+    } }));
+    const native = { id, type: 'build', stage: 'build', state: 'success',
+        options: { buildPath: settings.buildPath, outputName: settings.outputName, platform: 'openpaas' } };
+    const receipt = build.receipt(native, { state: 'success' }, prepared);
+    assert.deepEqual(receipt.parameters, { [key]: '6000' });
+    assert.equal(receipt.parametersMatch, true);
+});
+
 test('an OpenPaaS selection with a stale saved ID must receive the native application confirmation', async () => {
     const key = 'packages.openpaas.appid';
     const platform = { categoryId: 'game', platformId: 'openpaas' };
@@ -101,17 +161,19 @@ test('an OpenPaaS selection with a stale saved ID must receive the native applic
         let saved = '9876543210987654321', selected = '请选择游戏', open = false, clicks = 0;
         const control = {
             count: async () => 1, isVisible: async () => true, isEnabled: async () => true,
-            getAttribute: async name => ({ 'aria-expanded': String(open), 'aria-controls': 'game-options' })[name],
+            getAttribute: async name => ({ id: 'game', 'aria-expanded': String(open), 'aria-controls': 'game-options' })[name],
             innerText: async () => selected,
             click: async () => { open = !open; },
             filter() { return this; },
         };
         const list = {
+            count: async () => 1,
+            getAttribute: async name => name === 'role' ? 'listbox' : undefined,
             waitFor: async () => assert(open),
             getByRole(_role, options) {
-                if (!options) return { evaluateAll: async () => [{ label: '新建游戏', enabled: true }, { label, enabled: true }] };
+                if (options.includeHidden) return { evaluateAll: async () => [{ label: '新建游戏', enabled: true }, { label, enabled: true }] };
                 assert.equal(options.name, label);
-                return { count: async () => 1, async click() {
+                return { count: async () => 1, isEnabled: async () => true, async click() {
                     clicks++;
                     open = false;
                     selected = label;
@@ -123,7 +185,7 @@ test('an OpenPaaS selection with a stale saved ID must receive the native applic
         const operation = applyObservedCase({ testCase: { platform, requirements: [], operations: [
             { purpose: key, binding: { key, controlId: 'game' }, before: '', target },
         ] }, template: { [key]: { type: 'string', control: 'game' } }, identity: { adapter: 'creator3' },
-        frame: { locator: selector => selector.startsWith('[role=') ? list : control, page: () => page },
+        frame: { locator: selector => selector === '[id="game-options"]' ? list : control, page: () => page },
         ownsForm: async () => true, api: async method => method === 'saved-fields' ? { [key]: saved } : true,
         waitFor: async predicate => { if (!await predicate()) throw new Error('NATIVE_APPLY_NOT_CONFIRMED'); },
         onRecovery() {},

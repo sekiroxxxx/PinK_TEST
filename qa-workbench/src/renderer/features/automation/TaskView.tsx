@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import { isBuildStudio } from "./buildStudioModel";
 import { ExecutionResults } from "./ExecutionResults";
 import { CollectionSnapshot } from "./CollectionSnapshot";
 import { TargetQueueResults } from "./TargetQueueResults";
+import { CreatorTaskTargets } from "./CreatorSessionPanel";
+import {
+  BuildProgressHeader,
+  BuildProgressPanel,
+  buildTaskProgress,
+} from "./BuildProgress";
 import type {
   TaskRef,
   TaskDetail,
@@ -42,8 +49,15 @@ export function TaskView({
   reference,
   back,
   follow,
+  studioNavigate,
+  visible = true,
 }: {
   reference: TaskRef;
+  visible?: boolean;
+  studioNavigate?: (
+    page: "work" | "library" | "history",
+    chainId: string,
+  ) => void;
   back: () => void;
   follow: (
     record: AutomationRecord,
@@ -61,17 +75,34 @@ export function TaskView({
   const commandPending = useRef(false);
   const [actionError, setActionError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [selectedResult, setSelectedResult] = useState("");
+  const lastRead = useRef<number>(undefined);
   useEffect(() => {
+    if (!visible) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    let archiveChecks = 0;
     async function read() {
       try {
         const value = await window.qa.taskDetail(reference);
         if (!live) return;
+        lastRead.current = Date.now();
         setDetail(value);
         setError("");
-        if (["preparing", "running", "stopping"].includes(value.task.lifecycle))
+        const task = value.task;
+        if (["preparing", "running", "stopping"].includes(task.lifecycle)) {
           timer = setTimeout(read, 800);
+        } else if (
+          task.pluginId === "creator-build" &&
+          task.chainId === "build" &&
+          task.lifecycle === "finished" &&
+          !value.record &&
+          !task.finishedAt &&
+          archiveChecks < 6
+        ) {
+          archiveChecks++;
+          timer = setTimeout(read, 800);
+        }
       } catch (e) {
         if (live) {
           setError(message(e));
@@ -84,7 +115,7 @@ export function TaskView({
       live = false;
       clearTimeout(timer);
     };
-  }, [reference.pluginId, reference.taskId, refresh]);
+  }, [reference.pluginId, reference.taskId, refresh, visible]);
   async function perform(action: () => Promise<void>) {
     if (commandPending.current) return;
     commandPending.current = true;
@@ -109,8 +140,97 @@ export function TaskView({
     });
   }
   const task = detail?.task;
+  const creatorQueue =
+    task?.pluginId === "creator-build" &&
+    task.chainId === "connect" &&
+    task.targetQueue;
+  const build = task && isBuildStudio(task.pluginId, task.chainId);
+  const progress =
+    detail && task?.pluginId === "creator-build" && task.chainId === "build"
+      ? buildTaskProgress(detail, error, lastRead.current)
+      : undefined;
+  const groupList = task?.groups ?? [];
+  const frozen = detail?.record?.request.collection.groups ?? [];
+  const grouped = !!(groupList.length || frozen.length);
+  const rows =
+    task && build
+      ? [
+          ...[
+            ...frozen,
+            ...groupList.filter(
+              (g) => !frozen.some((f) => f.groupId === g.groupId),
+            ),
+          ].map((g) => {
+            const result = groupList.find((t) => t.groupId === g.groupId);
+            return {
+              key: "group:" + g.groupId,
+              title: g.title || g.groupId,
+              status: result?.status ?? ("unknown" as const),
+            };
+          }),
+          ...task.items
+            .filter(
+              (i) =>
+                !grouped ||
+                !i.groupId ||
+                ![...groupList, ...frozen].some((g) => g.groupId === i.groupId),
+            )
+            .map((i) => ({
+              key: "item:" + i.id,
+              title: i.title,
+              status: i.status,
+            })),
+        ]
+      : [];
+  const selected =
+    rows.find((r) => r.key === selectedResult) ??
+    rows.find((r) => ["failed", "blocked", "unknown"].includes(r.status)) ??
+    rows.find((r) => r.status === "running") ??
+    rows[0];
+  const stopControl = task &&
+    ["preparing", "running", "stopping"].includes(task.lifecycle) && (
+      <button
+        disabled={
+          busy || task.lifecycle === "stopping" || (!!progress && !!error)
+        }
+        onClick={() =>
+          void perform(async () => {
+            await window.qa.stopTask(reference);
+          })
+        }
+      >
+        {task.lifecycle === "stopping"
+          ? "等待收尾…"
+          : task.targetQueue
+            ? "结束本轮"
+            : "停止后续执行"}
+      </button>
+    );
   return (
-    <section className="automation-record" data-page="automation-run">
+    <section
+      className={"automation-record" + (build ? " studio-task" : "")}
+      data-page="automation-run"
+      data-stage-progress={!!progress}
+    >
+      {build && (
+        <aside className="studio-task-navigation">
+          <small>自动化构建</small>
+          <strong>{detail?.record?.plugin.name || task.pluginId}</strong>
+          <nav className="studio-navigation">
+            {studioNavigate &&
+              (["work", "library", "history"] as const).map((v, i) => (
+                <button
+                  key={v}
+                  aria-current={v === "history" ? "page" : undefined}
+                  onClick={() => studioNavigate(v, task.chainId)}
+                >
+                  {["本轮构建", "用例与草稿", "运行记录"][i]}
+                </button>
+              ))}
+          </nav>
+          <button onClick={back}>← 返回</button>
+        </aside>
+      )}
       <button className="text-button" onClick={back}>
         ← 返回
       </button>
@@ -121,25 +241,25 @@ export function TaskView({
             {task?.pluginVersion}
           </p>
           <h1>{task?.title || "正在读取任务…"}</h1>
+          {build && task && (
+            <small>
+              本轮目标 ·{" "}
+              {[
+                task.requestedTarget.launchMode === "dashboard"
+                  ? "Dashboard"
+                  : task.requestedTarget.launchMode === "direct"
+                    ? "Creator 直启"
+                    : undefined,
+                task.requestedTarget.version,
+                task.requestedTarget.projectPath,
+              ]
+                .filter((v) => typeof v === "string" && v)
+                .join(" · ")}
+            </small>
+          )}
         </div>
         <div className="toolbar">
-          {task &&
-            ["preparing", "running", "stopping"].includes(task.lifecycle) && (
-              <button
-                disabled={busy || task.lifecycle === "stopping"}
-                onClick={() =>
-                  void perform(async () => {
-                    await window.qa.stopTask(reference);
-                  })
-                }
-              >
-                {task.lifecycle === "stopping"
-                  ? "等待收尾…"
-                  : task.targetQueue
-                    ? "结束本轮"
-                    : "停止后续执行"}
-              </button>
-            )}
+          {!build && stopControl}
           <button
             disabled={busy}
             onClick={() =>
@@ -155,102 +275,157 @@ export function TaskView({
               导出本轮记录
             </button>
           )}
+          {creatorQueue && task && !detail?.record && (
+            <button
+              onClick={() =>
+                download("creator-queue-status.json", {
+                  kind: "qa-queue-status-report",
+                  schemaVersion: 1,
+                  exportedAt: new Date().toISOString(),
+                  task,
+                })
+              }
+            >
+              导出队列状态报告
+            </button>
+          )}
         </div>
       </div>
+      {progress && <BuildProgressHeader progress={progress} />}
       {(actionError || error) && (
         <p role="alert" className="error-text">
           {actionError || error}
         </p>
       )}
       {task && (
-        <>
-          <p role="status" className={"task-verdict " + task.outcome}>
-            {task.phase.label} · {statusLabels[task.outcome]} · 已完成{" "}
-            {task.counts.completed} / {task.counts.total ?? "待确认"}
-          </p>
-          {task.counts.total === null ? (
-            <progress aria-label="等待范围确认" />
-          ) : (
-            <progress
-              max={Math.max(1, task.counts.total)}
-              value={task.counts.completed}
-              aria-label="任务进度"
-            />
-          )}
-          {task.errors.length > 0 && (
-            <div role="alert" className="operation-problem">
-              <strong>执行诊断</strong>
-              {task.errors.map((e, i) => (
-                <p key={i}>{e}</p>
-              ))}
-            </div>
-          )}
-          {task.targetQueue && (
-            <TargetQueueResults
-              task={task}
-              queue={task.targetQueue}
-              actions={detail.actions ?? []}
-              busy={busy}
-              invoke={(a) =>
-                void perform(() =>
-                  window.qa.taskAction(reference, {
-                    requestId: crypto.randomUUID(),
-                    actionId: a.id,
-                    targetId: a.targetId,
-                  }),
-                )
-              }
-            />
-          )}
-          <ExecutionResults
-            detail={detail}
-            follow={follow}
-            openArtifact={openArtifact}
-            busy={busy}
-          />
-          <details>
-            <summary>原始选择与实际目标</summary>
-            <h3>QA 选择</h3>
-            <pre>{JSON.stringify(task.requestedTarget, null, 2)}</pre>
-            <h3>执行器确认</h3>
-            <pre>
-              {task.actualTarget
-                ? JSON.stringify(task.actualTarget, null, 2)
-                : "尚未确认实际目标"}
-            </pre>
-          </details>
-          {detail.record && (
-            <details>
-              <summary>本轮集合与取值快照</summary>
-              <p>{detail.record.request.collection.title}</p>
-              <CollectionSnapshot
-                collection={detail.record.request.collection}
-                definitions={detail.record.cases}
+        <div className={build ? "studio-result-layout" : undefined}>
+          <div>
+            {progress ? (
+              <BuildProgressPanel progress={progress} />
+            ) : (
+              <>
+                <p role="status" className={"task-verdict " + task.outcome}>
+                  {task.phase.label} · {statusLabels[task.outcome]} · 已完成{" "}
+                  {task.counts.completed} / {task.counts.total ?? "待确认"}
+                </p>
+                {task.counts.total === null ? (
+                  <progress aria-label="等待范围确认" />
+                ) : (
+                  <progress
+                    max={Math.max(1, task.counts.total)}
+                    value={task.counts.completed}
+                    aria-label="任务进度"
+                  />
+                )}
+              </>
+            )}
+            {task.errors.length > 0 && (
+              <div role="alert" className="operation-problem">
+                <strong>执行诊断</strong>
+                {task.errors.map((e, i) => (
+                  <p key={i}>{e}</p>
+                ))}
+              </div>
+            )}
+            {task.pluginId === "creator-build" &&
+              task.chainId === "build" &&
+              task.requestedTarget.launchMode === "dashboard" && (
+                <section
+                  className="creator-session-panel"
+                  aria-label="Dashboard 启动面板"
+                >
+                  <h3>Dashboard 启动面板</h3>
+                  <CreatorTaskTargets task={task} />
+                </section>
+              )}
+            {task.targetQueue && (
+              <TargetQueueResults
+                task={task}
+                queue={task.targetQueue}
+                actions={detail.actions ?? []}
+                busy={busy}
+                invoke={(a) =>
+                  void perform(() =>
+                    window.qa.taskAction(reference, {
+                      requestId: crypto.randomUUID(),
+                      actionId: a.id,
+                      targetId: a.targetId,
+                    }),
+                  )
+                }
               />
+            )}
+            <ExecutionResults
+              focusKey={selected?.key}
+              detail={detail}
+              follow={follow}
+              openArtifact={openArtifact}
+              busy={busy}
+            />
+            <details>
+              <summary>原始选择与实际目标</summary>
+              <h3>QA 选择</h3>
+              <pre>{JSON.stringify(task.requestedTarget, null, 2)}</pre>
+              <h3>执行器确认</h3>
+              <pre>
+                {task.actualTarget
+                  ? JSON.stringify(task.actualTarget, null, 2)
+                  : "尚未确认实际目标"}
+              </pre>
             </details>
+            {detail.record && (
+              <details>
+                <summary>本轮集合与取值快照</summary>
+                <p>{detail.record.request.collection.title}</p>
+                <CollectionSnapshot
+                  collection={detail.record.request.collection}
+                  definitions={detail.record.cases}
+                />
+              </details>
+            )}
+            {!!detail.record?.artifacts.length && (
+              <section>
+                <h2>原始报告与文件</h2>
+                {detail.record.artifacts.map((a) => (
+                  <div key={a.id}>
+                    <span>{a.title}</span>
+                    {a.error ? (
+                      <p className="error-text">{a.error}</p>
+                    ) : (
+                      <button disabled={busy} onClick={() => openArtifact(a)}>
+                        查看
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </section>
+            )}
+            <details>
+              <summary>执行日志</summary>
+              <pre className="raw-result">{detail.logs || "尚无日志"}</pre>
+            </details>
+          </div>
+          {build && (
+            <aside className="studio-run-monitor">
+              <h2>本轮执行项</h2>
+              <div>
+                {rows.map((r, i) => (
+                  <button
+                    key={r.key}
+                    aria-pressed={selected?.key === r.key}
+                    onClick={() => setSelectedResult(r.key)}
+                  >
+                    <strong>
+                      {i + 1}. {r.title}
+                    </strong>
+                    <small>{statusLabels[r.status]}</small>
+                  </button>
+                ))}
+              </div>
+              {stopControl}
+            </aside>
           )}
-          {detail.record && (
-            <section>
-              <h2>原始报告与文件</h2>
-              {detail.record.artifacts.map((a) => (
-                <div key={a.id}>
-                  <span>{a.title}</span>
-                  {a.error ? (
-                    <p className="error-text">{a.error}</p>
-                  ) : (
-                    <button disabled={busy} onClick={() => openArtifact(a)}>
-                      查看
-                    </button>
-                  )}
-                </div>
-              ))}
-            </section>
-          )}
-          <details>
-            <summary>执行日志</summary>
-            <pre className="raw-result">{detail.logs || "尚无日志"}</pre>
-          </details>
-        </>
+        </div>
       )}
       {report && (
         <OriginalReport {...report} close={() => setReport(undefined)} />

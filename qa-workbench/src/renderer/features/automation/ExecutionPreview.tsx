@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
   collectionMembers,
   type CaseDefinition,
@@ -7,6 +8,8 @@ import {
 } from "@qa/automation-contracts";
 import { comparisonKeys, SelectedValues } from "./CollectionSnapshot";
 import { statusLabels } from "./presentation";
+import type { BuildOrigins } from "./buildStudioModel";
+import { memberValues } from "./CollectionSnapshot";
 
 export function ExecutionPreview({
   plan,
@@ -17,6 +20,8 @@ export function ExecutionPreview({
   adjust,
   previewReady,
   start,
+  origins,
+  actionHost,
 }: {
   plan: TaskPreview;
   collection: Collection;
@@ -26,6 +31,8 @@ export function ExecutionPreview({
   adjust: (group?: string, member?: string) => void;
   previewReady: (subset: Collection) => void;
   start: () => void;
+  origins?: BuildOrigins;
+  actionHost?: HTMLElement | null;
 }) {
   const region = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -57,6 +64,26 @@ export function ExecutionPreview({
       </p>
     );
   }
+  const actions = (
+    <footer className="toolbar review-actions">
+      <button onClick={() => adjust()}>返回调整</button>
+      {groups && ready.size > 0 && ready.size < groups.length && (
+        <button
+          onClick={() =>
+            previewReady({
+              ...collection,
+              groups: groups.filter((g) => ready.has(g.groupId)),
+            })
+          }
+        >
+          仅预览就绪组
+        </button>
+      )}
+      <button className="primary" disabled={!plan.canStart} onClick={start}>
+        开始执行
+      </button>
+    </footer>
+  );
   return (
     <section
       ref={region}
@@ -120,6 +147,23 @@ export function ExecutionPreview({
               return (
                 <div className="review-member-values" key={member.instanceId}>
                   <strong>{definition?.title || member.caseId}</strong>
+                  {origins && (
+                    <small className="studio-origin">
+                      {origins[member.instanceId]
+                        ? "来自 " +
+                          origins[member.instanceId].label +
+                          (JSON.stringify(
+                            origins[member.instanceId].parameters,
+                          ) !== JSON.stringify(member.parameters)
+                            ? " · 保存值 " +
+                              memberValues(
+                                definition,
+                                origins[member.instanceId].parameters,
+                              )
+                            : "")
+                        : "本轮临时"}
+                    </small>
+                  )}
                   <SelectedValues
                     member={member}
                     definition={definition}
@@ -144,24 +188,7 @@ export function ExecutionPreview({
       {plan.items
         .filter((i) => !groups?.some((g) => g.groupId === i.groupId))
         .map(itemRow)}
-      <footer className="toolbar review-actions">
-        <button onClick={() => adjust()}>返回调整</button>
-        {groups && ready.size > 0 && ready.size < groups.length && (
-          <button
-            onClick={() =>
-              previewReady({
-                ...collection,
-                groups: groups.filter((g) => ready.has(g.groupId)),
-              })
-            }
-          >
-            仅预览就绪组
-          </button>
-        )}
-        <button className="primary" disabled={!plan.canStart} onClick={start}>
-          开始执行
-        </button>
-      </footer>
+      {actionHost ? createPortal(actions, actionHost) : actions}
     </section>
   );
 }

@@ -3,6 +3,8 @@
 const { readCaseFields, selectableFields, fieldDiagnostics } = require('../configuration/live-case-observation');
 const { readFormPresentation, readPlatformCards, matchPlatformCards } = require('../configuration/form-observation');
 const { checkWebEntryPoint } = require('../evidence/build-output-path');
+const { agcPlatform, agcMaterialEntry, supportsAgcMaterial } = require('../configuration/agc-material');
+const { isAndroidBuildPlatform } = require('../configuration/android-api-level');
 const { isDeepStrictEqual } = require('util');
 
 function frameTree(root) {
@@ -145,7 +147,8 @@ async function collectObservation(input, api, adapter) {
         originalCard = currentFormCard(catalog, adapter, initial);
         if (initial.route === 'form' && !originalCard) throw new Error('OBSERVATION_ORIGINAL_FORM_UNVERIFIED');
         const useCurrent = originalCard && platformIds?.length === 1
-            && platformIds[0] === originalCard.id && registered.includes(originalCard.id);
+            && platformIds[0] === originalCard.id && registered.includes(originalCard.id)
+            && !(input.refreshAndroidForm && isAndroidBuildPlatform(originalCard.id));
         owned = initial;
         if (useCurrent) mapped.push(originalCard);
         const selectedCategories = new Set(catalog.platforms
@@ -203,7 +206,7 @@ async function collectObservation(input, api, adapter) {
                 const observed = await readCaseFields(frame, row.form, row.schema, input.identity, platform, null, async () => {
                     if (!await ownsForm()) throw Object.assign(new Error('OBSERVATION_FORM_CHANGED'), { stopObservation: true });
                     await api('guard');
-                });
+                }, { sdkPending: input.androidToolsPending?.includes('sdkPath') });
                 row.editableFields = selectableFields(observed);
                 row.fieldDiagnostics = fieldDiagnostics(observed, row.schema, row.form, row.editableFields);
                 if (!isDeepStrictEqual(await adapter.navigation(), owned)) {
@@ -234,6 +237,36 @@ function stepTargets(testCase) {
     return Object.fromEntries(testCase.intent.steps.map(({ purpose, target }) => [purpose, target]));
 }
 
+async function applyProjectMaterial(entry, { material, projectPath, api, caseId, adapter, card, schema, ownsForm }) {
+    return entry.prepare({
+        projectPath,
+        material,
+        waitFor,
+        async state() {
+            await waitFor(async () => {
+                if (!await ownsForm()) throw new Error('CASE_FORM_CHANGED');
+                const bound = await readBoundForm(adapter, card, schema);
+                return bound?.fields.some(field => field.key === entry.field && field.visible);
+            });
+            return api(entry.readState, [caseId]);
+        },
+        async importConfig(path, started) {
+            const frame = await waitFor(() => visibleForm(adapter.root));
+            const control = frame.locator('[id=' + JSON.stringify(entry.control) + ']').filter({ visible: true });
+            if (await control.count() !== 1 || !await control.isEditable()) {
+                throw new Error('Builder 的 ' + entry.title + '控件不可编辑');
+            }
+            if (!await ownsForm()) throw new Error('CASE_FORM_CHANGED');
+            if ((await api('task-state')).stopRequested) {
+                throw Object.assign(new Error('RUN_STOP_REQUESTED'), { code: 'RUN_STOP_REQUESTED' });
+            }
+            started();
+            await control.fill(path);
+            await control.press('Tab');
+        },
+    });
+}
+
 async function buildObservedCase(page, input, api, adapter, identity, testCase) {
     const { applyObservedCase } = require('../configuration/apply-observed-case');
     const { bindCaseSteps } = require('../planning/case-generation');
@@ -241,14 +274,19 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
     const { waitForSubmittedTask, followSubmittedTask } = require('./task-submission');
     const { categoryId, platformId } = testCase.platform;
     let initial, originalCard, configuration, diagnostics, restoreConfiguration, receipt, submissionReceipt, attempted = false, owned;
+    let agcMaterial;
     let linkedTasks = [];
     try {
+        if (isAndroidBuildPlatform(platformId) && input.androidToolsPending?.length) {
+            throw new Error('Android SDK / NDK 设置写入待确认，本项暂缓');
+        }
         initial = await readNavigation(adapter);
         originalCard = currentFormCard(input.catalog, adapter, initial);
         if (!input.registered.includes(platformId)) throw new Error('CASE_PLATFORM_UNAVAILABLE');
         await api('guard');
         let card = originalCard;
-        if (!initial.rebuild && card?.id === platformId && card.category === categoryId) owned = initial;
+        if (!initial.rebuild && card?.id === platformId && card.category === categoryId
+            && !(input.refreshAndroidForm && isAndroidBuildPlatform(platformId))) owned = initial;
         else {
             await adapter.openCategory(categoryId);
             owned = await adapter.navigation();
@@ -270,7 +308,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         const schema = await readOwnedSchema(platformId, ownsForm, api);
         const targets = stepTargets(testCase);
         const form = await captureCaseForm(adapter, card, schema, identity, targets, ownsForm);
-        const frame = await waitFor(() => visibleForm(adapter.root));
+        let frame = await waitFor(() => visibleForm(adapter.root));
         await api('guard');
         const observed = await readCaseFields(frame, form, schema, identity, testCase.platform, targets);
         const generated = bindCaseSteps(testCase, observed);
@@ -282,6 +320,32 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         // existing saved-field and native receipt checks without writing the locked switch.
         for (const requirement of runnable.requirements) expected.remote = requirement.value;
         await api('resolve-build', [testCase.id, expected]);
+        const material = testCase.intent.agcMaterial;
+        const nativeAgc = supportsAgcMaterial(schema);
+        if (material && nativeAgc) {
+            agcMaterial = await applyProjectMaterial(agcMaterialEntry, {
+                material, projectPath: identity.projectPath, api, caseId: testCase.id, adapter, card, schema, ownsForm,
+            });
+            const packageName = 'packages.android.packageName';
+            const packageStep = testCase.intent.steps.find(step => step.purpose === packageName);
+            if (agcMaterial.status === 'imported' && packageStep) {
+                // Builder can synchronize packageName from the newly imported material.
+                const targeted = { [packageName]: packageStep.target };
+                const changedForm = await captureCaseForm(adapter, card, schema, identity, targeted, ownsForm);
+                frame = await waitFor(() => visibleForm(adapter.root));
+                const updated = await readCaseFields(frame, changedForm, schema, identity, testCase.platform, targeted);
+                const rebound = bindCaseSteps({ ...testCase, intent: { ...testCase.intent, steps: [packageStep] } }, updated);
+                diagnostics.push(...rebound.diagnostics);
+                const operation = rebound.caseDefinition?.operations[0];
+                if (!operation) throw new Error(rebound.diagnostics[0]?.reason || 'AGC_PACKAGE_NAME_UNVERIFIED');
+                runnable.operations = runnable.operations.map(field => field.purpose === packageName ? operation : field);
+                observed.template[packageName] = updated.template[packageName];
+            }
+        } else if (nativeAgc || platformId === agcPlatform || material?.required) {
+            const reason = material ? '当前 Builder 未注册原生 AGC 配置文件入口' : 'AGC 配置交由 Builder 原生检查';
+            agcMaterial = { status: material?.required ? 'blocked' : 'skipped', reason };
+            if (material?.required) throw new Error(reason);
+        }
         configuration = await applyObservedCase({ testCase: runnable, identity, page, frame, template: observed.template, api, waitFor, ownsForm,
             onRecovery: restore => { restoreConfiguration = restore; } });
         configuration.retained = runnable.retained;
@@ -313,12 +377,14 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
         else if (submissionReceipt.parametersMatch === false || !receipt.parametersMatch) reason = 'BUILD_TASK_PARAMETERS_CHANGED';
         else reason = artifactCheck?.reason;
         return { outcome: reason ? 'failed' : 'passed', configuration, diagnostics, task: receipt,
+            ...(agcMaterial && { agcMaterial }),
             ...(artifactCheck && { artifactCheck }),
             ...(linkedTasks.length && { linkedTasks }),
             submission: { status: 'submitted', receipt: submissionReceipt },
             ...(reason && { reason }) };
     } catch (error) {
         configuration ||= error.configuration;
+        agcMaterial ||= error.agcMaterial;
         if (error.fieldIssue) {
             if (configuration && error.fieldIssue.stage !== 'binding') (configuration.fieldIssues ||= []).push(error.fieldIssue);
             else (diagnostics ||= []).push(error.fieldIssue);
@@ -341,6 +407,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             submission: submissionReceipt ? { status: 'submitted', receipt: submissionReceipt }
                 : { status: attempted ? 'unknown' : 'not-submitted', evidence: error.details?.submission },
             configuration, diagnostics, configurationRestoration, task: receipt || submissionReceipt,
+            ...(agcMaterial && { agcMaterial }),
             ...(linkedTasks.length && { linkedTasks }),
             reason: error.message, restoration };
     }

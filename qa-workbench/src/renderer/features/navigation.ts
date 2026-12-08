@@ -9,7 +9,14 @@ export type AutomationLocation =
       chainId?: string;
       collectionId?: string;
     }
-  | { view: "editor"; pluginId: string; chainId: string; collectionId: string };
+  | {
+      view: "editor" | "round";
+      studioPage?: "work" | "library" | "history";
+      historyId?: string;
+      pluginId: string;
+      chainId: string;
+      collectionId: string;
+    };
 export type RecordMode = "all" | "manual" | "automation";
 export type CaseLocation = {
   mode: "manual";
@@ -18,18 +25,23 @@ export type CaseLocation = {
   resumeDraft?: boolean;
 };
 export type Page =
-  | { kind: "home" | "manual-entry" }
+  | { kind: "manual-entry" }
   | { kind: "automation-entry"; automation?: AutomationLocation }
   | { kind: "records"; sourceId: string; mode: RecordMode; back: Page }
   | { kind: "case-view" | "case-edit"; location: CaseLocation }
-  | { kind: "manual-run"; id: string; back: Page; reviewing?: boolean }
+  | {
+      kind: "manual-run";
+      id: string;
+      back: Page;
+      reviewing?: boolean;
+      itemId?: string;
+    }
   | { kind: "automation-run"; id: string; pluginId: string; back: Page };
 
 // Return destinations carry their own selection/filter context. They are UI
 // state only and never alter saved runs or introduce a browser history entry.
 export function returnLabel(page: Page): string {
   return {
-    home: "返回工作台",
     "manual-entry": "返回自己测试",
     "automation-entry": "返回自动化入口",
     records: "返回测试记录",

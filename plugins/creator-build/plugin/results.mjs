@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import templates from '../executor/core/configuration/case-templates.js';
+import agc from '../executor/core/configuration/agc-material.js';
 import { chainId, pluginId } from './cases.mjs';
 
 export async function writeJson(directory, name, value) {
@@ -44,7 +45,8 @@ export function applyProgress(task, progress) {
 }
 
 export function applyFieldChecks(item, row, { definition, selection }, aliases, includeDerived = true) {
-    const fields = selection.steps.map(({ purpose, target }) => ({
+    const fields = selection.steps.filter(step =>
+        selection.platform?.platformId !== agc.agcPlatform || step.purpose !== agc.agcConfigField).map(({ purpose, target }) => ({
         purpose, target, key: aliases?.[purpose]?.key || purpose, title: definition.parameters.properties[purpose].title,
     }));
     for (const requirement of includeDerived ? row.configuration?.requirements || [] : []) {
@@ -91,6 +93,15 @@ export function applyFieldChecks(item, row, { definition, selection }, aliases, 
     }
 }
 
+export function applyAgcMaterialCheck(result, row) {
+    if (!row.agcMaterial) return;
+    const { status, reason } = row.agcMaterial;
+    const passed = status === 'existing' || status === 'imported';
+    result.checks.push({ id: 'agc.service-config', title: '华为 AGC 服务配置文件', status: passed ? 'passed' : status,
+        actual: status === 'existing' ? '沿用工程配置' : status === 'imported' ? '已导入并核对内容' : undefined,
+        ...(reason && { reason }) });
+}
+
 export function applyReport(task, plan, report) {
     const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator3' });
     const rows = report.execution?.cases || [];
@@ -112,6 +123,7 @@ export function applyReport(task, plan, report) {
         }
         const { definition, selection } = plan.members.find(m => m.member.instanceId === item.instanceId);
         applyFieldChecks(item, row, { definition, selection }, aliases);
+        applyAgcMaterialCheck(item, row);
         if (row.artifactCheck) {
             const check = row.artifactCheck;
             item.checks.push({ id: 'artifact.index-html', title: 'Web 入口 index.html', status: check.status,

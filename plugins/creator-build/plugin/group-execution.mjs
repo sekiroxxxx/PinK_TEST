@@ -4,7 +4,7 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { applyFieldChecks, writeJson } from './results.mjs';
+import { applyAgcMaterialCheck, applyFieldChecks, writeJson } from './results.mjs';
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
 
@@ -58,6 +58,7 @@ function projectResult(group, members, itemMap, row, report) {
         return;
     }
     group.status = row.outcome === 'not-run' ? 'skipped' : row.outcome;
+    applyAgcMaterialCheck(group, row);
     if (row.task?.failureMessage || row.reason) group.reason = row.task?.failureMessage || row.reason;
     if (row.task) {
         group.nativeTasks = [row.task, ...(row.linkedTasks || [])].map(({ id, state, progress }) =>

@@ -1,4 +1,5 @@
 import {
+  use,
   useRef,
   useState,
   useContext,
@@ -10,6 +11,7 @@ import { createPortal } from "react-dom";
 import { DialogDraftSlot } from "./Dialog";
 import {
   draftFailure,
+  draftsReady,
   draftRevision,
   readStoredDraft,
   storedDraftKeys,
@@ -59,6 +61,7 @@ export function useDraft<T>(
   options: { critical?: boolean } = {},
 ) {
   useDraftRevision();
+  use(draftsReady);
   const critical = options.critical !== false;
   const baseline = useRef(initial);
   const same = (value: T) =>

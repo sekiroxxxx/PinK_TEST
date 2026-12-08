@@ -468,13 +468,7 @@ export function ProjectChooser({
               : "启动后在编辑器中打开工程"}
           </span>
           <button
-            disabled={
-              !project ||
-              !environment ||
-              !environment.softwarePath.trim() ||
-              !environment.projectPath ||
-              picking
-            }
+            disabled={!project || !environment || picking}
             onClick={() => void useTarget()}
           >
             {picking ? "处理中…" : "使用此目标"}
@@ -485,7 +479,8 @@ export function ProjectChooser({
               picking ||
               !project ||
               !environment?.softwarePath.trim() ||
-              !environment?.projectPath
+              (environment.launchMode === "project-argument" &&
+                !environment.projectPath)
             }
             onClick={() => void useTarget(true)}
           >

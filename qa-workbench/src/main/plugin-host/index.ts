@@ -465,7 +465,7 @@ export class PluginHost {
     )
       throw new Error("请等待执行任务收尾后再修改设置");
   }
-  async list() {
+  async list(source?: "archive") {
     const tasks = new Map<string, AutomationTask>();
     const errors = [...this.errors];
     async function historyEntries(directory: string) {
@@ -506,6 +506,13 @@ export class PluginHost {
         }
       }
     }
+    const result = () => ({
+      tasks: [...tasks.values()].sort((a, b) =>
+        b.startedAt.localeCompare(a.startedAt),
+      ),
+      errors,
+    });
+    if (source === "archive") return result();
     const backend = await this.readBackendTasks();
     for (const task of backend.tasks) {
       const key = task.pluginId + ":" + task.id,
@@ -557,19 +564,15 @@ export class PluginHost {
       tasks.set(key, this.observed(summary));
     }
     errors.push(...backend.errors);
-    return {
-      tasks: [...tasks.values()].sort((a, b) =>
-        b.startedAt.localeCompare(a.startedAt),
-      ),
-      errors,
-    };
+    return result();
   }
   async detail(ref: TaskRef): Promise<TaskDetail> {
     ref = taskRefSchema.parse(ref);
     const key = ref.pluginId + ":" + ref.taskId;
     if (!this.directories.has(key) && !this.startedRequests.has(key))
-      await this.list();
+      await this.list("archive");
     let archiveError = "";
+    let archiveFailure: unknown;
     // Finished archives are read directly, independent of installed plugin code.
     try {
       const record = recordSchema.parse(
@@ -590,7 +593,7 @@ export class PluginHost {
         };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-        if (!this.plugins.has(ref.pluginId)) throw e;
+        archiveFailure = e;
         archiveError = "归档读取失败：" + String(e);
       }
     }
@@ -604,9 +607,11 @@ export class PluginHost {
           ref.pluginId,
           ref.taskId,
         );
+        if (archiveError) task.errors.push(archiveError);
         return { task: this.observed(await this.reconcile(task)), logs: "" };
       } catch (e) {
-        if (!plugin || (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        if (!plugin) throw archiveFailure ?? e;
       }
     }
     if (!plugin) throw new Error("执行器未接入");

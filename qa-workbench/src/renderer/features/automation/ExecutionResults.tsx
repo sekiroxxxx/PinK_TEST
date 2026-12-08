@@ -113,11 +113,13 @@ function ResultFacts({
 }
 
 export function ExecutionResults({
+  focusKey,
   detail,
   follow,
   openArtifact,
   busy,
 }: {
+  focusKey?: string;
   detail: TaskDetail;
   follow: (record: AutomationRecord, item: Item) => void;
   openArtifact: (a: Artifact) => void;
@@ -209,11 +211,19 @@ export function ExecutionResults({
         ),
       ]
     : task.groups;
-  if (!groups) return <>{task.items.map(memberRow)}</>;
+  if (!groups)
+    return (
+      <>
+        {task.items
+          .filter((i) => !focusKey || focusKey === "item:" + i.id)
+          .map(memberRow)}
+      </>
+    );
   const groupIds = new Set(groups.map((g) => g.groupId));
   return (
     <>
       {groups.map((g, i) => {
+        if (focusKey && focusKey !== "group:" + g.groupId) return null;
         const result = task.groups?.find((x) => x.groupId === g.groupId);
         const original = frozen?.find((x) => x.groupId === g.groupId);
         const plan = record?.preview.groups?.find(
@@ -292,7 +302,11 @@ export function ExecutionResults({
         );
       })}
       {task.items
-        .filter((item) => !item.groupId || !groupIds.has(item.groupId))
+        .filter(
+          (item) =>
+            (!item.groupId || !groupIds.has(item.groupId)) &&
+            (!focusKey || focusKey === "item:" + item.id),
+        )
         .map(memberRow)}
     </>
   );

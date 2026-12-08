@@ -5,7 +5,10 @@ import type {
 } from "@qa/automation-contracts";
 import { displayValue } from "../structured/contract";
 
-function parameterValue(field: CaseDefinition["parameters"], value: unknown) {
+export function parameterValue(
+  field: CaseDefinition["parameters"],
+  value: unknown,
+) {
   return field.enumLabels?.[String(value)] ?? displayValue(value);
 }
 

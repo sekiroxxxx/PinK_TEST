@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { errors } from 'playwright-core';
 import { deadline, withDeadline } from '../../../connectors/launcher/macos.mjs';
 import builderUi from '../../core/execution/builder-ui.js';
+import openPaasForm from '../../core/configuration/openpaas-form.js';
+import formModel from './form-model.js';
 import history from '../../core/evidence/history-checks.js';
 import taskEvidence from './task-evidence.js';
 
@@ -121,9 +123,21 @@ export async function openBuilder(session) {
                             Object.assign(field, { enum: values, enumDescriptions: labels });
                     }
                 }
-                return schema;
+                const view = platform === 'openpaas' && builtin?.openpaas;
+                return { schema, ...(view && { openPaasView: { deviceOrientation: view.deviceOrientation,
+                    networkTimeout: view.networkTimeout } }) };
             }
             if (kind === 'preferences') return await api.builder.preferences.get(platform);
+            if (kind === 'agc-config-state') {
+                const options = await api.builder.preferences.get(platform);
+                const stored = options?.packages?.['huawei-agc']?.serviceConfigPath;
+                if (typeof stored !== 'string' || !stored) return { present: false, valid: false };
+                const file = Editor.UI?.__protected__?.File || Editor.UI?.File;
+                const path = stored.startsWith('project://') ? file?.resolveToRaw(stored)
+                    : stored.startsWith('file://') ? stored.slice('file://'.length) : stored;
+                const check = await api.builder.checkBuildOption(platform, 'packages.huawei-agc.serviceConfigPath', path || '', options);
+                return { present: true, path, valid: check.valid === true || check.level === 'warn', reason: check.message };
+            }
             if (kind === 'disable-automatic-sud-linkage') {
                 return await api.builder.preferences.update('openpaas', { packages: { openpaas: { autoBuildWithOtherPlatforms: false } } });
             }
@@ -133,9 +147,48 @@ export async function openBuilder(session) {
             api.dispose();
         }
     }, { modulePath: renderer.modulePath, kind, platform }), deadline(8000), 'builder-model');
+
+    async function readFormModel(platform) {
+        return await waitForBuilder(() => view.root.evaluate(({ modulePath, platform }) => {
+            const path = require('path');
+            const root = path.dirname(path.dirname(modulePath));
+            const toggleDebug = require.cache[path.join(root, 'host/index.js')]?.exports.methods?.['change-debug-mode'];
+            if (typeof toggleDebug !== 'function') return { supported: false };
+
+            // Builder exposes its panel host for CDP acceptance. Restore the
+            // debug setting in the same turn and return only form metadata.
+            const restoreDebug = !window.pluginManager;
+            if (restoreDebug) toggleDebug();
+            let panel;
+            try { panel = window.__builderVm; }
+            finally { if (restoreDebug) toggleDebug(); }
+            const controller = panel?._sharedUi?.controller;
+            if (typeof controller?.getSnapshot !== 'function') return null;
+            const snapshot = controller.getSnapshot();
+            if (snapshot?.platform !== platform || snapshot.lockedReason || !snapshot.fields?.length) return null;
+            function descriptor(field) {
+                return {
+                    kind: field.kind, label: field.label, readonly: field.readonly !== undefined && field.readonly !== false,
+                    required: field.required === true, minimum: field.minimum, maximum: field.maximum,
+                    ...(Array.isArray(field.choices) && { choices: field.choices.map(({ value, label }) => ({ value, label })) }),
+                    ...(field.properties && { properties: Object.fromEntries(Object.entries(field.properties)
+                        .map(([key, child]) => [key, descriptor(child)])) }),
+                };
+            }
+            return { supported: true, fields: snapshot.fields.map(field => ({
+                ...descriptor({ ...field.schema, ...field }),
+                id: field.id, hidden: field.hidden === true, unsupported: Boolean(field.unsupportedReason),
+                ...(field.binding && { binding: { pluginId: field.binding.pluginId, key: field.binding.key } }),
+            })) };
+        }, { modulePath: renderer.modulePath, platform }), 'BUILDER_FORM_MODEL_NOT_READY');
+    }
+
     let scenes;
     async function readSchema(platform) {
-        const schema = await callBuilderModel('schema', platform);
+        const { schema, openPaasView } = await callBuilderModel('schema', platform);
+        const model = await readFormModel(platform);
+        if (model.supported) formModel.projectBuilderForm(schema, model.fields);
+        else openPaasForm.projectOpenPaasForm(schema, openPaasView);
         const common = schema?.common?.properties;
         if (!common) return schema;
         if (common.nativeCodeBundleMode && !common.nativeCodeBundleMode.enum) {
@@ -162,6 +215,7 @@ export async function openBuilder(session) {
     const builder = {
         getSupportedPlatforms: () => callBuilderModel('platforms'),
         getPlatformBuildSchema: readSchema,
+        readAgcConfig: platform => callBuilderModel('agc-config-state', platform),
         preferences: {
             get: platform => callBuilderModel('preferences', platform),
             disableAutomaticSudLinkage: () => callBuilderModel('disable-automatic-sud-linkage'),

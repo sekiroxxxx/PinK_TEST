@@ -834,3 +834,53 @@
 .collection-context {
   margin-block: 10px;
 }
+
+.saved-run-shortcut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.saved-run-shortcut .field {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+}
+.saved-run-preparation .automation-target-summary {
+  overflow-wrap: anywhere;
+}
+.saved-run-preparation .review-actions {
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+.run-scope-list {
+  display: grid;
+  gap: 8px;
+  margin-block: 12px;
+}
+.run-scope-list label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.run-parameter-edits {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 10px;
+}
+
+.saved-run-preparation > .section-heading:first-child {
+  margin-top: 6px;
+}
+.saved-run-preparation .section-heading > button {
+  flex-shrink: 0;
+}
+.saved-run-preparation .automation-target-summary > div {
+  min-width: 0;
+}
+.saved-run-preparation .run-scope-values {
+  margin-block: 10px;
+}
