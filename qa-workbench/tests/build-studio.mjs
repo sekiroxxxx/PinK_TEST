@@ -288,9 +288,9 @@ try {
   });
   await unlink(prepareGate);
   await label(studio, "选入设计宽度").waitFor();
-  await buildProgress.getByText("等待 QA 编辑组合").waitFor();
+  await buildProgress.getByText("用例已就绪，可以配置测试组合").waitFor();
   await buildProgress
-    .getByText(/Builder 已可读取.*Builder UI 3.8.7.*Builder Web 1.1.0/)
+    .getByText(/已读取 Builder 配置.*Builder UI 3.8.7.*Builder Web 1.1.0/)
     .waitFor();
   const prepared = (await log()).find((x) => x.action === "prepare");
   assert.equal(prepared.data.target.agcServiceConfigPath, file);

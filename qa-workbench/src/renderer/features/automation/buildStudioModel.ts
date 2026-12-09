@@ -1,12 +1,18 @@
 import {
   collectionMembers,
   type CaseDefinition,
+  type CaseTargets,
   type Collection,
   type CollectionMember,
   type PluginDescriptor,
 } from "@qa/automation-contracts";
 import { z } from "zod";
 import type { SavedCollection } from "../../../domain/automation/collections";
+import {
+  caseTargetRows,
+  targetFingerprint,
+  type TargetCaseDraft,
+} from "../../../domain/automation/targetDrafts";
 import { editorDraftSchema } from "./collectionDrafts";
 
 export type BuildChain = PluginDescriptor["chains"][number];
@@ -111,7 +117,129 @@ export function collectionOrigins(
 export function freshMaterialTarget(target: BuildTarget) {
   const result = { ...target };
   delete result.replaceAgcServiceConfig;
+  if (Array.isArray(result.versionItems)) {
+    result.versionItems = result.versionItems.map((row) =>
+      row && typeof row === "object" ? freshMaterialTarget(row) : row,
+    );
+  }
   return result;
+}
+// An appended saved collection keeps its own target rows and catalogs; colliding
+// local identities get new IDs without changing where the definitions came from.
+function appendTargetSelections(
+  draft: BuildDraft,
+  saved: SavedCollection,
+  descriptor: CaseTargets,
+): BuildDraft {
+  const rows: BuildTarget[] = [],
+    targetDrafts: TargetCaseDraft[] = [];
+  const groups: NonNullable<Collection["groups"]> = [];
+  const origins: BuildOrigins = { ...draft.origins };
+  const groupIds = new Set<string>(),
+    instanceIds = new Set<string>(),
+    targetIds = new Set<string>();
+  function add(
+    value: Pick<
+      BuildDraft,
+      "target" | "collection" | "targetDrafts" | "definitions"
+    >,
+    incoming: boolean,
+  ) {
+    const scoped = Array.isArray(value.target[descriptor.itemsKey]);
+    const legacyId = crypto.randomUUID();
+    const sourceRows = scoped
+      ? caseTargetRows(value.target, descriptor)
+      : [{ ...value.target, [descriptor.itemIdKey]: legacyId }];
+    const mapped = new Map<string, string>();
+    for (const row of sourceRows) {
+      const original = row[descriptor.itemIdKey] as string;
+      const id = targetIds.has(original) ? crypto.randomUUID() : original;
+      targetIds.add(id);
+      mapped.set(original, id);
+      const next = {
+        ...(incoming ? freshMaterialTarget(row) : row),
+        [descriptor.itemIdKey]: id,
+      };
+      rows.push(next);
+      const bucket = value.targetDrafts?.find(
+        (b) => b.targetItemId === original,
+      );
+      if (bucket && !incoming) {
+        targetDrafts.push(bucket);
+        continue;
+      }
+      if (bucket) {
+        const wasPrepared =
+          bucket.preparedFingerprint ===
+          targetFingerprint(row, value.collection.pluginId);
+        const wasCurrent =
+          bucket.attempt?.fingerprint ===
+          targetFingerprint(row, value.collection.pluginId);
+        targetDrafts.push({
+          ...bucket,
+          targetItemId: id,
+          preparedFingerprint: wasPrepared
+            ? targetFingerprint(next, value.collection.pluginId)
+            : undefined,
+          attempt:
+            wasCurrent && bucket.attempt?.status
+              ? {
+                  ...bucket.attempt,
+                  fingerprint: targetFingerprint(
+                    next,
+                    value.collection.pluginId,
+                  ),
+                }
+              : undefined,
+        });
+      } else {
+        targetDrafts.push({
+          targetItemId: id,
+          definitions: value.definitions ?? [],
+        });
+      }
+    }
+    for (const original of asGroups(
+      value.collection,
+      value.definitions ?? [],
+    )) {
+      const targetItemId = mapped.get(original.targetItemId ?? legacyId);
+      if (!targetItemId) throw new Error("保存的组合缺少对应目标项");
+      const groupId = groupIds.has(original.groupId)
+        ? crypto.randomUUID()
+        : original.groupId;
+      groupIds.add(groupId);
+      const members = original.members.map((m) => {
+        const instanceId = instanceIds.has(m.instanceId)
+          ? crypto.randomUUID()
+          : m.instanceId;
+        instanceIds.add(instanceId);
+        if (incoming)
+          origins[instanceId] = {
+            label: saved.collection.title,
+            parameters: m.parameters,
+          };
+        return { ...m, instanceId };
+      });
+      groups.push({ ...original, groupId, targetItemId, members });
+    }
+  }
+  if (
+    draft.collection.groups?.length ||
+    draft.collection.cases.length ||
+    draft.targetDrafts?.length
+  )
+    add(draft, false);
+  add(saved, true);
+  return {
+    ...draft,
+    collection: { ...draft.collection, cases: [], groups },
+    caseTargets: descriptor,
+    target: { [descriptor.itemsKey]: rows },
+    targetDrafts,
+    definitions: [],
+    origins,
+  };
 }
 export function loadBuildSelection(
   draft: BuildDraft,
@@ -126,6 +254,27 @@ export function loadBuildSelection(
     throw new Error("请选择当前链路的集合");
   if (append && incoming.revision !== base.revision)
     throw new Error("集合来源修订不同，请先在集合编辑中核对");
+  if (append && (draft.caseTargets || saved.caseTargets)) {
+    const descriptor = saved.caseTargets ?? draft.caseTargets!;
+    if (
+      draft.caseTargets &&
+      (draft.caseTargets.itemsKey !== descriptor.itemsKey ||
+        draft.caseTargets.itemIdKey !== descriptor.itemIdKey)
+    )
+      throw new Error("集合的目标描述不同，无法追加");
+    return appendTargetSelections(draft, saved, descriptor);
+  }
+  if (!append && saved.caseTargets)
+    return {
+      ...draft,
+      target: freshMaterialTarget(structuredClone(saved.target)),
+      caseTargets: saved.caseTargets,
+      targetDrafts: structuredClone(saved.targetDrafts ?? []),
+      collection: incoming,
+      definitions: [],
+      origins: collectionOrigins(incoming, saved.collection.title),
+      excluded: [],
+    };
   const existing = append ? collectionMembers(base) : [];
   const used = collectionMembers(incoming);
   const definitions = dynamic
@@ -191,6 +340,12 @@ export function loadBuildSelection(
     );
   return {
     ...draft,
+    ...(draft.caseTargets &&
+      !append && {
+        caseTargets: undefined,
+        targetDrafts: undefined,
+        target: freshMaterialTarget(structuredClone(saved.target)),
+      }),
     collection,
     origins,
     excluded: append ? draft.excluded : [],

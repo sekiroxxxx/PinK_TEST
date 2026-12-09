@@ -59,6 +59,18 @@ npm run build
 
 发起预览时，`TaskRequest.definitions` 只附选中动态成员所用的定义，每个成员通过 `caseId` 和 `caseRevision` 对应到唯一快照。参数中不存在某个键表示未选，显式 `false` 保留为布尔值。本轮目标由 `TaskRequest.target` 指定，适用性由执行器在本轮核验。返回结果时，执行项的 `instanceId` 指向集合成员，`id` 标识执行项；同一项下可以分别展示字段检查、原生任务、产物和证据。
 
+### 多目标用例
+
+在 `selectionMode: "cases"` 的链路可用 `caseTargets: {itemsKey, itemIdKey, resultFields?}` 声明有序目标项。Creator 的目标输入为 `target.versionItems`，`versionItemId` 标识每一项。公共字段 `targetItemId` 引用同一个编号，安装版本、工程路径和平台名称仍由插件解释。单目标客户端继续使用原有请求。
+
+一次 `prepareCases({chainId, targetItemId, requestId, target})` 获取一项的目录。响应原样回传两个编号，宿主核对后草稿再按当前目标和请求接收，迟到响应不能覆盖新请求。目录、实际接入状态和执行权分别记录。普通缺项用 `diagnostics` 定位。控制权或收尾不明时，执行器可在准备回报中返回 `dispatchHold: {reason}`，停止新的自动派发；该事实不授予新的操作权。
+
+多目标预览的组带 `targetItemId`，成员继承所属目标。请求使用 `targetDefinitions: [{targetItemId, definitions}]` 提交本次所选快照，和单目标的 `definitions` 互斥。每个目标内部按 `caseId`、`caseRevision` 核对，可与其他目标包含同名但不同修订的用例。版本项顺序优先，同项内沿用组的相对顺序。组、预期执行项、预览明细、实际组和实际执行项都回传 `targetItemId`。构建任务保留 `caseTargets` 描述及按目标项编号回报的现场事实。
+
+新归档使用 `request.targetDefinitions` 核对已选定义，`record.cases` 为一个空数组；旧归档仍使用 `record.cases`。按目标和组关联原生任务及证据，同一原生编号可出现在不同目标。回报的先后顺序不改变归属。宿主发现漏项或串项时保留原始归档及仍可读取的证据。
+
+共享样例位于 `tests/fixtures/case-targets.mjs`。运行 `npm test` 可验证样例和旧单目标合同。
+
 ## 任务与归档
 
 目标队列由插件在链路描述中声明 `targetQueue: { itemsKey, itemIdKey, resultFields? }`。工作台通过目标 schema 生成有序表单，增项时分配稳定编号，排序保留编号。请求行位于 `target[itemsKey]`，执行器按同一编号回报 `actualTarget[itemsKey]`。任务快照同时保存 `targetQueue` 和展示字段，使插件移除后的结果页仍能逐项回看。准入、串行派发和收尾由插件执行。

@@ -1,6 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { deadline, waitFor, withDeadline } from '../../../connectors/launcher/macos.mjs';
+import { deadline, waitFor, withDeadline } from '../../../connectors/launcher/common.mjs';
 
 const tools = [
     { field: 'sdkPath', preference: 'androidSDK', title: 'Android SDK' },

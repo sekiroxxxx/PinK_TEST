@@ -4,7 +4,7 @@ const { createHash } = require('crypto');
 const { isDeepStrictEqual } = require('util');
 const { collectObservation, buildPlan, waitFor, visibleForm } = require('./builder-ui');
 const { navigationAdapter } = require('../../adapters/creator3/navigation');
-const { isTerminalState } = require('../evidence/history-checks');
+const { queueIsIdle, activeQueueError, activeQueueCode } = require('../evidence/history-checks');
 const { fieldDefinitions, readFieldValue } = require('../configuration/case-fields');
 const { prepareBuildIntent } = require('../planning/prepare-plan');
 const { buildPlatformScope } = require('../planning/build-platform-scope');
@@ -79,17 +79,19 @@ function normalizeCatalog(catalog) {
 
 async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog,
     refreshAndroidForm, androidToolsPending = [],
-    openCategory, openPlatform, readCategory, readNative, readQueue }) {
+    openCategory, openPlatform, readCategory, readNative, readQueue, createNavigationAdapter = navigationAdapter }) {
     const report = { kind: 'creator-builder-observation', formatVersion: 1, status: 'failed', buildSubmitted: false,
         identity: { creatorVersion: host.version, os: host.os, builderUiVersion: host.builderUiVersion,
             builderWebVersion: host.builderWebVersion, projectPath: host.projectPath },
         startedAt: new Date().toISOString(), tasks: {}, restoration: { status: 'not-needed' } };
     const identity = { ...report.identity, adapter: 'creator' + host.version[0] };
     const readTasks = async ({ allowActive = false } = {}) => {
-        const { tasks, free } = await readQueue();
-        const idle = free && tasks.every(task => isTerminalState(task.state));
-        if (!allowActive && !idle) throw new Error('OBSERVATION_TASK_STATE_UNSAFE');
+        const queue = await readQueue();
+        const idle = queueIsIdle(queue);
+        if (!allowActive && !idle) throw activeQueueError();
+        const { tasks } = queue;
         const native = await readNative(tasks.length, { allowActive });
+        if (!allowActive && native.idle === false) throw new Error('OBSERVATION_NATIVE_TASK_STATE_UNSAFE');
         return { tasks, native, idle: idle && native.idle !== false, taskIds: tasks.map(task => String(task.id)), summary: {
             api: summarizeTasks(tasks.slice().sort((a, b) => String(a.id).localeCompare(String(b.id))), tasks.length),
             native: summarizeTasks(native.records, native.count),
@@ -101,21 +103,23 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
     const newTasks = records => Object.keys(records).filter(id => !Object.prototype.hasOwnProperty.call(baseline.native.taskRecords, id));
     function assertBuildScope(current) {
         const added = newTasks(current.native.taskRecords);
-        const historyValid = Object.entries(baseline.native.taskRecords).every(([id, task]) => isDeepStrictEqual(current.native.taskRecords[id], task));
+        const evicted = new Set(build.evictedTaskIds?.(baseline.native, current.native));
+        const historyValid = Object.entries(baseline.native.taskRecords).every(([id, task]) => {
+            if (evicted.has(id)) return !Object.hasOwn(current.native.taskRecords, id);
+            return isDeepStrictEqual(current.native.taskRecords[id], task);
+        });
         if (added.length > 2 || current.taskIds.filter(id => !baseline.taskIds.includes(id)).length > 2 || !historyValid) {
             throw new Error('BUILD_TASK_SET_CHANGED');
         }
-        return added;
-    }
-    function orderedRecords(current) {
-        const records = assertBuildScope(current).map(id => current.native.taskRecords[id]);
-        return orderBuildRecords(records, prepared, build);
+        const records = added.map(id => current.native.taskRecords[id]);
+        return { records, evicted };
     }
     function readReceipts() {
         return readBuildReceipts({
             readNative: () => readNative(baseline.taskIds.length, { allowActive: true }),
             readRecentTasks: async () => (await readQueue()).tasks,
-            baselineTaskIds: baseline.taskIds, assertScope: current => orderedRecords(current).map(record => record.id),
+            baselineTaskIds: baseline.taskIds,
+            assertScope: current => orderBuildRecords(assertBuildScope(current).records, prepared, build).map(record => record.id),
             isNativeSettled: build.isNativeSettled,
             receipt: (record, task, index) => build.receipt(record, task, prepared, index > 0),
         });
@@ -125,10 +129,11 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         if (receipts[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
         if (receipts.every(task => task.state !== 'running')) {
             const current = await readTasks({ allowActive: true });
-            const records = orderedRecords(current);
+            const scope = assertBuildScope(current);
+            const records = orderBuildRecords(scope.records, prepared, build);
             if (records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
             const ids = records.map(record => record.id);
-            const expectedIds = [...baseline.taskIds, ...ids];
+            const expectedIds = [...baseline.taskIds.filter(id => !scope.evicted.has(id)), ...ids];
             const currentIds = new Set(current.taskIds);
             const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
             receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0));
@@ -152,11 +157,12 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         return { task, linkedTasks, settled };
     }
     try {
-        baseline = await readTasks();
-        report.tasks.before = baseline.summary;
-        if (build && !isDeepStrictEqual(baseline.taskIds.slice().sort(), Object.keys(baseline.native.taskRecords).sort())) {
+        const initial = await readTasks();
+        if (build && !isDeepStrictEqual(initial.taskIds.slice().sort(), Object.keys(initial.native.taskRecords).sort())) {
             throw new Error('BUILD_TASK_BASELINE_MISMATCH');
         }
+        baseline = initial;
+        report.tasks.before = baseline.summary;
         const registered = await builder.getSupportedPlatforms();
         if (!Array.isArray(registered) || new Set(registered).size !== registered.length
             || registered.some(id => typeof id !== 'string' || !id)) throw new Error('OBSERVATION_REGISTRY_INVALID');
@@ -242,12 +248,18 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             if (method === 'category' && categories.has(args[0])) return openCategory(args[0]);
             throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
         };
-        const adapter = navigationAdapter(view.root, input, callBuilder, { waitFor, visibleForm });
+        const adapter = createNavigationAdapter(view.root, input, callBuilder, { waitFor, visibleForm });
         const result = plan
             ? await buildPlan(view.page, input, callBuilder, adapter)
             : await collectObservation(input, callBuilder, adapter);
         Object.assign(report, result);
-    } catch (error) { report.error = error.message; }
+    } catch (error) {
+        report.error = error.message;
+        if (!baseline) {
+            report.tasks.error = error.message;
+            if (error.code === activeQueueCode) report.tasks.idle = false;
+        }
+    }
     finally {
         if (report.tasks.before) {
             try {

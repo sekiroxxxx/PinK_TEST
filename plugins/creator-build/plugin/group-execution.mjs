@@ -8,10 +8,11 @@ import { applyAgcMaterialCheck, applyFieldChecks, writeJson } from './results.mj
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
 
-async function snapshotEntry(directory, project, row, relativePath) {
+async function snapshotEntry(directory, project, row, relativePath, file) {
     const check = row.artifactCheck;
-    paths.assertProjectOutput(project, row.task.outputPath, { mustExist: true });
-    if (join(row.task.outputPath, 'index.html') !== check.path) throw new Error('入口文件与本组任务目录不匹配');
+    const source = join(row.task.outputPath, file);
+    paths.assertProjectOutput(project, dirname(source), { mustExist: true });
+    if (source !== check.path) throw new Error('入口文件与本组任务目录不匹配');
     const destination = join(directory, relativePath), temporary = destination + '.' + randomUUID() + '.tmp';
     await mkdir(dirname(destination), { recursive: true });
     const handle = await open(check.path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -67,9 +68,10 @@ function projectResult(group, members, itemMap, row, report) {
             : row.task.state === 'failed' ? 'failed' : 'unknown', expected: 'success', actual: row.task.state });
     }
     if (row.linkedTasks?.some(t => t.state === 'failed')) { group.status = 'failed'; group.reason ||= '联动任务失败'; }
-    if (row.artifactCheck) group.checks.push({ id: 'artifact.index-html', title: 'Web 入口 index.html',
+    if (row.artifactCheck) group.checks.push({ id: row.artifactCheck.file ? 'artifact.entry' : 'artifact.index-html',
+        title: row.artifactCheck.title || 'Web 入口 index.html',
         status: row.artifactCheck.status, expected: '非空普通文件', actual: row.artifactCheck.size ?? row.artifactCheck.reason });
-    const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator3' });
+    const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator' + report.identity?.creatorVersion?.[0] });
     const explicitRemote = members.some(m => m.selection.steps.some(step => step.purpose === 'remote'));
     for (const member of members) {
         const item = itemMap.get(member.member.instanceId);
@@ -101,16 +103,17 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
         const halted = report.execution?.status === 'halted' && report.execution.reason !== 'RUN_STOP_REQUESTED';
         if (report.buildSubmitted === null || report.tasks?.error || report.tasks?.idle === false || row?.outcome === 'unknown' || halted
             || (!row && report.buildSubmitted !== false)) unsafe = report.tasks?.error || row?.reason || report.execution?.reason || '本组提交或归属状态不明';
-        const base = 'groups/' + group.groupId;
+        const base = (plan.targetItemId ? 'targets/' + plan.targetItemId + '/' : '') + 'groups/' + group.groupId;
         const entry = { groupId: group.groupId, instanceIds: unit.members.map(m => m.member.instanceId), report };
         let archiveError;
         if (row?.artifactCheck?.status === 'passed') {
             try {
                 if (!/^[a-z0-9][\w.-]{0,199}$/i.test(row.task.id)) throw new Error('原生任务编号无效');
-                const path = base + '/' + row.task.id + '/index.html';
-                entry.entrySnapshot = await snapshotEntry(directory, plan.target.projectPath, row, path);
+                const file = row.artifactCheck.file || 'index.html';
+                const path = base + '/' + row.task.id + '/' + file;
+                entry.entrySnapshot = await snapshotEntry(directory, plan.target.projectPath, row, path, file);
                 group.evidence.push({ title: '本组入口文件快照', path });
-                artifacts.push({ id: 'entry-' + group.groupId, title: group.title + ' · index.html', kind: 'evidence', path });
+                artifacts.push({ id: 'entry-' + group.groupId, title: group.title + ' · ' + file, kind: 'evidence', path });
             } catch (error) { archiveError = '入口文件快照失败：' + error.message; }
         }
         try {

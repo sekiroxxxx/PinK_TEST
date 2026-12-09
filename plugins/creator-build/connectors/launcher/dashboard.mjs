@@ -1,12 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import {
-  LaunchError, cdpArgs, hasProjectArgument, isExecutable, processes, remaining, waitFor, withDeadline,
-} from './macos.mjs';
+import { LaunchError, cdpArgs, remaining, waitFor, withDeadline } from './common.mjs';
 
 // Executed in the verified Dashboard renderer. Keep all arguments explicit.
 export async function dashboardRequest({
-  action, appPath, version, project, portArgs, directory, name, dashboardRender, onlineTemplate, requireRegistered,
+  action, appPath, resourcesPath, version, project, portArgs, directory, name, dashboardRender, onlineTemplate, requireRegistered,
 }) {
   const req = globalThis.require;
   const ipc = req('@base/electron-base-ipc');
@@ -72,8 +70,9 @@ export async function dashboardRequest({
         throw new Error('测试工程必须使用独立的新目录');
 
       if (!onlineTemplate) {
-        const templateRoot = real(path.join(appPath, 'Contents', 'Resources', 'templates'));
-        if (!templateRoot || !templateRoot.startsWith(appPath + '/'))
+        const templateRoot = real(path.join(resourcesPath, 'templates'));
+        const relative = templateRoot && path.relative(appPath, templateRoot);
+        if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
           throw new Error('指定安装缺少本地模板目录');
         const candidates = await send('lib-template:queryEditorTemplate', version);
         const matches = new Set((Array.isArray(candidates) ? candidates : []).flatMap(item => {
@@ -195,10 +194,10 @@ async function projectPid(project) {
   } catch { return null; }
 }
 
-export function dashboardDriver(page, app, pid) {
+export function dashboardDriver(host, page, app, pid) {
   let queue = Promise.resolve();
   let uncertainStage;
-  const dashboardRender = join(app.appPath, 'Contents', 'Resources', 'cocos.asar', 'dashboard-render', 'dist');
+  const dashboardRender = join(app.resourcesPath, 'cocos.asar', 'dashboard-render', 'dist');
   const request = (input, until, stage = 'dashboard') =>
     withDeadline(() => page.evaluate(dashboardRequest, input), until, stage);
 
@@ -231,7 +230,7 @@ export function dashboardDriver(page, app, pid) {
       remaining(until, 'project-create');
       const result = await dispatch('project-create', async () => {
         const reply = await request({
-          action: 'create', appPath: selected.appPath, version: selected.version,
+          action: 'create', appPath: selected.appPath, resourcesPath: selected.resourcesPath, version: selected.version,
           ...destination, dashboardRender, onlineTemplate,
         }, until, 'project-create');
         if (reply.created && reply.project !== destination.project)
@@ -242,8 +241,8 @@ export function dashboardDriver(page, app, pid) {
       return result.template;
     },
     async launch(selected, { project, projectFlag }, { justCreated, until }) {
-      const before = await processes();
-      if (before.some(p => isExecutable(p, selected.executable) && hasProjectArgument(p, projectFlag, project)))
+      const before = await host.processes();
+      if (before.some(p => host.isExecutable(p, selected.executable) && host.hasProjectArgument(p, projectFlag, project)))
         throw new LaunchError('startup', '选定工程已有运行实例');
       const old = new Set(before.map(process => process.pid));
       remaining(until, 'startup');
@@ -256,10 +255,10 @@ export function dashboardDriver(page, app, pid) {
         const process = await waitFor(async () => {
           const childPid = await projectPid(project);
           if (!childPid || old.has(childPid)) return null;
-          const current = (await processes()).find(entry => entry.pid === childPid);
+          const current = (await host.processes()).find(entry => entry.pid === childPid);
           if (!current) return null;
-          if (!current.startedAt || current.parent !== pid || !isExecutable(current, selected.executable) ||
-              !hasProjectArgument(current, projectFlag, project))
+          if (!current.startedAt || current.parent !== pid || !host.isExecutable(current, selected.executable) ||
+              !host.hasProjectArgument(current, projectFlag, project))
             throw new LaunchError('creator-identity', 'Dashboard 启动记录与目标进程不匹配');
           return current;
         }, until, 'startup');

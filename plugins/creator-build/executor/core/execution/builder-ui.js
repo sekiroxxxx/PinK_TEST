@@ -2,7 +2,7 @@
 
 const { readCaseFields, selectableFields, fieldDiagnostics } = require('../configuration/live-case-observation');
 const { readFormPresentation, readPlatformCards, matchPlatformCards } = require('../configuration/form-observation');
-const { checkWebEntryPoint } = require('../evidence/build-output-path');
+const { checkBuildArtifact } = require('../evidence/build-output-path');
 const { agcPlatform, agcMaterialEntry, supportsAgcMaterial } = require('../configuration/agc-material');
 const { isAndroidBuildPlatform } = require('../configuration/android-api-level');
 const { isDeepStrictEqual } = require('util');
@@ -371,7 +371,7 @@ async function buildObservedCase(page, input, api, adapter, identity, testCase) 
             timeoutMessage: 'BUILD_SUBMISSION_TASK_MISSING', page, privateLabels: [] });
         receipt = await followSubmittedTask({ id: submissionReceipt.id,
             read: id => api('follow-build', [id]), onReceipt(task, linked) { receipt = task; linkedTasks = linked; } });
-        const artifactCheck = checkWebEntryPoint(identity.projectPath, receipt);
+        const artifactCheck = checkBuildArtifact(identity.projectPath, receipt);
         let reason;
         if (receipt.state !== 'success') reason = 'BUILD_TASK_FAILED';
         else if (submissionReceipt.parametersMatch === false || !receipt.parametersMatch) reason = 'BUILD_TASK_PARAMETERS_CHANGED';

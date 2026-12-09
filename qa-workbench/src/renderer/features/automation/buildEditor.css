@@ -701,3 +701,66 @@
 .dashboard-inline-picker .dashboard-installation {
   padding: 7px 8px;
 }
+
+.studio-rail-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 7px;
+  text-align: start;
+  border-color: transparent;
+  background: var(--panel);
+  color: var(--text);
+}
+.studio-rail-disclosure small {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+.studio-platform-category > .studio-rail-disclosure {
+  width: 100%;
+}
+.studio-platform-category > div {
+  margin: 3px 0 6px;
+}
+.studio-platform-chevron {
+  flex: none;
+  width: 10px;
+}
+.studio-platform-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.studio-platform button small {
+  white-space: nowrap;
+}
+.build-version-disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  margin-block: 5px;
+}
+.build-version-disclosure .studio-rail-disclosure {
+  flex: 1;
+}
+.build-version-disclosure > .text-button {
+  flex: none;
+}
+.build-version-folded-summary {
+  display: grid;
+  gap: 3px;
+  padding: 5px 7px;
+  overflow-wrap: anywhere;
+}
+[data-page="build-studio"] .studio-platform-category .studio-platform input {
+  opacity: 1;
+}
+[data-page="build-studio"]
+  .studio-platform-category
+  .studio-platform
+  button
+  small {
+  margin-inline-end: 19px;
+  visibility: visible;
+}

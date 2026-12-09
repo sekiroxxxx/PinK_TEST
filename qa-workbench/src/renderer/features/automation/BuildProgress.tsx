@@ -60,6 +60,8 @@ const readinessPurpose =
 export function buildDraftProgress({
   target,
   setup,
+  fetchLabel,
+  selectMultipleVersions,
   hasDefinitions,
   operation,
   failure,
@@ -70,6 +72,8 @@ export function buildDraftProgress({
 }: {
   target: BuildTarget;
   setup?: "environment" | "dashboard-version" | "direct-version" | "project";
+  fetchLabel: string;
+  selectMultipleVersions: boolean;
   hasDefinitions: boolean;
   operation?: BuildOperation;
   failure?: { operation: BuildOperation; reason: string };
@@ -106,15 +110,15 @@ export function buildDraftProgress({
     milestones.cases = {
       state: preparation.status === "ready" ? "done" : "partial",
       detail:
-        "已返回 " +
+        "已读取 " +
         preparation.definitions.length +
-        " 个平台用例 · 准备阶段零构建",
+        " 个平台的用例 · 构建提交 0 次",
     };
     milestones.readiness = {
       state: preparation.status === "ready" ? "done" : "partial",
       detail: [
         preparation.definitions.length > 0
-          ? "Builder 已可读取"
+          ? "已读取 Builder 配置"
           : "执行器未返回可用目录",
         builderVersions(targetResult),
         preparation.status === "partial"
@@ -169,7 +173,9 @@ export function buildDraftProgress({
         planFailure?.reason ??
         (planFailed ? preview?.reason : undefined) ??
         (preview
-          ? "预计提交 " + (preview.plannedSubmissions ?? "待确认") + " 次构建"
+          ? preview.plannedSubmissions == null
+            ? "构建次数待确认"
+            : "预计构建 " + preview.plannedSubmissions + " 次"
           : "已选 " + scope + " 组"),
       next: operation
         ? "等待执行器回报"
@@ -216,16 +222,28 @@ export function buildDraftProgress({
     return {
       stage: "plan",
       tone: "wait",
-      current: "等待 QA 编辑组合",
+      current:
+        preparation?.status === "ready"
+          ? "用例已就绪，可以配置测试组合"
+          : preparation?.status === "partial"
+            ? "可以为已读取的平台配置测试组合"
+            : "可以继续编辑已保存的测试组合",
       confirmed: milestones.cases?.detail,
-      next: scope ? "预览执行计划并核对本轮提交次数" : "选择平台、字段和执行组",
+      next: scope
+        ? "预览本轮构建，核对测试范围"
+        : "选择平台，添加组合并设置字段",
       milestones,
     };
   const instruction =
     setup === "environment"
       ? ["选择本轮启动方式", "选择 Creator 直启或通过 Dashboard"]
       : setup === "dashboard-version"
-        ? ["等待选择 Creator 版本", "选择单版本构建，或多选版本编排接入队列"]
+        ? [
+            "选择要测试的 Creator 版本",
+            selectMultipleVersions
+              ? "从 Dashboard 勾选本轮要构建的版本"
+              : "选择此目标使用的 Creator 版本",
+          ]
         : setup === "direct-version"
           ? ["等待填写 Creator 版本", "确认实际安装版本后选择工程"]
           : setup === "project"
@@ -234,7 +252,7 @@ export function buildDraftProgress({
                 target.launchMode === "dashboard"
                   ? "等待通过 Dashboard 接入 Creator"
                   : "等待发起 Creator 接入",
-                "点击「接入并获取用例」",
+                "点击「" + fetchLabel + "」",
               ];
   return {
     stage: "connect",

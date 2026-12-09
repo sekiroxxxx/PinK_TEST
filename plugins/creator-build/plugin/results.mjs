@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import templates from '../executor/core/configuration/case-templates.js';
 import agc from '../executor/core/configuration/agc-material.js';
-import { chainId, pluginId } from './cases.mjs';
+import { caseTargets, chainId, pluginId } from './cases.mjs';
 
 export async function writeJson(directory, name, value) {
     await mkdir(directory, { recursive: true });
@@ -18,11 +18,16 @@ export function newTask(plan, version) {
         requestId: plan.preview.requestId, title: plan.request.title, startedAt: new Date().toISOString(),
         lifecycle: 'preparing', outcome: 'pending', phase: { id: 'connecting', label: '接入 Creator' },
         counts: { total: plan.members.length, completed: 0 }, requestedTarget: plan.request.target, errors: [],
-        ...(plan.groups && { groups: plan.groups.map(({ groupId, title }) => ({
-            groupId, title, status: 'pending', checks: [], nativeTasks: [], evidence: [],
+        ...(plan.targets && { caseTargets: { ...caseTargets }, actualTarget: { versionItems: plan.targets.map(item => ({
+            versionItemId: item.targetItemId, requestedVersion: item.target.version,
+            projectPath: item.target.projectPath, launchMode: item.target.launchMode, state: 'pending',
+        })) } }),
+        ...(plan.groups && { groups: plan.groups.map(({ groupId, title, targetItemId }) => ({
+            groupId, title, ...(targetItemId && { targetItemId }), status: 'pending', checks: [], nativeTasks: [], evidence: [],
         })) }),
-        items: plan.members.map(({ member, definition, selection, groupId }) => ({
+        items: plan.members.map(({ member, definition, selection, groupId, targetItemId }) => ({
             ...(groupId && { groupId }),
+            ...(targetItemId && { targetItemId }),
             id: member.instanceId, instanceId: member.instanceId, caseId: member.caseId, title: definition.title,
             target: selection.platform.platformId, status: 'pending', checks: [], nativeTasks: [], evidence: [],
         })) };
@@ -103,7 +108,7 @@ export function applyAgcMaterialCheck(result, row) {
 }
 
 export function applyReport(task, plan, report) {
-    const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator3' });
+    const aliases = templates.caseTemplate({ ...report.identity, adapter: 'creator' + report.identity?.creatorVersion?.[0] });
     const rows = report.execution?.cases || [];
     for (const item of task.items) {
         const row = rows.find(candidate => candidate.platform.platformId === item.target);
@@ -126,7 +131,7 @@ export function applyReport(task, plan, report) {
         applyAgcMaterialCheck(item, row);
         if (row.artifactCheck) {
             const check = row.artifactCheck;
-            item.checks.push({ id: 'artifact.index-html', title: 'Web 入口 index.html', status: check.status,
+            item.checks.push({ id: check.file ? 'artifact.entry' : 'artifact.index-html', title: check.title || 'Web 入口 index.html', status: check.status,
                 expected: '非空普通文件', actual: check.size === undefined ? check.reason : check.size + ' 字节' });
         }
         item.evidence.push({ title: 'Builder 执行记录', path: 'builder-result.json' });

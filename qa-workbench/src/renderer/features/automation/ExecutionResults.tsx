@@ -15,6 +15,18 @@ type EvidenceAccess = {
   artifacts?: Artifact[];
   openArtifact: (a: Artifact) => void;
   busy: boolean;
+  creator: boolean;
+};
+const creatorTaskStates: Record<string, string> = {
+  pending: "等待构建",
+  waiting: "等待构建",
+  processing: "构建中",
+  running: "构建中",
+  success: "成功",
+  failed: "失败",
+  stopped: "已停止",
+  canceled: "已取消",
+  cancelled: "已取消",
 };
 const needsAttention = (status: string) =>
   ["failed", "blocked", "unknown"].includes(status);
@@ -26,6 +38,7 @@ function ResultFacts({
   artifacts,
   openArtifact,
   busy,
+  creator,
   shared,
 }: Pick<ResultGroup, "checks" | "nativeTasks" | "evidence"> &
   EvidenceAccess & { shared?: boolean }) {
@@ -60,7 +73,9 @@ function ResultFacts({
       <div className="review-native-evidence">
         {nativeTasks.map((t) => (
           <p className="review-native" key={t.id}>
-            原生任务 {t.id} · {t.state}
+            {creator ? "Creator 构建任务 #" : "原生任务 "}
+            {t.id} ·{" "}
+            {creator ? (creatorTaskStates[t.state] ?? t.state) : t.state}
             {t.progress !== undefined && t.progress < 1 && (
               <progress
                 aria-label={"原生任务进度 " + t.id}
@@ -92,7 +107,9 @@ function ResultFacts({
                   disabled={busy}
                   onClick={() => openArtifact(artifact)}
                 >
-                  查看{e.title}
+                  {creator && shared && e.title === "同任务产物"
+                    ? "查看此组产物"
+                    : "查看" + e.title}
                 </button>
               )}
             </div>
@@ -114,22 +131,52 @@ function ResultFacts({
 
 export function ExecutionResults({
   focusKey,
+  targetItemId,
   detail,
   follow,
   openArtifact,
   busy,
 }: {
   focusKey?: string;
+  targetItemId?: string;
   detail: TaskDetail;
   follow: (record: AutomationRecord, item: Item) => void;
   openArtifact: (a: Artifact) => void;
   busy: boolean;
 }) {
   const { task, record } = detail;
-  const frozen = record?.request.collection.groups;
-  const members = record ? collectionMembers(record.request.collection) : [];
+  const allFrozen = record?.request.collection.groups;
+  const frozen = allFrozen?.filter(
+    (group) => !targetItemId || group.targetItemId === targetItemId,
+  );
+  const reportedGroups = task.groups?.filter(
+    (group) => !targetItemId || group.targetItemId === targetItemId,
+  );
+  const items = task.items.filter((item) => {
+    if (!targetItemId) return true;
+    if (item.targetItemId !== targetItemId) return false;
+    const originalGroup = allFrozen?.find(
+      (group) => group.groupId === item.groupId,
+    );
+    return !originalGroup || originalGroup.targetItemId === targetItemId;
+  });
+  const definitions = targetItemId
+    ? record?.request.targetDefinitions?.find(
+        (bucket) => bucket.targetItemId === targetItemId,
+      )?.definitions
+    : record?.cases;
+  const members = record
+    ? frozen
+      ? frozen.flatMap((g) => g.members)
+      : collectionMembers(record.request.collection)
+    : [];
   const keys = comparisonKeys(members);
-  const evidenceAccess = { artifacts: record?.artifacts, openArtifact, busy };
+  const evidenceAccess = {
+    artifacts: record?.artifacts,
+    openArtifact,
+    busy,
+    creator: task.pluginId === "creator-build",
+  };
   const selectedMembers = new Map(
     members.map((m) => [m.instanceId, m] as const),
   );
@@ -166,12 +213,18 @@ export function ExecutionResults({
         {linked && !frozen && (
           <SelectedValues
             member={member}
-            definition={record?.cases.find((c) => c.id === member.caseId)}
+            definition={definitions?.find((c) => c.id === member.caseId)}
             keys={keys(member)}
           />
         )}
-        {detail.record?.cases
-          .filter((c) => c.id === item.caseId)
+        {definitions
+          ?.filter(
+            (c) =>
+              c.id === item.caseId &&
+              (!member ||
+                !member.caseRevision ||
+                member.caseRevision === c.revision),
+          )
           .map((definition) => (
             <details key={definition.id}>
               <summary>当轮用例说明</summary>
@@ -206,15 +259,15 @@ export function ExecutionResults({
   const groups = frozen
     ? [
         ...frozen,
-        ...(task.groups ?? []).filter(
+        ...(reportedGroups ?? []).filter(
           (g) => !frozen.some((f) => f.groupId === g.groupId),
         ),
       ]
-    : task.groups;
+    : reportedGroups;
   if (!groups)
     return (
       <>
-        {task.items
+        {items
           .filter((i) => !focusKey || focusKey === "item:" + i.id)
           .map(memberRow)}
       </>
@@ -224,17 +277,20 @@ export function ExecutionResults({
     <>
       {groups.map((g, i) => {
         if (focusKey && focusKey !== "group:" + g.groupId) return null;
-        const result = task.groups?.find((x) => x.groupId === g.groupId);
+        const result = reportedGroups?.find((x) => x.groupId === g.groupId);
         const original = frozen?.find((x) => x.groupId === g.groupId);
         const plan = record?.preview.groups?.find(
-          (x) => x.groupId === g.groupId,
+          (x) =>
+            x.groupId === g.groupId &&
+            (!targetItemId || x.targetItemId === targetItemId),
         );
         const missing =
           task.lifecycle === "finished"
             ? record?.preview.expectedItems?.filter(
                 (e) =>
                   e.groupId === g.groupId &&
-                  !task.items.some(
+                  (!targetItemId || e.targetItemId === targetItemId) &&
+                  !items.some(
                     (item) =>
                       item.id === e.id &&
                       item.groupId === e.groupId &&
@@ -274,7 +330,7 @@ export function ExecutionResults({
               </p>
             ))}
             {original?.members.map((m) => {
-              const def = record?.cases.find(
+              const def = definitions?.find(
                 (c) =>
                   c.id === m.caseId &&
                   (!m.caseRevision || c.revision === m.caseRevision),
@@ -295,13 +351,11 @@ export function ExecutionResults({
                 {...evidenceAccess}
               />
             )}
-            {task.items
-              .filter((item) => item.groupId === g.groupId)
-              .map(memberRow)}
+            {items.filter((item) => item.groupId === g.groupId).map(memberRow)}
           </section>
         );
       })}
-      {task.items
+      {items
         .filter(
           (item) =>
             (!item.groupId || !groupIds.has(item.groupId)) &&

@@ -387,14 +387,14 @@ export function DashboardVersionPicker({
       close: () => void;
     }
   | ({
-      mode: "queue";
+      mode: "queue" | "versionItems";
       apply: (targets: BuildTarget[]) => void;
     } & VersionPickerDisplay)
 )) {
   const group = useId();
   const read = useDashboardReport(path);
   const items = read?.items ?? rememberedDashboardItems(path) ?? [];
-  const multi = purpose.mode === "queue";
+  const multi = !("target" in purpose);
   const [selected, setSelected] = useState(() =>
     multi
       ? []
@@ -408,7 +408,9 @@ export function DashboardVersionPicker({
   const byId = new Map(items.map((item) => [installKey(item), item]));
   const picked = selected.flatMap((id) => byId.get(id) ?? []);
   const title = multi
-    ? "添加接入版本"
+    ? purpose.mode === "versionItems"
+      ? "选择本轮构建版本"
+      : "添加接入版本"
     : purpose.mode === "build"
       ? "选择本轮构建版本"
       : "选择此版本项的 Creator";
@@ -419,8 +421,9 @@ export function DashboardVersionPicker({
       creatorPath: item.path,
       version: item.version,
     }));
-    if (purpose.mode === "queue") purpose.apply(targets);
-    else if (targets[0]) purpose.apply(targets[0]);
+    if ("target" in purpose) {
+      if (targets[0]) purpose.apply(targets[0]);
+    } else purpose.apply(targets);
     if (purpose.inline) setSelected([]);
     else purpose.close();
   }
@@ -431,7 +434,8 @@ export function DashboardVersionPicker({
       disabled={!picked.length || read?.busy}
     >
       {multi
-        ? `加入队列${picked.length ? ` · ${picked.length} 项` : ""}`
+        ? (purpose.mode === "versionItems" ? "加入本轮构建" : "加入队列") +
+          (picked.length ? " · " + picked.length + " 项" : "")
         : purpose.mode === "build"
           ? "用于本轮构建"
           : "用于此版本项"}

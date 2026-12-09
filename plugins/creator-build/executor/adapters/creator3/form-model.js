@@ -63,4 +63,4 @@ function projectBuilderForm(schema, fields) {
     return schema;
 }
 
-module.exports = { projectBuilderForm };
+module.exports = { projectBuilderForm, projectField };

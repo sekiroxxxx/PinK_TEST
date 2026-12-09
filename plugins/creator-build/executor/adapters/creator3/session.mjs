@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { errors } from 'playwright-core';
-import { deadline, withDeadline } from '../../../connectors/launcher/macos.mjs';
+import { deadline, withDeadline } from '../../../connectors/launcher/common.mjs';
 import builderUi from '../../core/execution/builder-ui.js';
 import openPaasForm from '../../core/configuration/openpaas-form.js';
 import formModel from './form-model.js';
@@ -41,6 +41,19 @@ async function findBuilder(browser, editorPage) {
     const matches = views.filter(Boolean);
     if (matches.length > 1) throw new Error('OBSERVATION_WINDOW_AMBIGUOUS');
     return matches[0];
+}
+
+export async function readCreator3Queue(editorPage) {
+    const result = await withDeadline(() => editorPage.evaluate(() =>
+        Editor.Message.request('builder', 'query-tasks-info', { type: 'build' })),
+    deadline(8000), 'builder-queue-read');
+    if (!result?.queue || typeof result.queue !== 'object' || Array.isArray(result.queue)
+        || typeof result.free !== 'boolean') throw new Error('BUILDER_QUEUE_INVALID');
+    const tasks = Object.entries(result.queue).flatMap(([id, task]) => {
+        if (!task || String(task.id) !== id || typeof task.state !== 'string') throw new Error('BUILDER_QUEUE_INVALID');
+        return task.type === 'build' ? [task] : [];
+    });
+    return { tasks, free: result.free };
 }
 
 export async function openBuilder(session) {
@@ -230,18 +243,7 @@ export async function openBuilder(session) {
             version: session.version, os: process.platform, projectPath,
             builderUiVersion: renderer.builderUiVersion, builderWebVersion: web.version,
         },
-        async readQueue() {
-            const result = await withDeadline(() => editorPage.evaluate(() =>
-                Editor.Message.request('builder', 'query-tasks-info', { type: 'build' })),
-            deadline(8000), 'builder-queue-read');
-            if (!result?.queue || typeof result.queue !== 'object' || Array.isArray(result.queue)
-                || typeof result.free !== 'boolean') throw new Error('BUILDER_QUEUE_INVALID');
-            const tasks = Object.entries(result.queue).flatMap(([id, task]) => {
-                if (!task || String(task.id) !== id || typeof task.state !== 'string') throw new Error('BUILDER_QUEUE_INVALID');
-                return task.type === 'build' ? [task] : [];
-            });
-            return { tasks, free: result.free };
-        },
+        readQueue: () => readCreator3Queue(editorPage),
         async readCatalog() {
             const url = new URL('./baseline.json', web.url).href;
             const catalog = await view.root.evaluate(async url => {

@@ -1,0 +1,56 @@
+.build-version-list {
+  min-width: 0;
+}
+.build-version-list h2,
+.build-version-list h3 {
+  margin: 6px 0;
+}
+.build-version-list ol {
+  display: grid;
+  gap: 5px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.build-version-list li > button {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  text-align: start;
+  width: 100%;
+  min-width: 0;
+}
+.build-version-list li > button[aria-pressed="true"] {
+  background: var(--selection);
+}
+.build-version-list li > button small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.build-version-actions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-block: 5px;
+}
+.build-version-facts {
+  display: grid;
+  gap: 4px 14px;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.build-version-facts > div {
+  display: grid;
+  grid-template-columns: 4.6em minmax(0, 1fr);
+  gap: 5px;
+}
+.build-version-facts dt {
+  color: var(--muted);
+}
+.build-version-facts dd {
+  margin: 0;
+}
+.build-version-review + .build-version-review {
+  margin-top: 13px;
+}

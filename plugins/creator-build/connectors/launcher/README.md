@@ -52,8 +52,9 @@ try {
 
 ## 代码与验证
 
-- [index.mjs](index.mjs) 组装入口，[dashboard.mjs](dashboard.mjs) 管理共享原生操作，[project.mjs](project.mjs) 查模板并核对工程。
-- [creator-session.mjs](creator-session.mjs) 核验实际版本和工程，管理连接与会话生命周期。[macos.mjs](macos.mjs) 提供安装和进程相关操作。
+- [index.mjs](index.mjs) 组装入口并选定宿主实现。[macos.mjs](macos.mjs) 识别应用和资源目录，查询进程及监听端口，并回收本轮拥有的进程。
+- [common.mjs](common.mjs) 提供共用的超时、错误阶段和 CDP 协议核验。[creator-session.mjs](creator-session.mjs) 核验页面、实际版本和工程，管理会话生命周期。
+- [dashboard.mjs](dashboard.mjs) 使用安装识别提供的资源目录，负责 Dashboard 请求。[project.mjs](project.mjs) 查模板并核对工程。
 - 在 Creator 插件目录下运行 `node --test connectors/launcher/test/launch.test.mjs`，验证 Dashboard 请求和本机进程归属。
 - 在同一目录使用 Node.js 24 运行 `node --experimental-test-module-mocks --test connectors/launcher/scenarios/usage.mjs`，覆盖 GI 旧版本清单、同工程重接、回收与交接、掉线、PID 变化和派发暂停。
 - 实机验收覆盖 3.8.7 与 2.4.12 的 GI 串行接入、3.8.7 Hello World，以及 Creator 直启。Builder、工作台和完整版本矩阵由后续联调覆盖。原生登录弹窗目前由 QA 处理。

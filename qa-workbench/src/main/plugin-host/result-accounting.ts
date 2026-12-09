@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   collectionMembers,
+  caseTargetIds,
+  queueDescriptorSchema,
+  type CaseTargets,
   type AutomationTask,
   type TaskPreview,
   type TaskRequest,
@@ -9,12 +14,16 @@ import {
 const expectationSchema = z.object({
   id: z.string(),
   title: z.string(),
+  targetItemId: z.string().optional(),
   groupId: z.string().optional(),
   instanceId: z.string().optional(),
   caseId: z.string().optional(),
 });
 const scopeSchema = z.object({
   legacy: z.boolean(),
+  caseTargets: queueDescriptorSchema.optional(),
+  target: z.record(z.string(), z.unknown()).optional(),
+  requestDigest: z.string().optional(),
   items: z.array(expectationSchema),
   groups: z.array(
     z.object({
@@ -22,6 +31,7 @@ const scopeSchema = z.object({
       title: z.string(),
       memberIds: z.array(z.string()),
       scopeId: z.string().optional(),
+      targetItemId: z.string().optional(),
     }),
   ),
 });
@@ -38,14 +48,60 @@ export const receiptSchema = z.object({
 });
 export type ScopeReceipt = z.infer<typeof receiptSchema>;
 
+function requestDigest(request: TaskRequest) {
+  const canonical = JSON.stringify(request, (_key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      return value;
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, value[key]]),
+    );
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+export function hasFinalReport(task: AutomationTask) {
+  return (
+    task.lifecycle === "finished" ||
+    Boolean(task.caseTargets && task.lifecycle === "unknown" && task.finishedAt)
+  );
+}
+function groupsInPlanOrder(request: TaskRequest, descriptor?: CaseTargets) {
+  if (!request.targetDefinitions) return request.collection.groups;
+  if (!descriptor) throw new Error("链路未声明多目标用例能力");
+  const ids = caseTargetIds(request.target, descriptor);
+  const groups = request.collection.groups ?? [];
+  if (
+    request.targetDefinitions.some((t) => !ids.includes(t.targetItemId)) ||
+    groups.some((g) => !g.targetItemId || !ids.includes(g.targetItemId))
+  )
+    throw new Error("组合或定义不属于所选目标项");
+  return ids.flatMap((id) => groups.filter((g) => g.targetItemId === id));
+}
+
 /** A startable grouped preview must account for every selected group and member. */
-export function validateGroupPlan(request: TaskRequest, preview: TaskPreview) {
-  const groups = request.collection.groups;
+export function validateGroupPlan(
+  request: TaskRequest,
+  preview: TaskPreview,
+  descriptor?: CaseTargets,
+) {
+  const groups = groupsInPlanOrder(request, descriptor);
   if (!preview.canStart) return;
   const expected = preview.expectedItems;
   if (expected && new Set(expected.map((i) => i.id)).size !== expected.length)
     throw new Error("预期执行项清单编号重复");
   if (!groups) return;
+  if (
+    request.targetDefinitions &&
+    descriptor &&
+    caseTargetIds(request.target, descriptor).some(
+      (id) => !groups.some((g) => g.targetItemId === id),
+    )
+  )
+    throw new Error("可启动的预览遗漏已选目标项");
+  const targetForGroup = new Map(
+    groups.map((g) => [g.groupId, g.targetItemId]),
+  );
   const summaries = preview.groups ?? [];
   const byId = new Map(
     groups.map((g) => [g.groupId, new Set(g.members.map((m) => m.instanceId))]),
@@ -56,6 +112,7 @@ export function validateGroupPlan(request: TaskRequest, preview: TaskPreview) {
     summaries.some(
       (g, i) =>
         g.groupId !== groups[i].groupId ||
+        g.targetItemId !== groups[i].targetItemId ||
         g.status !== "ready" ||
         (g.title !== undefined && g.title !== groups[i].title),
     )
@@ -67,6 +124,7 @@ export function validateGroupPlan(request: TaskRequest, preview: TaskPreview) {
     if (
       !item.groupId ||
       !item.instanceId ||
+      item.targetItemId !== targetForGroup.get(item.groupId) ||
       !byId.get(item.groupId)?.has(item.instanceId)
     )
       throw new Error("预期执行项与所选组合、成员归属不一致");
@@ -75,11 +133,22 @@ export function validateGroupPlan(request: TaskRequest, preview: TaskPreview) {
   for (const g of groups)
     if (!g.members.length || g.members.some((m) => !planned.has(m.instanceId)))
       throw new Error("可启动的预览漏掉已选组合成员：" + g.title);
-  const expectedIds = new Set(expected.map((i) => i.id));
+  const expectedById = new Map(expected.map((i) => [i.id, i]));
+  const expectedIds = new Set(expectedById.keys());
   for (const row of preview.items) {
+    const ref = expectedById.get(row.id);
+    if (
+      request.targetDefinitions &&
+      ref &&
+      (ref.targetItemId !== row.targetItemId ||
+        ref.groupId !== row.groupId ||
+        ref.instanceId !== row.instanceId)
+    )
+      throw new Error("预览明细与预期执行项归属不一致");
     if (
       row.groupId !== undefined &&
       (!byId.has(row.groupId) ||
+        row.targetItemId !== targetForGroup.get(row.groupId) ||
         (row.instanceId !== undefined &&
           !byId.get(row.groupId)!.has(row.instanceId)))
     )
@@ -98,23 +167,31 @@ export function confirmedScope(
   request: TaskRequest,
   preview: TaskPreview,
   isTargetQueue: boolean,
+  descriptor?: CaseTargets,
 ): ConfirmedScope | undefined {
   if (!preview.canStart) return;
   const members = collectionMembers(request.collection);
   const byId = new Map(members.map((m) => [m.instanceId, m]));
-  const groups = (request.collection.groups ?? []).map((g) => ({
+  const groups = (groupsInPlanOrder(request, descriptor) ?? []).map((g) => ({
     id: g.groupId,
     title: g.title,
     memberIds: g.members.map((m) => m.instanceId),
     scopeId: g.scopeId,
+    targetItemId: g.targetItemId,
   }));
   if (preview.expectedItems !== undefined) {
     return {
       legacy: false,
+      ...(request.targetDefinitions && {
+        caseTargets: descriptor,
+        requestDigest: requestDigest(request),
+        target: structuredClone(request.target),
+      }),
       groups,
       items: preview.expectedItems.map((item) => ({
         id: item.id,
         title: item.title ?? item.id,
+        targetItemId: item.targetItemId,
         groupId: item.groupId,
         instanceId: item.instanceId,
         caseId: item.instanceId ? byId.get(item.instanceId)?.caseId : undefined,
@@ -153,6 +230,9 @@ export function sameConfirmedScope(
   if (
     !b ||
     a.legacy !== b.legacy ||
+    a.requestDigest !== b.requestDigest ||
+    !isDeepStrictEqual(a.caseTargets, b.caseTargets) ||
+    !isDeepStrictEqual(a.target, b.target) ||
     a.groups.length !== b.groups.length ||
     a.items.length !== b.items.length
   )
@@ -165,6 +245,7 @@ export function sameConfirmedScope(
         g.id === other.id &&
         g.title === other.title &&
         g.scopeId === other.scopeId &&
+        g.targetItemId === other.targetItemId &&
         g.memberIds.length === other.memberIds.length &&
         g.memberIds.every((id, j) => id === other.memberIds[j])
       );
@@ -175,6 +256,7 @@ export function sameConfirmedScope(
       return (
         other &&
         i.groupId === other.groupId &&
+        i.targetItemId === other.targetItemId &&
         i.instanceId === other.instanceId &&
         i.caseId === other.caseId
       );
@@ -186,16 +268,89 @@ function terminal(status: string) {
   return status !== "pending" && status !== "running";
 }
 
+/** During execution, only validate rows already reported. Missing rows may still arrive. */
+function accountLiveOwnership(
+  task: AutomationTask,
+  scope?: ConfirmedScope,
+): AutomationTask {
+  if (!scope?.caseTargets) return task;
+  const expected = new Map(scope.items.map((i) => [i.id, i]));
+  const groups = new Map(scope.groups.map((g) => [g.id, g.targetItemId]));
+  const errors: string[] = [];
+  const seenItems = new Set<string>(),
+    seenGroups = new Set<string>();
+  for (const group of task.groups ?? []) {
+    if (
+      !group.targetItemId ||
+      groups.get(group.groupId) !== group.targetItemId ||
+      seenGroups.has(group.groupId)
+    )
+      errors.push("进度组合归属不一致或重复：" + group.groupId);
+    seenGroups.add(group.groupId);
+  }
+  for (const item of task.items) {
+    const ref = expected.get(item.id);
+    if (
+      !ref ||
+      ref.groupId !== item.groupId ||
+      ref.targetItemId !== item.targetItemId ||
+      ref.instanceId !== item.instanceId ||
+      ref.caseId !== item.caseId ||
+      seenItems.has(item.id)
+    )
+      errors.push("进度执行项归属不一致或重复：" + item.id);
+    seenItems.add(item.id);
+  }
+  return errors.length
+    ? { ...task, errors: [...task.errors, ...errors] }
+    : task;
+}
+
 /** Project a display verdict from the frozen scope; the backend record stays intact. */
 export function accountResults(
   task: AutomationTask,
   scope?: ConfirmedScope,
   issue?: string,
 ): AutomationTask {
-  if (task.lifecycle !== "finished") return task;
+  if (!hasFinalReport(task)) return accountLiveOwnership(task, scope);
   const problems = issue ? [issue] : [];
   const affected = new Set<string>();
   if (scope) {
+    if (scope.caseTargets && scope.target) {
+      if (
+        !isDeepStrictEqual(task.caseTargets, scope.caseTargets) ||
+        !isDeepStrictEqual(task.requestedTarget, scope.target)
+      )
+        problems.push("回报的目标范围与确认计划不一致");
+      try {
+        const planned = caseTargetIds(scope.target, scope.caseTargets);
+        const actual = caseTargetIds(
+          task.actualTarget ?? {},
+          scope.caseTargets,
+        );
+        if (
+          actual.length !== planned.length ||
+          actual.some((id) => !planned.includes(id))
+        )
+          problems.push("目标项回报缺失或超出确认范围");
+      } catch {
+        problems.push("缺少唯一的目标项回报");
+      }
+      const nativeOwners = new Map<string, string>();
+      for (const row of [...(task.groups ?? []), ...task.items]) {
+        if (!row.targetItemId || !row.groupId) continue;
+        for (const native of row.nativeTasks ?? []) {
+          const key = JSON.stringify([row.targetItemId, native.id]);
+          const owner = nativeOwners.get(key);
+          if (owner && owner !== row.groupId) {
+            affected.add(owner);
+            affected.add(row.groupId);
+            problems.push("同一目标项的原生任务重复归入不同组：" + native.id);
+          }
+          nativeOwners.set(key, row.groupId);
+        }
+      }
+    }
     const groupTitles = new Map(scope.groups.map((g) => [g.id, g.title]));
     for (const [index, group] of scope.groups.entries()) {
       const rows = (task.groups ?? []).filter((g) => g.groupId === group.id);
@@ -206,7 +361,8 @@ export function accountResults(
         );
       } else if (
         rows[0].title !== group.title ||
-        task.groups?.[index]?.groupId !== group.id
+        rows[0].targetItemId !== group.targetItemId ||
+        (!scope.caseTargets && task.groups?.[index]?.groupId !== group.id)
       ) {
         affected.add(group.id);
         problems.push(
@@ -266,6 +422,7 @@ export function accountResults(
         if (
           rows.length === 1 &&
           terminal(row.status) &&
+          row.targetItemId === item.targetItemId &&
           (item.groupId === undefined || row.groupId === item.groupId) &&
           (item.instanceId === undefined ||
             row.instanceId === item.instanceId ||

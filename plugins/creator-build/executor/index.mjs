@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { openBuilder } from './adapters/creator3/session.mjs';
+import { openBuilder, readCreator3Queue } from './adapters/creator3/session.mjs';
+import { openBuilder2, readCreator2Queue } from './adapters/creator2/session.mjs';
 import buildAdapter from './adapters/creator3/frozen-build.js';
+import buildAdapter2 from './adapters/creator2/frozen-build.js';
 import observer from './core/execution/builder-observation.js';
 import caseSteps from './core/planning/case-steps.js';
 import agc from './core/configuration/agc-material.js';
 import androidApiLevel from './core/configuration/android-api-level.js';
+import history from './core/evidence/history-checks.js';
 import { readAndroidToolState } from './adapters/creator3/android-tools.mjs';
 export { configureAndroidTools } from './adapters/creator3/android-tools.mjs';
 
@@ -15,10 +18,17 @@ const active = new WeakSet();
 const sdkObservations = new WeakMap();
 const identifier = /^[a-z\d][a-z\d_.-]*$/i;
 
+export async function assertBuilderIdle(session) {
+    if (session.status().state !== 'connected') throw new Error('BUILDER_SESSION_NOT_CONNECTED');
+    const queue = session.version?.startsWith('2.') ? await readCreator2Queue(session.browser) : await readCreator3Queue(session.page);
+    if (!history.queueIsIdle(queue)) throw history.activeQueueError();
+}
+
 async function withBuilder(session, platformIds, action) {
     if (active.has(session)) throw new Error('BUILDER_EXECUTOR_BUSY');
     active.add(session);
     try {
+        if (session.version?.startsWith('2.')) return await action(await openBuilder2(session));
         const builder = await openBuilder(session);
         if (platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform)) return await action(builder);
         const { sdkRevision, pending } = await readAndroidToolState(session);
@@ -96,7 +106,8 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
         }
         const report = await withBuilder(session, selections.map(row => row.platform.platformId), async builder => observeBuilder({
             ...builder, selections, run: { id: randomUUID(), signal, onProgress },
-            build: createBuildSession(builder.host.projectPath, builder.builder),
+            build: (builder.host.version.startsWith('2.') ? buildAdapter2.createBuildSession : createBuildSession)(
+                builder.host.projectPath, builder.builder),
         }));
         if (Object.keys(caseSource).length) report.caseSource = caseSource;
         return report;

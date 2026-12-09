@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { dashboardRequest } from '../dashboard.mjs';
-import { cdpArgs, deadline, ownedProcess, processes, stopOwnedProcess, waitForOwnedCdp } from '../macos.mjs';
+import { cdpArgs, deadline, findCdpEndpoint } from '../common.mjs';
+import { pagePath } from '../creator-session.mjs';
+import { ownedProcess, processes, stopOwnedProcess, waitForOwnedCdp } from '../macos.mjs';
 
 const appPath = '/test-install/3.8.7/CocosCreator.app';
 const project = '/test-project';
@@ -87,6 +89,35 @@ test('Dashboard restores launch options when opening throws', async t => {
   await assert.rejects(dashboardRequest({ action: 'open', appPath, version: '3.8.7', project, portArgs: cdpArgs }), /open failed/);
   assert.equal(d.getLaunchOptions(), '--enable-logging');
   assert.equal(d.trace.some(x => x[0] === 'lib-project:add'), false);
+});
+
+test('file target paths are inside the selected installation on macOS and Windows', () => {
+  const mac = '/Applications/Cocos Creator.app';
+  assert.equal(pagePath('file:///Applications/Cocos%20Creator.app/Contents/editor/index.html', mac, false),
+    mac + '/Contents/editor/index.html');
+  assert.equal(pagePath('file:///Applications/Cocos%20Creator.app-backup/Contents/editor/index.html', mac, false), '');
+  const windows = 'C:\\Program Files\\Cocos Creator';
+  assert.equal(pagePath('file:///c:/Program%20Files/cocos%20creator/resources/editor/index.html#main', windows, true),
+    'c:/Program Files/cocos creator/resources/editor/index.html');
+  assert.equal(pagePath('file:///C:/Program%20Files/Cocos%20Creator%20Backup/resources/editor/index.html', windows, true), '');
+  assert.equal(pagePath('file:///D:/Program%20Files/Cocos%20Creator/resources/editor/index.html', windows, true), '');
+  assert.equal(pagePath('https://example.test/editor/index.html', windows, true), '');
+});
+
+test('CDP discovery requires a matching WebSocket and rejects ambiguous listeners', async t => {
+  const first = 'http://127.0.0.1:31001';
+  const second = 'http://127.0.0.1:31002';
+  let secondIsCdp = false;
+  t.mock.method(globalThis, 'fetch', async resource => {
+    const host = new URL(resource).host;
+    return { ok: true, json: async () => ({
+      'Protocol-Version': '1.3',
+      webSocketDebuggerUrl: 'ws://' + (secondIsCdp ? host : new URL(first).host) + '/devtools/browser/test',
+    }) };
+  });
+  assert.equal(await findCdpEndpoint([first, second]), first);
+  secondIsCdp = true;
+  await assert.rejects(findCdpEndpoint([first, second]), { stage: 'cdp-endpoint' });
 });
 
 test('finds a dynamic loopback endpoint by owner PID and protocol response', { skip: process.platform !== 'darwin' }, async t => {

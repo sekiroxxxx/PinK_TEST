@@ -5,11 +5,17 @@ import {
   type PluginDescriptor,
 } from "@qa/automation-contracts";
 
+import {
+  targetDefinitionsForPreview,
+  type TargetCaseDraft,
+} from "../../../domain/automation/targetDrafts";
+
 export function requestCollectionPreview(
   chain: PluginDescriptor["chains"][number],
   collection: Collection,
   target: Record<string, unknown>,
   definitions: CaseDefinition[],
+  targetDrafts?: TargetCaseDraft[],
 ) {
   const members = collectionMembers(collection);
   return window.qa.previewTask(collection.pluginId, {
@@ -18,14 +24,21 @@ export function requestCollectionPreview(
     title: collection.title,
     target,
     collection,
-    ...(chain.supportsPrepareCases && {
-      definitions: definitions.filter((definition) =>
-        members.some(
-          (member) =>
-            member.caseId === definition.id &&
-            member.caseRevision === definition.revision,
-        ),
-      ),
-    }),
+    ...(chain.caseTargets && Object.hasOwn(target, chain.caseTargets.itemsKey)
+      ? {
+          targetDefinitions: targetDefinitionsForPreview(
+            { target, collection, targetDrafts },
+            chain.caseTargets,
+          ),
+        }
+      : chain.supportsPrepareCases && {
+          definitions: definitions.filter((definition) =>
+            members.some(
+              (member) =>
+                member.caseId === definition.id &&
+                member.caseRevision === definition.revision,
+            ),
+          ),
+        }),
   });
 }

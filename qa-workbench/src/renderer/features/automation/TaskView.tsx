@@ -5,6 +5,13 @@ import { CollectionSnapshot } from "./CollectionSnapshot";
 import { TargetQueueResults } from "./TargetQueueResults";
 import { CreatorTaskTargets } from "./CreatorSessionPanel";
 import {
+  BuildTaskVersions,
+  BuildVersionFacts,
+  buildTaskVersions,
+  versionTaskStatus,
+  versionTitle,
+} from "./BuildVersionTargets";
+import {
   BuildProgressHeader,
   BuildProgressPanel,
   buildTaskProgress,
@@ -76,6 +83,7 @@ export function TaskView({
   const [actionError, setActionError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [selectedResult, setSelectedResult] = useState("");
+  const [selectedVersionId, setSelectedVersionId] = useState("");
   const lastRead = useRef<number>(undefined);
   useEffect(() => {
     if (!visible) return;
@@ -144,13 +152,54 @@ export function TaskView({
     task?.pluginId === "creator-build" &&
     task.chainId === "connect" &&
     task.targetQueue;
-  const build = task && isBuildStudio(task.pluginId, task.chainId);
+  const build =
+    task && (task.caseTargets || isBuildStudio(task.pluginId, task.chainId));
+  const versions = task ? buildTaskVersions(task) : [];
+  const version =
+    versions.find((row) => row.id === selectedVersionId) ?? versions[0];
   const progress =
-    detail && task?.pluginId === "creator-build" && task.chainId === "build"
+    detail &&
+    task?.pluginId === "creator-build" &&
+    task.chainId === "build" &&
+    !task.caseTargets
       ? buildTaskProgress(detail, error, lastRead.current)
       : undefined;
-  const groupList = task?.groups ?? [];
-  const frozen = detail?.record?.request.collection.groups ?? [];
+  const groupList = (task?.groups ?? []).filter(
+    (group) => !version || group.targetItemId === version.id,
+  );
+  const plannedGroups = detail?.record?.request.collection.groups ?? [];
+  const frozen = plannedGroups.filter(
+    (group) => !version || group.targetItemId === version.id,
+  );
+  const items = (task?.items ?? []).filter((item) => {
+    if (!version) return true;
+    const original = plannedGroups.find(
+      (group) => group.groupId === item.groupId,
+    );
+    return (
+      item.targetItemId === version.id &&
+      (!original || original.targetItemId === version.id)
+    );
+  });
+  const collected = detail?.record?.request.collection;
+  const paths = new Set(
+    [...groupList, ...items]
+      .flatMap(
+        (entry) => entry.evidence?.map((evidence) => evidence.path) ?? [],
+      )
+      .filter(Boolean),
+  );
+  const artifacts = detail?.record?.artifacts.filter(
+    (artifact) => !version || paths.has(artifact.path),
+  );
+  const hold = task?.actualTarget?.dispatchHold;
+  const holdReason =
+    hold &&
+    typeof hold === "object" &&
+    "reason" in hold &&
+    typeof hold.reason === "string"
+      ? hold.reason
+      : "";
   const grouped = !!(groupList.length || frozen.length);
   const rows =
     task && build
@@ -168,7 +217,7 @@ export function TaskView({
               status: result?.status ?? ("unknown" as const),
             };
           }),
-          ...task.items
+          ...items
             .filter(
               (i) =>
                 !grouped ||
@@ -241,21 +290,26 @@ export function TaskView({
             {task?.pluginVersion}
           </p>
           <h1>{task?.title || "正在读取任务…"}</h1>
-          {build && task && (
-            <small>
-              本轮目标 ·{" "}
-              {[
-                task.requestedTarget.launchMode === "dashboard"
-                  ? "Dashboard"
-                  : task.requestedTarget.launchMode === "direct"
-                    ? "Creator 直启"
-                    : undefined,
-                task.requestedTarget.version,
-                task.requestedTarget.projectPath,
-              ]
-                .filter((v) => typeof v === "string" && v)
-                .join(" · ")}
-            </small>
+          {versions.length > 0 ? (
+            <small>本轮 {versions.length} 个版本</small>
+          ) : (
+            build &&
+            task && (
+              <small>
+                本轮目标 ·{" "}
+                {[
+                  task.requestedTarget.launchMode === "dashboard"
+                    ? "Dashboard"
+                    : task.requestedTarget.launchMode === "direct"
+                      ? "Creator 直启"
+                      : undefined,
+                  task.requestedTarget.version,
+                  task.requestedTarget.projectPath,
+                ]
+                  .filter((v) => typeof v === "string" && v)
+                  .join(" · ")}
+              </small>
+            )
           )}
         </div>
         <div className="toolbar">
@@ -319,6 +373,26 @@ export function TaskView({
                 )}
               </>
             )}
+            {!!holdReason && (
+              <p role="status" className="operation-problem">
+                后续派发已暂停 · {holdReason}
+              </p>
+            )}
+            {version && (
+              <section
+                className="review-group build-version-review"
+                aria-label="当前查看的版本"
+              >
+                <h2>{versionTitle(version.target)}</h2>
+                <p role="status">
+                  {versionTaskStatus(version, task.lifecycle)}
+                </p>
+                <BuildVersionFacts
+                  planned={version.target}
+                  actual={version.actual}
+                />
+              </section>
+            )}
             {task.errors.length > 0 && (
               <div role="alert" className="operation-problem">
                 <strong>执行诊断</strong>
@@ -357,6 +431,7 @@ export function TaskView({
             )}
             <ExecutionResults
               focusKey={selected?.key}
+              targetItemId={version?.id}
               detail={detail}
               follow={follow}
               openArtifact={openArtifact}
@@ -373,20 +448,30 @@ export function TaskView({
                   : "尚未确认实际目标"}
               </pre>
             </details>
-            {detail.record && (
+            {detail.record && collected && (
               <details>
-                <summary>本轮集合与取值快照</summary>
-                <p>{detail.record.request.collection.title}</p>
+                <summary>
+                  {version ? "此版本的组合与取值快照" : "本轮集合与取值快照"}
+                </summary>
+                <p>{collected.title}</p>
                 <CollectionSnapshot
-                  collection={detail.record.request.collection}
-                  definitions={detail.record.cases}
+                  collection={
+                    version ? { ...collected, groups: frozen } : collected
+                  }
+                  definitions={
+                    version
+                      ? (detail.record.request.targetDefinitions?.find(
+                          (bucket) => bucket.targetItemId === version.id,
+                        )?.definitions ?? [])
+                      : detail.record.cases
+                  }
                 />
               </details>
             )}
-            {!!detail.record?.artifacts.length && (
+            {!!artifacts?.length && (
               <section>
                 <h2>原始报告与文件</h2>
-                {detail.record.artifacts.map((a) => (
+                {artifacts.map((a) => (
                   <div key={a.id}>
                     <span>{a.title}</span>
                     {a.error ? (
@@ -407,7 +492,28 @@ export function TaskView({
           </div>
           {build && (
             <aside className="studio-run-monitor">
-              <h2>本轮执行项</h2>
+              {versions.length > 0 && (
+                <BuildTaskVersions
+                  detail={detail}
+                  rows={versions}
+                  selected={version!.id}
+                  choose={(id) => {
+                    setSelectedVersionId(id);
+                    setSelectedResult("");
+                  }}
+                  busy={busy || !!error}
+                  invoke={(a) =>
+                    void perform(() =>
+                      window.qa.taskAction(reference, {
+                        requestId: crypto.randomUUID(),
+                        actionId: a.id,
+                        targetId: a.targetId,
+                      }),
+                    )
+                  }
+                />
+              )}
+              <h2>{version ? "此版本执行项" : "本轮执行项"}</h2>
               <div>
                 {rows.map((r, i) => (
                   <button

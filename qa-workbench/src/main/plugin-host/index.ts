@@ -28,6 +28,7 @@ import {
 import { readJson, atomicWrite, json } from "../files.js";
 import {
   accountResults,
+  hasFinalReport,
   confirmedScope,
   receiptSchema,
   sameConfirmedScope,
@@ -188,7 +189,10 @@ export class PluginHost {
     task: AutomationTask,
     record?: AutomationRecord,
   ): Promise<AutomationTask> {
-    if (task.lifecycle !== "finished") return task;
+    if (!hasFinalReport(task)) {
+      const receipt = this.receipts.get(task.pluginId + ":" + task.id);
+      return accountResults(task, receipt?.scope);
+    }
     const project = (scope?: ConfirmedScope, issue?: string) => {
       const issues = issue ? [issue] : [];
       const attached = record?.task;
@@ -200,7 +204,7 @@ export class PluginHost {
           attached.collectionId !== task.collectionId
         )
           issues.push("随附归档与当前执行结果的轮次身份不一致");
-        else if (attached.lifecycle !== "finished")
+        else if (!hasFinalReport(attached))
           issues.push("随附归档尚未报告本轮终态");
         else {
           const audited = accountResults(attached, scope);
@@ -242,11 +246,16 @@ export class PluginHost {
         return project(scope, "本轮结果与宿主已确认的轮次身份不一致");
       if (record) {
         try {
-          validateGroupPlan(record.request, record.preview);
+          validateGroupPlan(
+            record.request,
+            record.preview,
+            record.task.caseTargets,
+          );
           const saved = confirmedScope(
             record.request,
             record.preview,
             !!task.targetQueue,
+            record.task.caseTargets,
           );
           if (!sameConfirmedScope(scope, saved))
             return project(scope, "归档中的执行范围与宿主已确认的计划不一致");
@@ -258,9 +267,18 @@ export class PluginHost {
     }
     if (!record) return task;
     try {
-      validateGroupPlan(record.request, record.preview);
+      validateGroupPlan(
+        record.request,
+        record.preview,
+        record.task.caseTargets,
+      );
       return project(
-        confirmedScope(record.request, record.preview, !!task.targetQueue),
+        confirmedScope(
+          record.request,
+          record.preview,
+          !!task.targetQueue,
+          record.task.caseTargets,
+        ),
       );
     } catch (e) {
       return project(undefined, "归档确认范围无效：" + String(e));
@@ -281,7 +299,7 @@ export class PluginHost {
         return structuredClone(cached.task);
       const record = recordSchema.parse(await readJson(recordFile));
       recordTask = record.task;
-      if (recordTask.lifecycle === "finished") {
+      if (hasFinalReport(recordTask)) {
         const task = await this.reconcile(recordTask, record);
         this.finishedSummaries.set(directory, {
           stamp,
@@ -318,12 +336,25 @@ export class PluginHost {
   async prepareCases(pluginId: string, input: unknown) {
     const request = prepareCasesRequestSchema.parse(input);
     const plugin = this.plugin(pluginId);
-    if (
-      !this.chain(pluginId, request.chainId)?.supportsPrepareCases ||
-      !plugin.prepareCases
-    )
+    const chain = this.chain(pluginId, request.chainId);
+    if (!chain?.supportsPrepareCases || !plugin.prepareCases)
       throw new Error("当前链路不支持动态准备用例");
-    return prepareCasesResultSchema.parse(await plugin.prepareCases(request));
+    if (request.targetItemId && !chain.caseTargets)
+      throw new Error("当前链路未声明按目标项准备用例");
+    if (chain.caseTargets) {
+      if (Object.hasOwn(request.target, chain.caseTargets.itemsKey))
+        throw new Error("请逐项目标准备用例");
+      const rowId = request.target[chain.caseTargets.itemIdKey];
+      if (rowId !== undefined && rowId !== request.targetItemId)
+        throw new Error("准备请求与目标项编号不一致");
+    }
+    const { targetItemId, requestId } = request;
+    const result = prepareCasesResultSchema.parse(
+      await plugin.prepareCases(request),
+    );
+    if (result.targetItemId !== targetItemId || result.requestId !== requestId)
+      throw new Error("准备回报与发起的目标项或请求编号不一致");
+    return result;
   }
   async setupAction(pluginId: string, input: unknown) {
     const request = setupActionRequestSchema.parse(input);
@@ -343,7 +374,7 @@ export class PluginHost {
     );
   }
   private observed(task: AutomationTask): AutomationTask {
-    if (task.lifecycle === "finished" || this.owns(task)) return task;
+    if (hasFinalReport(task) || this.owns(task)) return task;
     return {
       ...task,
       lifecycle: "unknown",
@@ -374,8 +405,16 @@ export class PluginHost {
       )
     )
       throw new Error("动态成员缺少用例修订及对应定义快照");
+    if (request.targetDefinitions && !chain?.caseTargets)
+      throw new Error("当前链路未声明多目标用例能力");
+    if (
+      chain?.caseTargets &&
+      Object.hasOwn(request.target, chain.caseTargets.itemsKey) &&
+      !request.targetDefinitions
+    )
+      throw new Error("多目标请求缺少按项定义");
     const preview = previewSchema.parse(
-      await this.plugin(pluginId).preview(request),
+      await this.plugin(pluginId).preview(structuredClone(request)),
     );
     if (
       preview.pluginId !== pluginId ||
@@ -383,13 +422,18 @@ export class PluginHost {
       preview.chainId !== request.chainId
     )
       throw new Error("预览不属于本次请求");
-    validateGroupPlan(request, preview);
+    validateGroupPlan(request, preview, chain?.caseTargets);
     this.previews.set(pluginId + ":" + preview.id, {
       requestId: request.requestId,
       collectionId: request.collection.id,
       chainId: request.chainId,
       canStart: preview.canStart,
-      scope: confirmedScope(request, preview, !!chain?.targetQueue),
+      scope: confirmedScope(
+        request,
+        preview,
+        !!chain?.targetQueue,
+        chain?.caseTargets,
+      ),
     });
     return preview;
   }
@@ -579,7 +623,7 @@ export class PluginHost {
         await readJson(join(this.directory(ref), "record.json")),
       );
       this.verify(record.task, ref.pluginId, ref.taskId);
-      if (record.task.lifecycle === "finished")
+      if (hasFinalReport(record.task))
         return {
           task: await this.reconcile(record.task, record),
           record,
@@ -637,12 +681,17 @@ export class PluginHost {
         task.lifecycle === "finished" &&
         (record.preview.expectedItems ||
           record.request.collection.groups ||
-          confirmedScope(record.request, record.preview, !!task.targetQueue))
+          confirmedScope(
+            record.request,
+            record.preview,
+            !!task.targetQueue,
+            record.task.caseTargets,
+          ))
       )
         this.attachedPlans.set(ref.pluginId + ":" + ref.taskId, task.requestId);
     }
     const actions =
-      this.owns(task) && task.lifecycle !== "finished" && plugin.taskAction
+      this.owns(task) && !hasFinalReport(task) && plugin.taskAction
         ? taskActionSchema.array().parse(detail.actions ?? [])
         : [];
     return {

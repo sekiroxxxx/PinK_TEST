@@ -1,21 +1,19 @@
 import { dashboardDriver } from './dashboard.mjs';
 import { connectBrowser, creatorSession, pagePath, pages, reportStatus } from './creator-session.mjs';
 import { creationDestination, lookupGiTemplate, readProject } from './project.mjs';
-import {
-  LaunchError, deadline, hasProjectArgument, isExecutable, processes, readApp, remaining,
-  spawnWithCdp, stopOwnedProcess, waitFor, waitForOwnedCdp, withDeadline,
-} from './macos.mjs';
+import { LaunchError, deadline, remaining, waitFor, withDeadline } from './common.mjs';
+import * as host from './macos.mjs';
 
 async function launchDirect(app, { project, projectFlag }, until) {
-  if ((await processes()).some(p => isExecutable(p, app.executable) && hasProjectArgument(p, projectFlag, project)))
+  if ((await host.processes()).some(p => host.isExecutable(p, app.executable) && host.hasProjectArgument(p, projectFlag, project)))
     throw new LaunchError('startup', '选定工程已有运行实例');
   remaining(until, 'startup');
-  const pid = await spawnWithCdp(app.executable, [projectFlag, project], project);
+  const pid = await host.spawnWithCdp(app.executable, [projectFlag, project], project);
   try {
     return await waitFor(async () => {
-      const current = (await processes()).find(entry => entry.pid === pid);
+      const current = (await host.processes()).find(entry => entry.pid === pid);
       if (!current) return null;
-      if (!current.startedAt || !isExecutable(current, app.executable) || !hasProjectArgument(current, projectFlag, project))
+      if (!current.startedAt || !host.isExecutable(current, app.executable) || !host.hasProjectArgument(current, projectFlag, project))
         throw new LaunchError('creator-identity', '直启进程与目标安装或工程不匹配');
       return current;
     }, until, 'startup');
@@ -35,7 +33,7 @@ async function openVersion(options, dashboard) {
   const run = async () => {
     const until = deadline(timeoutMs);
     reportStatus(onStatus, { ...target, state: 'preparing' });
-    const app = await readApp(creatorPath, 'creator');
+    const app = await host.readApp(creatorPath, 'creator');
     if (version !== undefined && version !== app.version)
       throw new LaunchError('installation', 'Creator 安装版本与本轮计划不一致');
     target.requestedVersion = app.version;
@@ -61,7 +59,7 @@ async function openVersion(options, dashboard) {
     const owner = dashboard
       ? await dashboard.launch(app, prepared, { justCreated, until })
       : await launchDirect(app, prepared, until);
-    const session = creatorSession(owner, app, prepared.project, target, onStatus, templateId);
+    const session = creatorSession(host, owner, app, prepared.project, target, onStatus, templateId);
     // Keep the owned process reachable even if editor readiness or CDP fails.
     try { return await session.connect({ until }); }
     catch (error) { throw Object.assign(error, { session }); }
@@ -87,26 +85,26 @@ export async function startCreator(options) {
 }
 
 async function readDashboardOwner(pid, app, until) {
-  const current = (await withDeadline(processes, until, 'dashboard-identity')).find(entry => entry.pid === pid);
+  const current = (await withDeadline(host.processes, until, 'dashboard-identity')).find(entry => entry.pid === pid);
   if (!current) return null;
-  if (!current.startedAt || current.parent !== process.pid || !isExecutable(current, app.executable))
+  if (!current.startedAt || current.parent !== process.pid || !host.isExecutable(current, app.executable))
     throw new LaunchError('dashboard-identity', 'Dashboard 进程归属无法确认');
   return current;
 }
 
 export async function startDashboard({ dashboardPath, timeoutMs }) {
-  const app = await readApp(dashboardPath, 'dashboard');
+  const app = await host.readApp(dashboardPath, 'dashboard');
   if (app.version !== '2.2.2') throw new LaunchError('dashboard', '当前自动打开接口按 Dashboard 2.2.2 验证');
-  if ((await processes()).some(p => isExecutable(p, app.executable)))
+  if ((await host.processes()).some(p => host.isExecutable(p, app.executable)))
     throw new LaunchError('startup', '该 Dashboard 正在运行，当前入口需要启动受控实例');
   const until = deadline(timeoutMs);
-  const pid = await spawnWithCdp(app.executable, []);
+  const pid = await host.spawnWithCdp(app.executable, []);
   let owner;
   let browser;
   try {
     owner = await readDashboardOwner(pid, app, until);
     if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
-    const endpoint = await waitForOwnedCdp(pid, until);
+    const endpoint = await host.waitForOwnedCdp(pid, until);
     browser = await connectBrowser(endpoint, until);
     const page = await waitFor(async () => {
       const candidates = pages(browser).filter(p => pagePath(p.url(), app.appPath).endsWith('/dashboard-render/static/html/main.html'));
@@ -116,7 +114,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         return p;
       return null;
     }, until, 'dashboard');
-    const driver = dashboardDriver(page, app, pid);
+    const driver = dashboardDriver(host, page, app, pid);
     const identity = await driver.request({ action: 'inspect' }, until);
     if (identity.version !== app.version || !identity.canOpen)
       throw new LaunchError('dashboard', '实际 Dashboard 版本或打开工程入口不匹配');
@@ -135,7 +133,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
       listCreators: () => driver.request({ action: 'list' }, deadline(timeoutMs)),
       addCreator(creatorPath) {
         return driver.serial(async () => {
-          const selected = await readApp(creatorPath, 'creator');
+          const selected = await host.readApp(creatorPath, 'creator');
           return driver.request({
             action: 'register', appPath: selected.appPath, version: selected.version,
           }, deadline(timeoutMs));
@@ -156,7 +154,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         return driver.serial(async () => {
           const until = deadline(timeoutMs);
           await detach(until);
-          await stopOwnedProcess(owner, until, 'dashboard-close');
+          await host.stopOwnedProcess(owner, until, 'dashboard-close');
           return { pid: owner.pid, state: 'closed' };
         });
       },
@@ -169,7 +167,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
     let cleanupError;
     try {
       if (owner === undefined) owner = await readDashboardOwner(pid, app, cleanupUntil);
-      if (owner) await stopOwnedProcess(owner, cleanupUntil, 'dashboard-cleanup');
+      if (owner) await host.stopOwnedProcess(owner, cleanupUntil, 'dashboard-cleanup');
       processState = 'closed';
     } catch (failure) { cleanupError = failure.message; }
     if (browser) {

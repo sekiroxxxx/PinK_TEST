@@ -39,13 +39,33 @@ export const caseSchema = z.object({
   source: z.object({ kind: z.literal("prepared"), context: values }).optional(),
 });
 export type CaseDefinition = z.infer<typeof caseSchema>;
-export const prepareCasesRequestSchema = z.object({
-  chainId: id,
-  target: values,
+export const targetDefinitionsSchema = z.object({
+  targetItemId: id,
+  definitions: z.array(caseSchema),
 });
+export type TargetDefinitions = z.infer<typeof targetDefinitionsSchema>;
+const preparationIdentity = {
+  targetItemId: id.optional(),
+  requestId: id.optional(),
+};
+function hasPreparationIdentityPair(value: {
+  targetItemId?: string;
+  requestId?: string;
+}) {
+  return (value.targetItemId === undefined) === (value.requestId === undefined);
+}
+export const prepareCasesRequestSchema = z
+  .object({
+    ...preparationIdentity,
+    chainId: id,
+    target: values,
+  })
+  .refine(hasPreparationIdentityPair, "按项目准备必须关联版本项和请求编号");
 export type PrepareCasesRequest = z.infer<typeof prepareCasesRequestSchema>;
 export const prepareCasesResultSchema = z
   .object({
+    ...preparationIdentity,
+    dispatchHold: z.object({ reason: text.min(1) }).optional(),
     status: z.enum(["ready", "partial", "failed"]),
     actualTarget: values.optional(),
     definitions: z.array(caseSchema),
@@ -57,6 +77,7 @@ export const prepareCasesResultSchema = z
       }),
     ),
   })
+  .refine(hasPreparationIdentityPair, "按项目准备回报必须关联版本项和请求编号")
   .superRefine((result, ctx) => {
     if (
       new Set(result.definitions.map((d) => d.id)).size !==
@@ -76,6 +97,7 @@ export const memberSchema = z.object({
 export type CollectionMember = z.infer<typeof memberSchema>;
 const executionGroupSchema = z.object({
   groupId: id,
+  targetItemId: id.optional(),
   title: text.min(1),
   scopeId: id.optional(),
   members: z.array(memberSchema),
@@ -120,7 +142,7 @@ export const collectionSchema = z
       ctx.addIssue({ code: "custom", message: "集合内的成员实例编号重复" });
   });
 export type Collection = z.infer<typeof collectionSchema>;
-const queueDescriptorSchema = z.object({
+export const queueDescriptorSchema = z.object({
   itemsKey: id,
   itemIdKey: id,
   resultFields: z
@@ -134,6 +156,20 @@ const queueDescriptorSchema = z.object({
     .optional(),
 });
 export type TargetQueue = z.infer<typeof queueDescriptorSchema>;
+export type CaseTargets = TargetQueue;
+
+/** Preserve the descriptor's row order. Labels, version numbers and paths are not identities. */
+export function caseTargetIds(
+  target: Record<string, unknown>,
+  descriptor: CaseTargets,
+): string[] {
+  const rows = target[descriptor.itemsKey];
+  if (!Array.isArray(rows) || !rows.length)
+    throw new Error("多目标请求缺少目标项");
+  const ids = rows.map((row) => id.parse(row?.[descriptor.itemIdKey]));
+  if (new Set(ids).size !== ids.length) throw new Error("目标项编号重复");
+  return ids;
+}
 export const setupActionRequestSchema = z.object({
   chainId: id,
   actionId: id,
@@ -163,26 +199,57 @@ export const pluginSchema = z.object({
   name: text,
   version: text,
   chains: z.array(
-    z.object({
-      id,
-      title: text,
-      description: text,
-      revision: text,
-      selectionMode: z.enum(["cases", "target"]),
-      supportsPrepareCases: z.boolean().optional(),
-      supportsExecutionGroups: z.boolean().optional(),
-      targetQueue: queueDescriptorSchema.optional(),
-      setupActions: z
-        .array(z.object({ id, title: text, inputSchema: schema }))
-        .optional(),
-      targetSchema: schema,
-      targetDefaults: values,
-      cases: z.array(caseSchema),
-      presets: z.array(collectionSchema),
-    }),
+    z
+      .object({
+        id,
+        title: text,
+        description: text,
+        revision: text,
+        selectionMode: z.enum(["cases", "target"]),
+        supportsPrepareCases: z.boolean().optional(),
+        supportsExecutionGroups: z.boolean().optional(),
+        targetQueue: queueDescriptorSchema.optional(),
+        caseTargets: queueDescriptorSchema.optional(),
+        setupActions: z
+          .array(z.object({ id, title: text, inputSchema: schema }))
+          .optional(),
+        targetSchema: schema,
+        targetDefaults: values,
+        cases: z.array(caseSchema),
+        presets: z.array(collectionSchema),
+      })
+      .refine(
+        (chain) =>
+          !chain.caseTargets ||
+          (chain.selectionMode === "cases" && !chain.targetQueue),
+        "按项用例与仅接入队列须分别声明",
+      ),
   ),
 });
 export type PluginDescriptor = z.infer<typeof pluginSchema>;
+function checkSnapshots(
+  members: CollectionMember[],
+  definitions: CaseDefinition[],
+  requireRevision: boolean,
+  ctx: z.RefinementCtx,
+) {
+  const byId = new Map(definitions.map((d) => [d.id, d]));
+  if (byId.size !== definitions.length)
+    ctx.addIssue({ code: "custom", message: "定义快照编号重复" });
+  for (const member of members) {
+    const snapshot = byId.get(member.caseId);
+    if (
+      (requireRevision || member.caseRevision !== undefined || snapshot) &&
+      (!snapshot || snapshot.revision !== member.caseRevision)
+    )
+      ctx.addIssue({
+        code: "custom",
+        message: "成员与定义快照修订不一致：" + member.caseId,
+      });
+  }
+  if (definitions.some((d) => !members.some((m) => m.caseId === d.id)))
+    ctx.addIssue({ code: "custom", message: "请求中含未选用的定义快照" });
+}
 export const requestSchema = z
   .object({
     requestId: id,
@@ -191,32 +258,49 @@ export const requestSchema = z
     target: values,
     collection: collectionSchema,
     definitions: z.array(caseSchema).optional(),
+    targetDefinitions: z.array(targetDefinitionsSchema).optional(),
   })
   .superRefine((request, ctx) => {
-    const members = collectionMembers(request.collection);
-    const definitions = request.definitions ?? [];
-    const byId = new Map(definitions.map((d) => [d.id, d]));
-    if (byId.size !== definitions.length)
-      ctx.addIssue({ code: "custom", message: "定义快照编号重复" });
-    for (const member of members) {
-      const snapshot = byId.get(member.caseId);
-      if (
-        (member.caseRevision !== undefined || snapshot) &&
-        (!snapshot || snapshot.revision !== member.caseRevision)
-      )
-        ctx.addIssue({
-          code: "custom",
-          message: "成员与定义快照修订不一致：" + member.caseId,
-        });
+    const groups = request.collection.groups;
+    if (!request.targetDefinitions) {
+      if (groups?.some((g) => g.targetItemId !== undefined))
+        ctx.addIssue({ code: "custom", message: "按项组合缺少按项目录" });
+      checkSnapshots(
+        collectionMembers(request.collection),
+        request.definitions ?? [],
+        false,
+        ctx,
+      );
+      return;
     }
-    if (definitions.some((d) => !members.some((m) => m.caseId === d.id)))
-      ctx.addIssue({ code: "custom", message: "请求中含未选用的定义快照" });
+    if (request.definitions !== undefined || !groups) {
+      ctx.addIssue({
+        code: "custom",
+        message: "按项定义须与按项组合一起提交，不能混用单目标定义",
+      });
+      return;
+    }
+    const byTarget = new Map(
+      request.targetDefinitions.map((d) => [d.targetItemId, d.definitions]),
+    );
+    if (
+      byTarget.size !== request.targetDefinitions.length ||
+      groups.some((g) => !g.targetItemId || !byTarget.has(g.targetItemId))
+    )
+      ctx.addIssue({ code: "custom", message: "组合缺少唯一的目标项目录" });
+    for (const [itemId, defs] of byTarget) {
+      const members = groups
+        .filter((g) => g.targetItemId === itemId)
+        .flatMap((g) => g.members);
+      checkSnapshots(members, defs, true, ctx);
+    }
   });
 export type TaskRequest = z.infer<typeof requestSchema>;
 const previewStatus = z.enum(["ready", "blocked", "not-applicable", "pending"]);
 const submissionCount = z.number().int().nonnegative().nullable();
 const expectedItemSchema = z.object({
   id,
+  targetItemId: id.optional(),
   groupId: id.optional(),
   instanceId: id.optional(),
   title: text.optional(),
@@ -237,6 +321,7 @@ export const previewSchema = z.object({
   groups: z
     .array(
       z.object({
+        targetItemId: id.optional(),
         groupId: id,
         title: text.optional(),
         status: previewStatus,
@@ -249,6 +334,7 @@ export const previewSchema = z.object({
     z.object({
       id,
       title: text,
+      targetItemId: id.optional(),
       groupId: id.optional(),
       instanceId: id.optional(),
       status: previewStatus,
@@ -320,9 +406,11 @@ export const taskSchema = z.object({
   requestedTarget: values,
   actualTarget: values.optional(),
   targetQueue: queueDescriptorSchema.optional(),
+  caseTargets: queueDescriptorSchema.optional(),
   groups: z
     .array(
       z.object({
+        targetItemId: id.optional(),
         groupId: id,
         title: text.min(1),
         status: statusSchema,
@@ -338,6 +426,7 @@ export const taskSchema = z.object({
       id,
       caseId: text,
       instanceId: id.optional(),
+      targetItemId: id.optional(),
       groupId: id.optional(),
       title: text,
       target: text,
@@ -389,6 +478,35 @@ export const recordSchema = z
         code: "custom",
         message: "归档的执行器、链路或请求身份不一致",
       });
+    if (request.targetDefinitions !== undefined) {
+      if (!task.caseTargets || record.cases.length || !preview.expectedItems) {
+        context.addIssue({
+          code: "custom",
+          message: "多目标归档缺少目标描述、确认清单或混入单目标定义",
+        });
+      } else {
+        try {
+          const ids = new Set(caseTargetIds(request.target, task.caseTargets));
+          if (
+            request.targetDefinitions.some(
+              (bucket) => !ids.has(bucket.targetItemId),
+            )
+          )
+            context.addIssue({
+              code: "custom",
+              message: "定义目录超出归档目标范围",
+            });
+        } catch {
+          context.addIssue({ code: "custom", message: "归档目标项编号无效" });
+        }
+      }
+      return;
+    }
+    if (
+      task.caseTargets &&
+      Object.hasOwn(request.target, task.caseTargets.itemsKey)
+    )
+      context.addIssue({ code: "custom", message: "多目标归档缺少按项定义" });
     const definitions = new Set(record.cases.map((c) => c.id));
     const members = new Map(
       collectionMembers(request.collection).map((m) => [m.instanceId, m]),

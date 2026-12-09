@@ -10,6 +10,7 @@ import { createCaseExecution } from '../executor/index.mjs';
 export const pluginId = 'creator-build';
 export const chainId = 'build';
 export const chainRevision = '1';
+export const caseTargets = { itemsKey: 'versionItems', itemIdKey: 'versionItemId' };
 export const androidToolsAction = 'configureAndroidTools';
 const text = title => ({ type: 'string', title, minLength: 1 });
 const platformIdPattern = /^[a-z\d][a-z\d_.-]*$/i;
@@ -28,10 +29,18 @@ export function describe(version) {
                 description: '华为 AGC 缺少有效配置时使用本轮提供的 JSON 文件。' },
             replaceAgcServiceConfig: { type: 'boolean', title: '允许替换未通过校验的 AGC 配置' },
         } };
+    const versionItems = { type: 'array', title: '本轮版本', items: {
+        type: 'object', additionalProperties: false,
+        required: ['versionItemId', 'launchMode', 'creatorPath', 'version', 'projectPath'],
+        properties: { versionItemId: text('版本项编号'), ...targetSchema.properties },
+    } };
+    const buildTargetSchema = { type: 'object', additionalProperties: false,
+        properties: { ...targetSchema.properties, versionItems },
+        oneOf: [{ required: targetSchema.required }, { required: ['versionItems'] }] };
     return { kind: 'qa-automation-plugin', protocolVersion: 1, id: pluginId, name: 'Creator 构建测试', version,
         chains: [{ id: chainId, title: 'Builder 平台构建', description: '获取实际 Builder 字段，编辑用例后构建所选平台。',
             revision: chainRevision, selectionMode: 'cases', supportsPrepareCases: true, supportsExecutionGroups: true,
-            targetSchema,
+            targetSchema: buildTargetSchema, caseTargets,
             setupActions: [{ id: androidToolsAction, title: '配置 Android SDK / NDK', inputSchema: {
                 ...targetSchema, description: '应用后会更新 Creator 的工具路径偏好。',
                 properties: { ...targetSchema.properties,
@@ -46,8 +55,8 @@ export function describe(version) {
 }
 
 export async function normalizeTarget(target) {
-    if (!target || !['dashboard', 'direct'].includes(target.launchMode) || !/^3\.\d+\.\d+(?:[-+].*)?$/.test(target.version))
-        throw new Error('请选择启动方式并填写 Creator 3.x 的实际版本');
+    if (!target || !['dashboard', 'direct'].includes(target.launchMode) || !/^[23]\.\d+\.\d+(?:[-+].*)?$/.test(target.version))
+        throw new Error('请选择启动方式并填写 Creator 2.x 或 3.x 的实际版本');
     for (const key of ['creatorPath', 'projectPath', ...(target.launchMode === 'dashboard' ? ['dashboardPath'] : [])]) {
         if (typeof target[key] !== 'string' || !isAbsolute(target[key])) throw new Error('需要完整路径：' + key);
     }
@@ -123,7 +132,7 @@ function stepsFor(member, definition) {
 }
 
 function resolveMember(request, member, target) {
-    const matches = request.definitions?.filter(row => row.id === member.caseId);
+    const matches = request.definitions?.filter(row => row.id === member.caseId && row.revision === member.caseRevision);
     if (matches?.length !== 1) throw new Error('缺少唯一的动态用例快照');
     const definition = matches[0];
     // Layout is optional in saved definitions and has no bearing on the execution revision.

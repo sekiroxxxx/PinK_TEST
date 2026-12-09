@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { LaunchError, remaining } from './macos.mjs';
+import { LaunchError, remaining } from './common.mjs';
 
 export async function readProject(input, version, { justCreated = false } = {}) {
   if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('project', '请选择绝对工程路径');

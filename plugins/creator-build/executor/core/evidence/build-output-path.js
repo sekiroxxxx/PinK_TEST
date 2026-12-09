@@ -35,9 +35,25 @@ function assertTaskOutput(projectPath, output, preparedOutput) {
 
 function checkWebEntryPoint(projectPath, task) {
     if (task.state !== 'success' || !['web-desktop', 'web-mobile'].includes(task.builderPlatform)) return;
-    const file = path.join(task.outputPath, 'index.html');
+    return inspectArtifact(projectPath, task, 'index.html');
+}
+
+const platformEntries = {
+    'alipay-mini-game': ['game.json', '支付宝小游戏配置'],
+    'huawei-agc': ['proj/settings.gradle', 'AGC Gradle 工程配置'],
+};
+
+function checkBuildArtifact(projectPath, task) {
+    const entry = platformEntries[task.builderPlatform];
+    if (!entry || task.state !== 'success') return checkWebEntryPoint(projectPath, task);
+    const [file, title] = entry;
+    return { ...inspectArtifact(projectPath, task, file), file, title };
+}
+
+function inspectArtifact(projectPath, task, relative) {
+    const file = path.join(task.outputPath, relative);
     try {
-        assertProjectOutput(projectPath, task.outputPath, { mustExist: true });
+        assertProjectOutput(projectPath, path.dirname(file), { mustExist: true });
         const stat = lstatIfExists(file);
         if (!stat) throw new Error('BUILD_ARTIFACT_MISSING');
         if (!stat.isFile()) throw new Error('BUILD_ARTIFACT_NOT_FILE');
@@ -48,4 +64,4 @@ function checkWebEntryPoint(projectPath, task) {
     }
 }
 
-module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, lstatIfExists };
+module.exports = { assertProjectOutput, assertTaskOutput, checkWebEntryPoint, checkBuildArtifact, lstatIfExists };

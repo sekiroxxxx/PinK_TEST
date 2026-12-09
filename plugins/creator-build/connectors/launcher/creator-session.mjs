@@ -1,15 +1,16 @@
 import { realpath } from 'node:fs/promises';
+import { relative, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import {
-  LaunchError, deadline, ownedProcess, ownWebSocket, remaining, stopOwnedProcess,
-  waitFor, waitForOwnedCdp, withDeadline,
-} from './macos.mjs';
+import { LaunchError, deadline, ownWebSocket, remaining, waitFor, withDeadline } from './common.mjs';
 
-export function pagePath(url, appPath) {
+export function pagePath(url, appPath, windows = process.platform === 'win32') {
   try {
-    const file = fileURLToPath(url);
-    return file.startsWith(appPath + '/') ? file : '';
+    const paths = windows ? win32 : posix;
+    const file = fileURLToPath(url, { windows });
+    const entry = paths.relative(appPath, file);
+    if (!entry || entry === '..' || entry.startsWith('..' + paths.sep) || paths.isAbsolute(entry)) return '';
+    return file.split(paths.sep).join('/');
   } catch { return ''; }
 }
 
@@ -34,7 +35,7 @@ function creatorIdentity() {
 }
 
 async function verifyIdentity(identity, app, project) {
-  if (identity.version !== app.version || await realpath(identity.project) !== project)
+  if (identity.version !== app.version || relative(project, await realpath(identity.project)) !== '')
     throw new LaunchError('creator-identity', '实际 Creator 版本或工程与所选目标不一致');
 }
 
@@ -93,8 +94,8 @@ export async function connectBrowser(endpoint, until) {
   catch (error) { throw new LaunchError('playwright', error.message); }
 }
 
-async function connectCreator(pid, app, project, until) {
-  const endpoint = await waitForOwnedCdp(pid, until);
+async function connectCreator(host, pid, app, project, until) {
+  const endpoint = await host.waitForOwnedCdp(pid, until);
   await waitForEditor(endpoint, app, project, until);
   return { endpoint, browser: await connectBrowser(endpoint, until) };
 }
@@ -104,7 +105,7 @@ export function reportStatus(observer, status) {
   try { Promise.resolve(observer?.(Object.freeze({ ...status }))).catch(() => {}); } catch {}
 }
 
-export function creatorSession(owner, app, project, target, observer, template) {
+export function creatorSession(host, owner, app, project, target, observer, template) {
   let connection;
   let detaching;
   let identity;
@@ -130,7 +131,7 @@ export function creatorSession(owner, app, project, target, observer, template) 
   }
   async function refreshProcess(until, stage) {
     processState = 'unknown';
-    processState = await withDeadline(() => ownedProcess(owner), until, stage) ? 'running' : 'closed';
+    processState = await withDeadline(() => host.ownedProcess(owner), until, stage) ? 'running' : 'closed';
     return processState;
   }
   function detachUntil(until) {
@@ -173,7 +174,7 @@ export function creatorSession(owner, app, project, target, observer, template) 
             throw new LaunchError('startup', '本轮 Creator 进程已退出');
           if (!connection?.page || connection.browser.isConnected?.() === false || connection.page.isClosed?.()) {
             await detachUntil(until);
-            const active = await connectCreator(owner.pid, app, project, until);
+            const active = await connectCreator(host, owner.pid, app, project, until);
             connection = active;
             active.browser.on?.('disconnected', () => {
               if (connection !== active) return;
@@ -230,7 +231,7 @@ export function creatorSession(owner, app, project, target, observer, template) 
           publish('closing');
           await detachUntil(until);
           processState = 'unknown';
-          await stopOwnedProcess(owner, until);
+          await host.stopOwnedProcess(owner, until);
           processState = 'closed';
           return publish('closed');
         } catch (error) { throw cleanupFailure(error); }

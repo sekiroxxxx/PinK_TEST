@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { lstatSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import vm from 'node:vm';
 import { mock, test } from 'node:test';
+import { cdpArgs, LaunchError } from '../common.mjs';
 import * as mac from '../macos.mjs';
 
 let machine;
@@ -29,7 +30,7 @@ async function fixture(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'creator-cdp-scenario-'));
   const app = (label, name, version) => {
     const appPath = join(root, label, name + '.app');
-    return { appPath, executable: join(appPath, 'Contents', 'MacOS', name), version };
+    return { appPath, resourcesPath: join(appPath, 'fixture-resources'), executable: join(appPath, 'Contents', 'MacOS', name), version };
   };
   const dash = app('dash', 'CocosDashboard', '2.2.2');
   const two = app('2.4.12', 'CocosCreator', '2.4.12');
@@ -82,12 +83,12 @@ async function fixture(t) {
     const p = install(executable);
     events.push(['start', p === dash ? 'Dashboard' : p.version, args]);
     const projectPath = p === dash ? null : args[1];
-    return addProcess(p, p === dash ? process.pid : 0, [...args, ...mac.cdpArgs], projectPath);
+    return addProcess(p, p === dash ? process.pid : 0, [...args, ...cdpArgs], projectPath);
   };
   const waitForCdp = pid => {
     if (pid === dashboardPid && state.dashboardCdpFailure) {
       state.dashboardCdpFailure();
-      throw new mac.LaunchError('cdp-endpoint', 'simulated startup timeout');
+      throw new LaunchError('cdp-endpoint', 'simulated startup timeout');
     }
     return endpoint(pid);
   };
@@ -95,7 +96,7 @@ async function fixture(t) {
     const current = processTable.find(process => process.pid === owner.pid);
     if (!current) return null;
     if (current.startedAt !== owner.startedAt || current.command !== owner.command)
-      throw new mac.LaunchError('creator-identity', '进程身份已变化');
+      throw new LaunchError('creator-identity', '进程身份已变化');
     return current;
   };
   const stopOwnedProcess = owner => {
@@ -177,6 +178,19 @@ async function fixture(t) {
           else if (channel === 'lib-project:queryAll')
             cb(null, [...registeredProjects].map(([path, version]) => ({ path, version })));
           else if (channel === 'lib-project:add') { registeredProjects.set(args[0], args[1].version); cb(null, []); }
+          else if (channel === 'lib-template:queryEditorTemplate') {
+            const app = args[0] === two.version ? two : three;
+            const name = app === two ? 'hello-world' : 'hello-3d-world';
+            cb(null, [{ path: join(app.resourcesPath, 'templates', name) }]);
+          }
+          else if (channel === 'lib-project:generate') {
+            const [, base, name, version] = args;
+            const path = join(base, name);
+            project(version === two.version ? 2 : 3, path).then(() => {
+              registeredProjects.set(path, version);
+              cb(null, true);
+            }, cb);
+          }
           else if (channel === 'lib-project:generateFromProduct') {
             const [type, product, repository, options] = args;
             assert.equal(type, 'complete project');
@@ -197,10 +211,10 @@ async function fixture(t) {
       },
     };
     const profile = { get: () => options, set: (_, v) => { options = v; }, remove: () => { options = undefined; } };
-    const dashboardRender = join(dash.appPath, 'Contents/Resources/cocos.asar/dashboard-render/dist');
+    const dashboardRender = join(dash.resourcesPath, 'cocos.asar/dashboard-render/dist');
     globalThis.require = name => ({
       '@base/electron-base-ipc': ipc, '@base/electron-profile': { load: () => profile },
-      fs: { realpathSync: p => p, lstatSync }, path: { join },
+      fs: { realpathSync: p => p, lstatSync, statSync }, path: { isAbsolute, join, relative, sep },
       [join(dashboardRender, 'vue-component/license/license')]: { default: () => true },
       [join(dashboardRender, 'editor-plugins/config')]: { IProducts: { Creator: 'creator' } },
     })[name];
@@ -211,7 +225,7 @@ async function fixture(t) {
         const app = editor.version === two.version ? two : three;
         const flag = app === two ? '--path' : '--project';
         assert.equal(editor.file, app.appPath);
-        assert.equal(options, ['--enable-logging', ...mac.cdpArgs].join(' '));
+        assert.equal(options, ['--enable-logging', ...cdpArgs].join(' '));
         events.push(['dashboard-open', app.version, p]);
         if (state.skipSpawnFor !== p) await addProcess(app, dashboardPid, [flag, p, ...options.split(' ')], p);
         return true;
@@ -287,6 +301,22 @@ test('QA lists registrations, adds a path, and gets two independent Dashboard se
   assert.ok(f.processTable.some(p => p.pid === a.pid));
   await b.disconnect();
   await dash.disconnect();
+});
+
+test('Dashboard uses the resource directories supplied by the selected installs', async t => {
+  const f = await fixture(t);
+  const template = join(f.two.resourcesPath, 'templates', 'hello-world');
+  await mkdir(join(template, 'assets'), { recursive: true });
+  await writeFile(join(template, 'project.json'), JSON.stringify({ version: f.two.version }));
+  const dashboard = await startDashboard({ dashboardPath: f.dash.appPath });
+  await dashboard.addCreator(f.two.appPath);
+  const projectPath = join(f.root, 'QA_Hello');
+  const session = await dashboard.openCreatorFromTemplate({ creatorPath: f.two.appPath, projectPath });
+  assert.equal(session.status().projectPath, projectPath);
+  assert.equal(session.template, template);
+  assert.ok(f.events.some(([type, action, source]) => type === 'ipc' && action === 'lib-project:generate' && source === template));
+  await session.close();
+  await dashboard.close();
 });
 
 test('a known rejection before Creator launch leaves the next Dashboard selection runnable', async t => {

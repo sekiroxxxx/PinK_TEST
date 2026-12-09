@@ -12,4 +12,17 @@ function isTerminalState(status) {
     return ['success', 'failure', 'cancelled', 'generated'].includes(displayState(status));
 }
 
-module.exports = { isTerminalState };
+const activeQueueCode = 'OBSERVATION_TASK_STATE_UNSAFE';
+
+function queueIsIdle({ free, tasks }) {
+    if (typeof free !== 'boolean' || !Array.isArray(tasks) || tasks.some(task => typeof task?.state !== 'string')) {
+        throw new Error('BUILDER_QUEUE_INVALID');
+    }
+    return free && tasks.every(task => isTerminalState(task.state));
+}
+
+function activeQueueError() {
+    return Object.assign(new Error(activeQueueCode), { code: activeQueueCode });
+}
+
+module.exports = { isTerminalState, queueIsIdle, activeQueueCode, activeQueueError };

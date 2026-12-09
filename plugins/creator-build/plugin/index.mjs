@@ -4,13 +4,16 @@ import { join, isAbsolute } from 'node:path';
 import { prepareCases as observeCases, configureAndroidTools } from '../executor/index.mjs';
 import openPaasGame from '../executor/core/configuration/openpaas-game.js';
 import androidApiLevel from '../executor/core/configuration/android-api-level.js';
+import history from '../executor/core/evidence/history-checks.js';
 import { inspectAndroidToolPaths, androidToolsResult } from '../executor/adapters/creator3/android-tools.mjs';
 import { androidToolsAction, chainId, pluginId, definitionFor, describe, normalizeTarget, preparePreview } from './cases.mjs';
-import { WorkbenchSession } from './session.mjs';
+import { activeQueueReason, WorkbenchSession } from './session.mjs';
 import { applyProgress, applyReport, archivedDetail, archivedTask, newTask, writeJson } from './results.mjs';
 import { connectChain, connectionPreview } from './connect-definition.mjs';
 import { ConnectionRun, newConnectTask } from './connect-run.mjs';
 import { executeGroups } from './group-execution.mjs';
+import { previewVersions } from './version-preview.mjs';
+import { executeVersions } from './version-execution.mjs';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -28,14 +31,17 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         return busy;
     }
 
-    async function prepareDefinitions({ chainId: chain, target: input }) {
+    async function prepareDefinitions({ chainId: chain, target: input, targetItemId, requestId }) {
         if (chain !== chainId) throw new Error('未知的 Creator 链路');
+        if ((targetItemId === undefined) !== (requestId === undefined)
+            || targetItemId !== undefined && (![targetItemId, requestId].every(id => typeof id === 'string' && /^[a-z\d][\w.-]{0,199}$/i.test(id)) || input?.versionItems))
+            throw new Error('多版本准备用例需提供唯一版本项和请求编号');
         const owner = claim();
         owner.done = (async () => {
-            let session, result;
+            let session, result, unsafe, activeQueue;
             try {
                 const target = await normalizeTarget(input);
-                session = await sessions.acquire(target, randomUUID());
+                session = await sessions.acquire(target, randomUUID(), { targetItemId, requestId });
                 const report = await prepare(session, { platformIds: target.platformIds });
                 const definitions = report.cases.map(row => definitionFor(row, report.identity));
                 const platforms = report.platforms || [];
@@ -60,25 +66,38 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                             reason: 'Builder 必填项暂不可生成：' + field.title + '（' + field.reason.split('\n')[0] + '）' });
                     }
                 }
-                if (report.error || report.tasks?.error) diagnostics.push({ status: 'unknown', reason: report.error || report.tasks.error });
+                activeQueue = report.tasks?.error === history.activeQueueCode && !report.tasks.before;
+                const observationIssue = activeQueue ? activeQueueReason : report.error || report.tasks?.error;
+                if (observationIssue) diagnostics.push({ status: activeQueue ? 'blocked' : 'unknown', reason: observationIssue });
+                if (targetItemId && (report.tasks?.error || report.tasks?.idle === false || report.tasks?.unchanged === false
+                    || report.restoration?.status === 'failed')) {
+                    unsafe = activeQueue ? activeQueueReason
+                        : report.tasks?.error || report.restoration?.reason || 'Builder 准备后的任务状态待确认';
+                }
                 if ((!definitions.length || report.status !== 'passed') && !diagnostics.length)
                     diagnostics.push({ status: 'blocked', reason: '未完整取得所选平台的用例定义' });
                 result = { status: definitions.length ? (report.status === 'passed' && !diagnostics.length ? 'ready' : 'partial') : 'failed',
                     actualTarget: { ...report.identity, ...actualTarget(session.status()) }, definitions, diagnostics };
             } catch (error) {
                 session ||= error.session;
+                if (targetItemId && error.outcome === 'unknown') unsafe = error.message;
                 result = { status: 'failed', definitions: [], diagnostics: [{ status: error.outcome === 'unknown' ? 'unknown' : 'blocked', reason: error.message }] };
             }
             if (session) {
                 try {
-                    const status = await sessions.release();
+                    const status = await sessions.release(activeQueue ? undefined : unsafe);
                     if (status) result.actualTarget = { ...result.actualTarget, ...actualTarget(status) };
                 } catch (error) {
                     result.status = 'failed';
                     result.diagnostics.push({ status: 'unknown', reason: error.message });
                 }
             }
-            return result;
+            if (targetItemId && sessions.releasedTarget) {
+                result.actualTarget = { ...result.actualTarget, releasedTarget: sessions.releasedTarget };
+            }
+            const holdReason = sessions.uncertain || unsafe;
+            return { ...result, ...(targetItemId && { targetItemId, requestId,
+                ...(holdReason && { dispatchHold: { reason: holdReason } }) }) };
         })();
         try { return await owner.done; }
         finally { busy = undefined; }
@@ -98,21 +117,25 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         }
         try {
             if (abort.signal.aborted) throw Object.assign(new Error('已停止本轮执行'), { outcome: 'stopped' });
-            session = await sessions.acquire(plan.target, task.id);
-            task.actualTarget = actualTarget(session.status());
-            if (abort.signal.aborted) throw Object.assign(new Error('已停止本轮执行'), { outcome: 'stopped' });
-            checkpoint();
-            if (plan.groups) {
-                unsafe = await executeGroups(state, plan, session, artifacts, checkpoint);
+            if (plan.targets) {
+                await executeVersions(state, plan, sessions, artifacts, checkpoint);
             } else {
-                report = await plan.execute(session, { signal: abort.signal, onProgress(progress) {
-                    applyProgress(task, progress);
-                    checkpoint();
-                } });
-                task.actualTarget = { ...task.actualTarget, ...report.identity };
-                applyReport(task, plan, report);
-                if (report.buildSubmitted === null || report.tasks?.error || report.execution?.cases.some(row => row.outcome === 'unknown'))
-                    unsafe = task.errors[0] || '本次提交或归属状态不明';
+                session = await sessions.acquire(plan.target, task.id);
+                task.actualTarget = actualTarget(session.status());
+                if (abort.signal.aborted) throw Object.assign(new Error('已停止本轮执行'), { outcome: 'stopped' });
+                checkpoint();
+                if (plan.groups) {
+                    unsafe = await executeGroups(state, plan, session, artifacts, checkpoint);
+                } else {
+                    report = await plan.execute(session, { signal: abort.signal, onProgress(progress) {
+                        applyProgress(task, progress);
+                        checkpoint();
+                    } });
+                    task.actualTarget = { ...task.actualTarget, ...report.identity };
+                    applyReport(task, plan, report);
+                    if (report.buildSubmitted === null || report.tasks?.error || report.execution?.cases.some(row => row.outcome === 'unknown'))
+                        unsafe = task.errors[0] || '本次提交或归属状态不明';
+                }
             }
         } catch (error) {
             unsafe = error.outcome === 'unknown' || session && !['blocked', 'stopped'].includes(error.outcome) ? error.message : undefined;
@@ -126,7 +149,7 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
             }
         }
         try {
-            const status = await sessions.release(unsafe);
+            const status = !plan.targets && await sessions.release(unsafe);
             if (session && status) task.actualTarget = { ...task.actualTarget, ...actualTarget(status) };
         } catch (error) {
             task.lifecycle = 'unknown';
@@ -146,7 +169,8 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         }
         task.finishedAt = new Date().toISOString();
         const record = { kind: 'qa-automation-record', schemaVersion: 1, plugin: { id: pluginId, name: 'Creator 构建测试', version },
-            request: plan.request, preview: plan.preview, task, cases: [...new Map(plan.members.map(row => [row.definition.id, row.definition])).values()],
+            request: plan.request, preview: plan.preview, task,
+            cases: plan.targets ? [] : [...new Map(plan.members.map(row => [row.definition.id, row.definition])).values()],
             logs: [task.phase.label, ...task.errors].join('\n'), artifacts };
         state.record = record;
         let archived = false;
@@ -214,6 +238,11 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
             const request = structuredClone(input);
             if (request.chainId === 'connect') {
                 const plan = await connectionPreview(request);
+                if (plan.preview.canStart) previews.set(plan.preview.id, plan);
+                return structuredClone(plan.preview);
+            }
+            if (request.target.versionItems !== undefined) {
+                const plan = await previewVersions(request);
                 if (plan.preview.canStart) previews.set(plan.preview.id, plan);
                 return structuredClone(plan.preview);
             }
