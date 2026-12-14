@@ -83,4 +83,5 @@ async function readBuildReceipts({ readNative, readRecentTasks, baselineTaskIds,
     return records.map((record, index) => receipt(record, tasks.find(task => String(task.id) === record.id), index));
 }
 
-module.exports = { readBuildReceipts, runtimePlatformId, matchesBuildPlatform, orderBuildRecords, caseTasks, taskProgress, taskLogPath, taskFailureDetail };
+module.exports = { readBuildReceipts, runtimePlatformId, matchesBuildPlatform, orderBuildRecords, caseTasks, terminalBuild,
+    taskProgress, taskLogPath, taskFailureDetail };

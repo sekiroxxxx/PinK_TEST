@@ -40,6 +40,10 @@ const openDialog = async (options: Electron.OpenDialogOptions) => {
   if (pickerOpen) throw new Error("已有系统选择窗口，请先完成选择");
   pickerOpen = true;
   try {
+    if (webDevelopment) {
+      if (process.platform === "darwin") app.focus({ steal: true });
+      return await dialog.showOpenDialog(options);
+    }
     return await dialog.showOpenDialog(window, options);
   } finally {
     pickerOpen = false;
@@ -502,7 +506,10 @@ async function boot() {
         window.close();
       },
     );
-  } else if (process.env.QA_DEV_URL === "http://127.0.0.1:5187")
+  } else if (
+    !app.isPackaged &&
+    process.env.QA_DEV_URL === "http://127.0.0.1:5187"
+  )
     await window.loadURL(process.env.QA_DEV_URL);
   else await window.loadFile(join(directory, "../../dist/index.html"));
   app.on("second-instance", () => {

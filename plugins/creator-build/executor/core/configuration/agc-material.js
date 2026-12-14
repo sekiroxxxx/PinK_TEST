@@ -63,11 +63,11 @@ async function prepareAgcMaterial({ projectPath, material, state: readState, imp
         if (material.required) throw problem('AGC_MATERIAL_UNAVAILABLE', reason);
         return { status: 'skipped', reason: reason + '，由 Builder 检查工程配置' };
     };
-    if (material.issue) return unavailable(material.issue);
     let current;
     try { current = await readState(); }
     catch { return unavailable('无法读取 Builder 的 AGC 配置状态'); }
     if (current.valid && !material.required) return { status: 'existing' };
+    if (material.issue) return unavailable(material.issue);
 
     const requested = resolveAgcPath(material.sourcePath, projectPath);
     const source = isAbsolute(requested) && extname(requested) === '.json' && await realpath(requested).catch(() => undefined);

@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { isBuildStudio } from "./buildStudioModel";
 import { ExecutionResults } from "./ExecutionResults";
+import { AutomaticBuildResults } from "./AutomaticBuildResults";
+import {
+  creatorVersionProgress,
+  automaticVersionStatus,
+} from "./automaticBuildProgress";
+import {
+  automaticRetryVersion,
+  type AutomaticBuildRetry,
+} from "./automaticBuildDraft";
 import { CollectionSnapshot } from "./CollectionSnapshot";
 import { TargetQueueResults } from "./TargetQueueResults";
 import { CreatorTaskTargets } from "./CreatorSessionPanel";
@@ -10,6 +19,7 @@ import {
   buildTaskVersions,
   versionTaskStatus,
   versionTitle,
+  versionValue,
 } from "./BuildVersionTargets";
 import {
   BuildProgressHeader,
@@ -25,6 +35,7 @@ import type {
 import { Dialog } from "../../components/Dialog";
 import { download } from "../../browserBridge";
 import "./automation.css";
+import "./creatorWorkspace.css";
 
 import { statusLabels, message } from "./presentation";
 export function OriginalReport({
@@ -54,17 +65,21 @@ export function OriginalReport({
 }
 export function TaskView({
   reference,
+  initialVersionId = "",
   back,
   follow,
   studioNavigate,
+  retryAutomatic,
   visible = true,
 }: {
   reference: TaskRef;
+  initialVersionId?: string;
   visible?: boolean;
   studioNavigate?: (
     page: "work" | "library" | "history",
     chainId: string,
   ) => void;
+  retryAutomatic?: (row: AutomaticBuildRetry) => void;
   back: () => void;
   follow: (
     record: AutomationRecord,
@@ -83,7 +98,7 @@ export function TaskView({
   const [actionError, setActionError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [selectedResult, setSelectedResult] = useState("");
-  const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [selectedVersionId, setSelectedVersionId] = useState(initialVersionId);
   const lastRead = useRef<number>(undefined);
   useEffect(() => {
     if (!visible) return;
@@ -101,11 +116,12 @@ export function TaskView({
         if (["preparing", "running", "stopping"].includes(task.lifecycle)) {
           timer = setTimeout(read, 800);
         } else if (
+          !value.record &&
           task.pluginId === "creator-build" &&
           task.chainId === "build" &&
-          task.lifecycle === "finished" &&
-          !value.record &&
-          !task.finishedAt &&
+          (task.requestedTarget.buildMode === "automatic"
+            ? task.lifecycle === "finished" || task.lifecycle === "unknown"
+            : task.lifecycle === "finished" && !task.finishedAt) &&
           archiveChecks < 6
         ) {
           archiveChecks++;
@@ -147,7 +163,19 @@ export function TaskView({
       else setTextArtifact({ title: artifact.title, text: content });
     });
   }
+  function invoke(action: NonNullable<TaskDetail["actions"]>[number]) {
+    void perform(() =>
+      window.qa.taskAction(reference, {
+        requestId: crypto.randomUUID(),
+        actionId: action.id,
+        targetId: action.targetId,
+      }),
+    );
+  }
   const task = detail?.task;
+  const creatorBuild =
+    task?.pluginId === "creator-build" && task.chainId === "build";
+  const automatic = task?.requestedTarget.buildMode === "automatic";
   const creatorQueue =
     task?.pluginId === "creator-build" &&
     task.chainId === "connect" &&
@@ -155,15 +183,27 @@ export function TaskView({
   const build =
     task && (task.caseTargets || isBuildStudio(task.pluginId, task.chainId));
   const versions = task ? buildTaskVersions(task) : [];
+  const attentionVersion = creatorBuild
+    ? versions.find((row) =>
+        ["opening", "connecting", "preparing", "running", "unknown"].includes(
+          versionValue(row.actual?.status ?? row.actual?.state),
+        ),
+      )
+    : undefined;
   const version =
-    versions.find((row) => row.id === selectedVersionId) ?? versions[0];
-  const progress =
-    detail &&
-    task?.pluginId === "creator-build" &&
-    task.chainId === "build" &&
-    !task.caseTargets
-      ? buildTaskProgress(detail, error, lastRead.current)
+    versions.find((row) => row.id === selectedVersionId) ??
+    attentionVersion ??
+    versions[0];
+  const retry =
+    automatic && task && version && retryAutomatic
+      ? automaticRetryVersion(task, version)
       : undefined;
+  const progress =
+    creatorBuild && detail && version
+      ? creatorVersionProgress(detail, version, error)
+      : detail && creatorBuild && !task.caseTargets
+        ? buildTaskProgress(detail, error, lastRead.current)
+        : undefined;
   const groupList = (task?.groups ?? []).filter(
     (group) => !version || group.targetItemId === version.id,
   );
@@ -199,10 +239,20 @@ export function TaskView({
     "reason" in hold &&
     typeof hold.reason === "string"
       ? hold.reason
-      : "";
+      : automatic && task?.lifecycle === "unknown"
+        ? versionValue(
+            versions.find((row) => row.actual?.status === "unknown")?.actual
+              ?.reason,
+          ) ||
+          task.errors.at(-1) ||
+          task.phase.label
+        : "";
+  const automaticDiagnostics = automatic
+    ? (task?.errors ?? []).filter((reason) => reason !== holdReason)
+    : [];
   const grouped = !!(groupList.length || frozen.length);
   const rows =
-    task && build
+    task && build && !automatic
       ? [
           ...[
             ...frozen,
@@ -255,29 +305,62 @@ export function TaskView({
             : "停止后续执行"}
       </button>
     );
+  const versionQueue = detail && version && (
+    <BuildTaskVersions
+      detail={detail}
+      rows={versions}
+      selected={version.id}
+      choose={(id) => {
+        setSelectedVersionId(id);
+        setSelectedResult("");
+      }}
+      busy={busy || !!error}
+      invoke={invoke}
+      summarize={
+        automatic
+          ? (row) => ({
+              project: versionValue(
+                row.actual?.projectPath ?? row.target.projectPath,
+              ),
+              status: automaticVersionStatus(row, task),
+            })
+          : undefined
+      }
+      showReportedActions={automatic}
+    />
+  );
   return (
     <section
-      className={"automation-record" + (build ? " studio-task" : "")}
+      className={
+        "automation-record" +
+        (build ? " studio-task" : "") +
+        (creatorBuild ? " creator-task" : "")
+      }
       data-page="automation-run"
       data-stage-progress={!!progress}
+      data-version-monitor={creatorBuild && automatic ? "left" : undefined}
     >
       {build && (
         <aside className="studio-task-navigation">
           <small>自动化构建</small>
           <strong>{detail?.record?.plugin.name || task.pluginId}</strong>
-          <nav className="studio-navigation">
-            {studioNavigate &&
-              (["work", "library", "history"] as const).map((v, i) => (
-                <button
-                  key={v}
-                  aria-current={v === "history" ? "page" : undefined}
-                  onClick={() => studioNavigate(v, task.chainId)}
-                >
-                  {["本轮构建", "用例与草稿", "运行记录"][i]}
-                </button>
-              ))}
-          </nav>
+          {!creatorBuild && (
+            <nav className="studio-navigation">
+              {studioNavigate &&
+                (["work", "library", "history"] as const).map((v, i) => (
+                  <button
+                    key={v}
+                    aria-current={v === "history" ? "page" : undefined}
+                    onClick={() => studioNavigate(v, task.chainId)}
+                  >
+                    {["本轮构建", "用例与草稿", "运行记录"][i]}
+                  </button>
+                ))}
+            </nav>
+          )}
           <button onClick={back}>← 返回</button>
+          {creatorBuild && versionQueue}
+          {creatorBuild && automatic && stopControl}
         </aside>
       )}
       <button className="text-button" onClick={back}>
@@ -354,6 +437,24 @@ export function TaskView({
       {task && (
         <div className={build ? "studio-result-layout" : undefined}>
           <div>
+            {automatic && holdReason && (
+              <p role="status" className="operation-problem">
+                后续派发已暂停 · {holdReason}
+              </p>
+            )}
+            {automatic && !holdReason && (
+              <p className={"task-verdict " + task.outcome} role="status">
+                本轮 · {task.phase.label}
+                {task.lifecycle === "finished" &&
+                  " · " + statusLabels[task.outcome]}
+              </p>
+            )}
+            {creatorBuild && version && !automatic && (
+              <p className={"task-verdict " + task.outcome} role="status">
+                本轮 · {task.phase.label} · 已完成 {task.counts.completed} /{" "}
+                {task.counts.total ?? "待确认"}
+              </p>
+            )}
             {progress ? (
               <BuildProgressPanel progress={progress} />
             ) : (
@@ -373,12 +474,12 @@ export function TaskView({
                 )}
               </>
             )}
-            {!!holdReason && (
+            {!automatic && !!holdReason && (
               <p role="status" className="operation-problem">
                 后续派发已暂停 · {holdReason}
               </p>
             )}
-            {version && (
+            {version && !automatic && (
               <section
                 className="review-group build-version-review"
                 aria-label="当前查看的版本"
@@ -393,7 +494,7 @@ export function TaskView({
                 />
               </section>
             )}
-            {task.errors.length > 0 && (
+            {!automatic && task.errors.length > 0 && (
               <div role="alert" className="operation-problem">
                 <strong>执行诊断</strong>
                 {task.errors.map((e, i) => (
@@ -403,6 +504,7 @@ export function TaskView({
             )}
             {task.pluginId === "creator-build" &&
               task.chainId === "build" &&
+              !task.caseTargets &&
               task.requestedTarget.launchMode === "dashboard" && (
                 <section
                   className="creator-session-panel"
@@ -418,25 +520,57 @@ export function TaskView({
                 queue={task.targetQueue}
                 actions={detail.actions ?? []}
                 busy={busy}
-                invoke={(a) =>
-                  void perform(() =>
-                    window.qa.taskAction(reference, {
-                      requestId: crypto.randomUUID(),
-                      actionId: a.id,
-                      targetId: a.targetId,
-                    }),
-                  )
-                }
+                invoke={invoke}
               />
             )}
-            <ExecutionResults
-              focusKey={selected?.key}
-              targetItemId={version?.id}
-              detail={detail}
-              follow={follow}
-              openArtifact={openArtifact}
-              busy={busy}
-            />
+            {automatic && version ? (
+              <AutomaticBuildResults
+                detail={detail}
+                version={version}
+                openArtifact={openArtifact}
+                busy={busy}
+                holdReason={holdReason}
+                retry={
+                  retry && retryAutomatic
+                    ? () => void perform(async () => retryAutomatic(retry))
+                    : undefined
+                }
+                retryDisabled={busy || !!error}
+              />
+            ) : (
+              <ExecutionResults
+                focusKey={selected?.key}
+                targetItemId={version?.id}
+                detail={detail}
+                follow={follow}
+                openArtifact={openArtifact}
+                busy={busy}
+              />
+            )}
+            {automatic &&
+              detail.actions?.some((action) => action.targetId == null) && (
+                <div className="toolbar automatic-result-actions">
+                  {detail.actions
+                    .filter((action) => action.targetId == null)
+                    .map((action) => (
+                      <button
+                        disabled={busy || !!error}
+                        key={action.id}
+                        onClick={() => invoke(action)}
+                      >
+                        {action.title}
+                      </button>
+                    ))}
+                </div>
+              )}
+            {automaticDiagnostics.length > 0 && (
+              <details>
+                <summary>本轮诊断（{automaticDiagnostics.length} 项）</summary>
+                {automaticDiagnostics.map((reason, index) => (
+                  <p key={index}>{reason}</p>
+                ))}
+              </details>
+            )}
             <details>
               <summary>原始选择与实际目标</summary>
               <h3>QA 选择</h3>
@@ -448,7 +582,7 @@ export function TaskView({
                   : "尚未确认实际目标"}
               </pre>
             </details>
-            {detail.record && collected && (
+            {!automatic && detail.record && collected && (
               <details>
                 <summary>
                   {version ? "此版本的组合与取值快照" : "本轮集合与取值快照"}
@@ -468,7 +602,7 @@ export function TaskView({
                 />
               </details>
             )}
-            {!!artifacts?.length && (
+            {!automatic && !!artifacts?.length && (
               <section>
                 <h2>原始报告与文件</h2>
                 {artifacts.map((a) => (
@@ -490,44 +624,28 @@ export function TaskView({
               <pre className="raw-result">{detail.logs || "尚无日志"}</pre>
             </details>
           </div>
-          {build && (
+          {build && !(creatorBuild && automatic) && (
             <aside className="studio-run-monitor">
-              {versions.length > 0 && (
-                <BuildTaskVersions
-                  detail={detail}
-                  rows={versions}
-                  selected={version!.id}
-                  choose={(id) => {
-                    setSelectedVersionId(id);
-                    setSelectedResult("");
-                  }}
-                  busy={busy || !!error}
-                  invoke={(a) =>
-                    void perform(() =>
-                      window.qa.taskAction(reference, {
-                        requestId: crypto.randomUUID(),
-                        actionId: a.id,
-                        targetId: a.targetId,
-                      }),
-                    )
-                  }
-                />
+              {!creatorBuild && versionQueue}
+              {!automatic && (
+                <>
+                  <h2>{version ? "此版本执行项" : "本轮执行项"}</h2>
+                  <div>
+                    {rows.map((r, i) => (
+                      <button
+                        key={r.key}
+                        aria-pressed={selected?.key === r.key}
+                        onClick={() => setSelectedResult(r.key)}
+                      >
+                        <strong>
+                          {i + 1}. {r.title}
+                        </strong>
+                        <small>{statusLabels[r.status]}</small>
+                      </button>
+                    ))}
+                  </div>
+                </>
               )}
-              <h2>{version ? "此版本执行项" : "本轮执行项"}</h2>
-              <div>
-                {rows.map((r, i) => (
-                  <button
-                    key={r.key}
-                    aria-pressed={selected?.key === r.key}
-                    onClick={() => setSelectedResult(r.key)}
-                  >
-                    <strong>
-                      {i + 1}. {r.title}
-                    </strong>
-                    <small>{statusLabels[r.status]}</small>
-                  </button>
-                ))}
-              </div>
               {stopControl}
             </aside>
           )}

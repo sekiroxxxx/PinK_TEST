@@ -16,7 +16,21 @@ import { chooseChain } from "./automation-navigation.mjs";
 const temp = await mkdtemp(join(tmpdir(), "qa-creator-version-studio-"));
 const plugins = join(temp, "plugins");
 const plugin = join(plugins, "creator-build");
+const pink = join(plugins, "pink-build");
 await mkdir(plugin, { recursive: true });
+await mkdir(pink, { recursive: true });
+await copyFile(
+  new URL("./fixtures/build-studio.mjs", import.meta.url),
+  join(pink, "plugin.mjs"),
+);
+await copyFile(
+  new URL("./fixtures/execution-groups.mjs", import.meta.url),
+  join(pink, "execution-groups.mjs"),
+);
+await writeFile(
+  join(pink, "qa-plugin.json"),
+  JSON.stringify({ id: "pink-build", entry: "plugin.mjs" }),
+);
 await copyFile(
   new URL(
     "../../contracts/automation/tests/fixtures/case-targets.mjs",
@@ -30,6 +44,7 @@ await writeFile(
 );
 const logPath = join(temp, "calls.ndjson");
 const gatePath = join(temp, "prepare-b");
+const buildGate = join(temp, "build-active");
 await writeFile(gatePath, "hold");
 await writeFile(
   join(plugin, "plugin.mjs"),
@@ -46,18 +61,32 @@ export async function createPlugin(context) {
   const version = "1.0.0";
   const plans = new Map();
   const tasks = new Map();
-  let prior;
   const log = (action, value) => appendFile(process.env.QA_VERSION_STUDIO_LOG, JSON.stringify({ action, value }) + "\n");
   return {
     describe: async () => ({
       ...fixture.descriptor, id, version, name: "Creator 多版本样例",
       chains: [
-        build,
+        { ...build, supportsAutomaticBuild: true, targetSchema: { type: "object", properties: {
+          agcServiceConfigPath: { type: "string", title: "华为 AGC 服务配置文件", format: "file" },
+          replaceAgcServiceConfig: { type: "boolean", title: "允许替换未通过校验的 AGC 配置" }
+        } }, setupActions:
+          ["listProjectTemplates", "createProject", "getProjectCreationStatus"].map(id => ({id, title:id, inputSchema:{type:"object"}})) },
         { ...build, id: "connect", caseTargets: undefined, targetQueue: build.caseTargets,
           selectionMode: "target", setupActions: [{ id: "listCreators", title: "读取 Dashboard 版本", inputSchema: {type:"object"} }] },
       ],
     }),
     async setupAction(request) {
+      const { actionId, input } = request;
+      if (actionId === "listProjectTemplates") return {
+        message: "模板可用", items: [{ title:"Hello World", values:{ template:"hello-world",
+          status:"available", version:input.version, creatorPath:input.creatorPath } }],
+      };
+      if (actionId === "createProject") {
+        await log("create", input);
+        return { message:"工程已创建", items:[{ title:"工程", values:{ requestId:input.requestId,
+          targetItemId:input.targetItemId, version:input.version, status:"created", creationReceiptId:input.requestId,
+          projectPath:join(input.parentDirectory,input.projectName) } }] };
+      }
       await log("list", request);
       return {
         message: "已读取 Dashboard 两个版本",
@@ -72,16 +101,12 @@ export async function createPlugin(context) {
       const { targetItemId, requestId, target } = request;
       const sample = fixture.prepare.find(({ request: item }) => item.target.version === target.version);
       if (target.projectPath === projectPaths[1]) {
-        for (let i = 0; i < 160; i++) {
+        for (let i = 0; i < 350; i++) {
           try { await access(process.env.QA_VERSION_STUDIO_GATE); }
           catch { break; }
           await new Promise((resolve) => setTimeout(resolve, 35));
         }
       }
-      const releasedTarget = prior
-        ? { ...prior, state: "closed", processState: "closed" }
-        : undefined;
-      prior = { targetItemId, requestId };
       const sampleDefinition = sample.result.definitions[0];
       const definitions = [
         { ...sampleDefinition, source: { ...sampleDefinition.source,
@@ -97,15 +122,25 @@ export async function createPlugin(context) {
             platform:{categoryId,platformId} } },
         })),
       ];
+      await log("prepare-result", {targetItemId, requestId});
       return {
         ...sample.result, targetItemId, requestId, definitions,
         actualTarget: { actualVersion: target.version, projectPath: target.projectPath,
-          state: "disconnected", ...(releasedTarget && { releasedTarget }) },
+          state: "disconnected", processState: "running" },
       };
     },
     async preview(request) {
       await log("preview", request);
       const id = randomUUID();
+      if (request.target.buildMode === "automatic") return {
+        id, pluginId: request.collection.pluginId, chainId: request.chainId, requestId: request.requestId,
+        title: request.title, selectedCount: request.target.versionItems.length,
+        resolvedCount:null, plannedSubmissions:null, canStart:true, reason:"", items:[],
+        automaticPlan: { platformScope:"all", groupingRevision:"version-studio", targets:request.target.versionItems.map(row => ({
+          targetItemId:row.versionItemId, project:row.projectPath ? {source:"existing", projectPath:row.projectPath}
+            : {source:"template", template:row.template ?? request.target.defaultTemplate,
+              expectedProjectPath:join(request.target.projectRoot,"creator-"+row.version)} })) },
+      };
       const groups = request.collection.groups;
       const expectedItems = groups.flatMap((group) => group.members.map((member) => ({
         id: group.groupId + "-" + member.instanceId, targetItemId: group.targetItemId,
@@ -156,12 +191,32 @@ export async function createPlugin(context) {
       }
       const record = { ...fixture.record, plugin:{ id:request.collection.pluginId, version, name:"Creator 多版本样例" },
         request, preview:plan, task, artifacts };
-      await writeFile(join(directory, "task.json"), JSON.stringify(task));
-      await writeFile(join(directory, "record.json"), JSON.stringify(record));
-      tasks.set(id, {task, record, logs:""});
-      return task;
+      const finish = async () => {
+        await writeFile(join(directory, "task.json"), JSON.stringify(task));
+        await writeFile(join(directory, "record.json"), JSON.stringify(record));
+        tasks.set(id, {task, record, logs:""});
+      };
+      const [first] = rows;
+      const live = { ...task, lifecycle:"running", outcome:"running", finishedAt:undefined,
+        phase:{id:"building",label:"构建 Creator " + first.version}, counts:{total:items.length,completed:0},
+        actualTarget:{ versionItems:rows.map(row => row === first ? { versionItemId:row.versionItemId,
+          actualVersion:row.version, projectPath:row.projectPath, state:"running", verified:true }
+          : {versionItemId:row.versionItemId,state:"pending"}) },
+        groups:groups.map(group => ({...group, status:group.targetItemId === first.versionItemId ? "running" : "pending", nativeTasks:[], evidence:[]})),
+        items:items.map(item => ({...item, status:item.targetItemId === first.versionItemId ? "running" : "pending"})),
+      };
+      tasks.set(id, { task:live, logs:"", finish });
+      return live;
     },
-    async detail(id) { return tasks.get(id); },
+    async detail(id) {
+      const entry = tasks.get(id);
+      if (entry.finish && !(await access(process.env.QA_VERSION_BUILD_GATE).then(() => true, () => false))) {
+        entry.finishing ||= entry.finish();
+        await entry.finishing;
+        return tasks.get(id);
+      }
+      return {task:entry.task, record:entry.record, logs:entry.logs};
+    },
     async list() { return [...tasks.values()].map(({task}) => task); },
     async stop() {},
     async shutdown() {},
@@ -179,6 +234,7 @@ const app = await _electron.launch({
     QA_PLUGINS_DIR: plugins,
     QA_VERSION_STUDIO_LOG: logPath,
     QA_VERSION_STUDIO_GATE: gatePath,
+    QA_VERSION_BUILD_GATE: buildGate,
   },
 });
 try {
@@ -191,6 +247,15 @@ try {
   const dialog = (name) => page.getByRole("dialog", { name, exact: true });
   const read = async () =>
     (await readFile(logPath, "utf8")).trim().split("\n").map(JSON.parse);
+  async function waitForCall(action, accepts) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const entries = (await read()).filter((entry) => entry.action === action);
+      const match = entries.find((entry, index) => accepts(entry.value, index));
+      if (match) return match.value;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    throw new Error("Missing fixture reply for " + action);
+  }
   await button(page, "自动化测试").click();
   await chooseChain(page, "creator-build:build");
   const studio = page.locator('[data-page="build-studio"]');
@@ -208,10 +273,25 @@ try {
   await button(picker, "加入本轮构建 · 2 项").click();
   await button(rail, /1.*Creator 2.4.12/).waitFor();
   await button(rail, /2.*Creator 3.8.7/).waitFor();
-  const setProject = async (project) => {
-    await button(studio, "选择工程").click();
-    await dialog("本轮目标").getByLabel("工程目录").fill(project);
-    await button(dialog("本轮目标"), "用于此版本").click();
+  const config = studio.getByRole("region", { name: "本轮工程配置" });
+  const actions = studio.getByRole("group", { name: "本轮操作", exact: true });
+  await config.getByLabel("新建工程根目录").fill("/sample");
+  await button(studio, "接入并获取用例").click();
+  assert.equal(await button(studio, "手工构建").count(), 0);
+  await button(rail, /1.*Creator 2.4.12/).waitFor();
+  await button(rail, /2.*Creator 3.8.7/).waitFor();
+  const creation = dialog("新建工程");
+  await creation.getByLabel(/工程名称/).fill("A");
+  await button(creation, "创建并用于此版本").click();
+  await creation.getByText("工程已创建并用于此版本").waitFor();
+  await button(creation, "完成").click();
+  await config.getByText("/sample/A", { exact: true }).waitFor();
+  const setProject = async (version, project) => {
+    await button(config, "工程设置").click();
+    const settings = dialog("Creator " + version + " 工程设置");
+    await settings.getByLabel("工程来源").selectOption("existing");
+    await settings.getByLabel("已有工程目录").fill(project);
+    await button(settings, "使用此工程").click();
   };
   const newGroup = async (name) => {
     await button(studio, "新组").click();
@@ -219,9 +299,26 @@ try {
     await sheet.getByLabel("名称").fill(name);
     await button(sheet, "确认").click();
   };
-  await setProject("/sample/A");
-  await button(studio, "获取此版本用例").click();
+  await button(studio, "接入并获取用例").click();
   await studio.getByText("用例已就绪，可以配置测试组合").waitFor();
+  await config.getByText("/sample/A", { exact: true }).waitFor();
+  await openVersion(/2.*Creator 3.8.7/);
+  await config.getByText("构建时新建 · Hello World", { exact: true }).waitFor();
+  assert.equal(
+    await actions.getByLabel("执行范围").inputValue(),
+    "all-platforms",
+  );
+  await button(actions, "预览整轮").click();
+  const allPlatforms = studio.getByRole("region", {
+    name: "执行器确认的自动构建计划",
+  });
+  await allPlatforms.getByText("/sample/A", { exact: true }).waitFor();
+  await allPlatforms
+    .getByText("/sample/creator-3.8.7", { exact: true })
+    .waitFor();
+  assert.equal(await button(actions, "开始构建").isEnabled(), true);
+  await button(actions, "返回设置").click();
+  await openVersion(/1.*Creator 2.4.12/);
   await newGroup("A 组合");
   await studio
     .getByRole("checkbox", { name: "选入compress", exact: true })
@@ -234,6 +331,7 @@ try {
   const application = studio.getByRole("region", { name: "应用", exact: true });
   const scenes = studio.getByRole("region", { name: "场景", exact: true });
   const packageButton = button(terminal, /示例平台.*1 组/);
+  const packageDisclosure = button(terminal, "示例平台的组合");
   const category = (region, title) => button(region, new RegExp("^" + title));
   const foldVersions = button(rail, /^本轮版本/);
   const search = studio.getByLabel("查找平台、组合或字段", { exact: true });
@@ -274,22 +372,32 @@ try {
   await studio.getByText("0 / 3 个平台", { exact: true }).waitFor();
   await search.clear();
   await category(application, "应用").click();
+  const included = terminal.getByRole("checkbox", { name: "选入示例平台" });
+  const wasIncluded = await included.isChecked();
   await packageButton.click();
-  assert.equal(await packageButton.getAttribute("aria-expanded"), "false");
+  assert.equal(await packageDisclosure.getAttribute("aria-expanded"), "true");
+  assert.equal(await included.isChecked(), wasIncluded);
+  await packageDisclosure.click();
+  assert.equal(await packageDisclosure.getAttribute("aria-expanded"), "false");
+  await packageButton.click();
+  assert.equal(await packageDisclosure.getAttribute("aria-expanded"), "false");
+  assert.equal(await packageButton.getAttribute("aria-current"), "true");
 
   await button(rail, "添加版本").click();
   await picker.getByRole("checkbox", { name: /2.4.12/ }).check();
   await button(picker, "加入本轮构建 · 1 项").click();
   await openVersion(/3.*Creator 2.4.12/);
-  await setProject("/sample/A-alt");
+  await setProject("2.4.12", "/sample/A-alt");
   await button(rail, /1.*Creator 2.4.12.*A$/).waitFor();
   await button(rail, /3.*Creator 2.4.12.*A-alt$/).waitFor();
   await button(rail, "移出此版本").click();
   await button(dialog("移出本轮版本"), "确认移出").click();
   await openVersion(/2.*Creator 3.8.7/);
-  await setProject("/sample/B");
-  await button(studio, "获取此版本用例").click();
-  await button(rail, /2.*Creator 3.8.7.*正在获取用例/).waitFor();
+  await setProject("3.8.7", "/sample/B");
+  await button(config, "接入并获取用例").click();
+  const acquiringB = button(rail, /2.*Creator 3.8.7.*正在获取用例/);
+  const readyB = button(rail, /2.*Creator 3.8.7.*用例已就绪/);
+  await acquiringB.waitFor();
   await openVersion(/1.*Creator 2.4.12/);
   await studio
     .getByRole("checkbox", { name: "选入compress", exact: true })
@@ -303,22 +411,41 @@ try {
   const compress = studio.getByRole("group", { name: "compress", exact: true });
   await button(compress, "开").click();
   await button(compress, "关").click();
+  await chooseChain(page, "pink-build:build");
+  await chooseChain(page, "creator-build:build");
+  await acquiringB.waitFor();
   await unlink(gatePath);
-  await button(rail, /1.*Creator 2.4.12.*用例已就绪.*窗口已关闭/).waitFor();
+  await readyB.waitFor();
+  await button(rail, /1.*Creator 2.4.12.*用例已就绪.*窗口保留/).waitFor();
   await page.screenshot({
     path: join(temp, "creator-version-preparation.png"),
     scale: "css",
   });
   await openVersion(/2.*Creator 3.8.7/);
+  await writeFile(gatePath, "hold");
+  await button(config, "接入并获取用例").click();
+  await acquiringB.waitFor();
+  const obsolete = (await waitForCall("prepare", (_, index) => index === 2))
+    .requestId;
+  await setProject("3.8.7", "/sample/B-next");
+  await unlink(gatePath);
+  await waitForCall("prepare-result", (value) => value.requestId === obsolete);
+  await assert.rejects(readyB.waitFor({ timeout: 500 }), {
+    name: "TimeoutError",
+  });
+  await config.getByText("/sample/B-next", { exact: true }).waitFor();
+  await button(rail, /2.*Creator 3.8.7.*有旧目录，需重新获取/).waitFor();
+  await button(config, "接入并获取用例").click();
+  await readyB.waitFor();
   await newGroup("B 组合");
   await button(terminal, "B 组合").waitFor();
-  assert.equal(await packageButton.getAttribute("aria-expanded"), "true");
+  assert.equal(await packageDisclosure.getAttribute("aria-expanded"), "true");
   assert.equal(
     await category(application, "应用").getAttribute("aria-expanded"),
     "false",
   );
   await openVersion(/1.*Creator 2.4.12/);
-  assert.equal(await packageButton.getAttribute("aria-expanded"), "false");
+  assert.equal(await packageDisclosure.getAttribute("aria-expanded"), "false");
   assert.equal(
     await category(application, "应用").getAttribute("aria-expanded"),
     "true",
@@ -329,7 +456,8 @@ try {
     .check();
   await studio.getByLabel("format", { exact: true }).selectOption("zip");
   const prepared = (await read()).filter((e) => e.action === "prepare");
-  assert.equal(prepared.length, 2);
+  assert.equal(prepared.length, 4);
+  assert.equal(prepared.at(-1).value.target.projectPath, "/sample/B-next");
   assert.notEqual(
     prepared[0].value.targetItemId,
     prepared[1].value.targetItemId,
@@ -350,7 +478,33 @@ try {
   );
   assert.equal(saved.targetDrafts.length, 2);
   assert.equal(saved.caseTargets.itemsKey, "versionItems");
-  await button(studio, "预览执行计划").click();
+  assert.equal(await button(studio, "集合与草稿").count(), 0);
+  await button(studio, "管理个人集合").click();
+  await button(studio, "用于测试").waitFor();
+  assert.equal(await button(studio, "预览整轮").count(), 0);
+  assert.equal(await studio.locator(".studio-inspector").isVisible(), false);
+  await button(studio, "继续配置").click();
+  assert.equal(
+    await actions.getByLabel("执行范围").inputValue(),
+    "all-platforms",
+  );
+  const roundAgc = dialog("整轮 AGC 材料");
+  await button(config, "整轮 AGC 材料").click();
+  await roundAgc
+    .getByLabel(/华为 AGC 服务配置文件/)
+    .fill("/sample/default.json");
+  await roundAgc.getByRole("checkbox", { name: /允许替换/ }).check();
+  await button(roundAgc, "用于整轮").click();
+  await actions.getByLabel("执行范围").selectOption("selected-groups");
+  await button(studio, /^材料与工具/).click();
+  const files = dialog("材料与工具");
+  await files
+    .getByLabel("华为 AGC 服务配置文件", { exact: true })
+    .fill("/sample/version-B.json");
+  await files.getByLabel("允许替换未通过校验的 AGC 配置").check();
+  await button(files, "用于本轮").click();
+  const editActionBounds = await button(actions, "预览整轮").boundingBox();
+  await button(actions, "预览整轮").click();
   const preview = studio.getByRole("region", { name: "执行器确认的计划" });
   await preview
     .getByRole("heading", { name: "1. Creator 2.4.12", exact: true })
@@ -358,12 +512,26 @@ try {
   await preview
     .getByRole("heading", { name: "2. Creator 3.8.7", exact: true })
     .waitFor();
+  await preview.getByText("/sample/B-next", { exact: true }).waitFor();
   const roundSummary = studio.getByRole("region", {
     name: "整轮清单",
     exact: true,
   });
   await roundSummary.getByText("2 个版本 · 2 组", { exact: true }).waitFor();
   await roundSummary.getByText("预计构建 2 次", { exact: true }).waitFor();
+  await openVersion(/1.*Creator 2.4.12/);
+  assert.equal(await preview.isVisible(), true);
+  assert.equal(
+    (await read()).filter(
+      (entry) =>
+        entry.action === "preview" &&
+        entry.value.target.buildMode !== "automatic",
+    ).length,
+    1,
+  );
+  const startActionBounds = await button(actions, "开始构建").boundingBox();
+  assert.ok(Math.abs(editActionBounds.x - startActionBounds.x) <= 1);
+  assert.ok(Math.abs(editActionBounds.y - startActionBounds.y) <= 1);
   assert.equal(
     await studio
       .locator(".studio-inspector")
@@ -372,8 +540,16 @@ try {
     0,
   );
   const request = (await read()).find(
-    (entry) => entry.action === "preview",
+    (entry) =>
+      entry.action === "preview" &&
+      entry.value.target.buildMode !== "automatic",
   ).value;
+  assert.equal(request.target.agcServiceConfigPath, undefined);
+  assert.equal(
+    request.target.versionItems[1].agcServiceConfigPath,
+    "/sample/version-B.json",
+  );
+  assert.equal(request.target.versionItems[1].replaceAgcServiceConfig, true);
   assert.deepEqual(
     request.targetDefinitions.map((d) => d.definitions[0].revision),
     ["revision-A", "revision-B"],
@@ -386,10 +562,15 @@ try {
     path: join(temp, "creator-version-preview.png"),
     scale: "css",
   });
-  await button(studio.locator(".studio-foot"), "开始执行").click();
+  await writeFile(buildGate, "hold");
+  await button(studio.locator(".studio-foot"), "开始构建").click();
   const task = page.locator('[data-page="automation-run"]');
   const versions = task.getByRole("region", { name: "本轮版本结果" });
+  const progress = task.locator(".build-progress-panel");
+  await progress.getByText("正在构建 A 组合", { exact: true }).waitFor();
   await button(versions, /2.*Creator 3.8.7/).click();
+  await progress.getByText("等待派发此版本", { exact: true }).waitFor();
+  await unlink(buildGate);
   await task.getByRole("heading", { name: /B 组合/, level: 3 }).waitFor();
   await task
     .getByText("Creator 构建任务 #42 · 成功", { exact: true })
@@ -405,13 +586,34 @@ try {
   });
   await button(task, "查看此组产物").click();
   await dialog("版本产物").getByText("证据 · 2.4.12").waitFor();
+  await page.keyboard.press("Escape");
+  await button(task.locator(".studio-task-navigation"), "← 返回").click();
+  await actions.getByLabel("执行范围").selectOption("all-platforms");
+  await button(config, "整轮 AGC 材料").click();
+  assert.equal(
+    await roundAgc.getByRole("checkbox", { name: /允许替换/ }).isChecked(),
+    false,
+  );
+  await button(roundAgc, "取消").click();
+  await openVersion(/2.*Creator 3.8.7/);
+  await button(config, "此版本 AGC 材料").click();
+  const versionAgc = dialog("此版本 AGC 材料");
+  assert.equal(
+    await versionAgc.getByLabel(/华为 AGC 服务配置文件/).inputValue(),
+    "/sample/version-B.json",
+  );
+  assert.equal(
+    await versionAgc.getByRole("checkbox", { name: /允许替换/ }).isChecked(),
+    false,
+  );
+  await button(versionAgc, "取消").click();
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({
       passed: true,
       temp,
       checks:
-        "Dashboard multi-select, two zero-build preparations, edit A while B loads, independent close and ready states, persisted scopes, independent folds and search, full-round plan totals, and evidence for same native task ID after reversed result order",
+        "Dashboard creation, all-platform preview after reading just A, case preparation across chain navigation, stale result after editing B, selected-group preview, per-version build progress, and evidence after reversed result order",
     }),
   );
 } catch (error) {

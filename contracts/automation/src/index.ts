@@ -208,6 +208,7 @@ export const pluginSchema = z.object({
         selectionMode: z.enum(["cases", "target"]),
         supportsPrepareCases: z.boolean().optional(),
         supportsExecutionGroups: z.boolean().optional(),
+        supportsAutomaticBuild: z.boolean().optional(),
         targetQueue: queueDescriptorSchema.optional(),
         caseTargets: queueDescriptorSchema.optional(),
         setupActions: z
@@ -261,6 +262,14 @@ export const requestSchema = z
     targetDefinitions: z.array(targetDefinitionsSchema).optional(),
   })
   .superRefine((request, ctx) => {
+    if (
+      request.target.buildMode === "automatic" &&
+      (request.collection.cases.length ||
+        request.collection.groups !== undefined ||
+        request.definitions !== undefined ||
+        request.targetDefinitions !== undefined)
+    )
+      ctx.addIssue({ code: "custom", message: "自动构建仅接受目标队列与规则" });
     const groups = request.collection.groups;
     if (!request.targetDefinitions) {
       if (groups?.some((g) => g.targetItemId !== undefined))
@@ -306,6 +315,53 @@ const expectedItemSchema = z.object({
   title: text.optional(),
 });
 export type ExpectedItem = z.infer<typeof expectedItemSchema>;
+export const automaticPlanSchema = z.object({
+  platformScope: z.literal("all"),
+  groupingRevision: text.min(1),
+  targets: z
+    .array(
+      z.object({
+        targetItemId: id,
+        project: z.discriminatedUnion("source", [
+          z.object({
+            source: z.literal("template"),
+            template: text.min(1),
+            expectedProjectPath: text.min(1),
+          }),
+          z.object({ source: z.literal("existing"), projectPath: text.min(1) }),
+        ]),
+      }),
+    )
+    .min(1),
+});
+export type AutomaticPlan = z.infer<typeof automaticPlanSchema>;
+export const discoverySchema = z.object({
+  targetItemId: id,
+  status: z.enum(["pending", "complete", "interrupted"]),
+  reason: text.optional(),
+  platforms: z.array(
+    z.object({
+      platformId: id,
+      title: text.min(1),
+      groups: z.array(
+        z.object({
+          groupId: id,
+          title: text.min(1),
+          expectedItems: z.array(z.object({ id, instanceId: id, caseId: id })),
+        }),
+      ),
+      status: z
+        .enum(["blocked", "skipped", "not-applicable", "unknown"])
+        .optional(),
+      reason: text.optional(),
+    }),
+  ),
+});
+export type TargetDiscovery = z.infer<typeof discoverySchema>;
+export const discoveryCheckpointSchema = discoverySchema.extend({
+  taskId: id,
+  requestId: id,
+});
 export const previewSchema = z.object({
   id,
   requestId: id,
@@ -314,6 +370,7 @@ export const previewSchema = z.object({
   title: text,
   canStart: z.boolean(),
   reason: text,
+  automaticPlan: automaticPlanSchema.optional(),
   selectedCount: z.number().int().nonnegative(),
   resolvedCount: z.number().int().nonnegative().nullable(),
   plannedSubmissions: submissionCount,
@@ -407,11 +464,13 @@ export const taskSchema = z.object({
   actualTarget: values.optional(),
   targetQueue: queueDescriptorSchema.optional(),
   caseTargets: queueDescriptorSchema.optional(),
+  discoveries: z.array(discoverySchema).optional(),
   groups: z
     .array(
       z.object({
         targetItemId: id.optional(),
         groupId: id,
+        platformId: id.optional(),
         title: text.min(1),
         status: statusSchema,
         reason: text.optional(),
@@ -425,6 +484,7 @@ export const taskSchema = z.object({
     z.object({
       id,
       caseId: text,
+      platformId: id.optional(),
       instanceId: id.optional(),
       targetItemId: id.optional(),
       groupId: id.optional(),
@@ -478,6 +538,16 @@ export const recordSchema = z
         code: "custom",
         message: "归档的执行器、链路或请求身份不一致",
       });
+    if (request.target.buildMode === "automatic") {
+      // Live declarations and result rows are reconciled by the host. Preserve a
+      // damaged report so QA can still inspect its diagnostics and evidence.
+      if (record.cases.length)
+        context.addIssue({
+          code: "custom",
+          message: "自动归档不能混入手工用例快照",
+        });
+      return;
+    }
     if (request.targetDefinitions !== undefined) {
       if (!task.caseTargets || record.cases.length || !preview.expectedItems) {
         context.addIssue({

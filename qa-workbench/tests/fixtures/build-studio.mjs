@@ -369,7 +369,7 @@ export async function createPlugin(context) {
           pid: 4121,
         };
       }
-      if (stopping === taskId)
+      if (stopping === taskId && detail.task.lifecycle !== "finished")
         return {
           ...detail,
           task: {

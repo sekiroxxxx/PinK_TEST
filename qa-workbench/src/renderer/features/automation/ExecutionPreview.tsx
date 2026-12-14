@@ -26,6 +26,7 @@ export function ExecutionPreview({
   adjust,
   previewReady,
   start,
+  startLabel = "开始执行",
   origins,
   actionHost,
   versioned,
@@ -38,6 +39,7 @@ export function ExecutionPreview({
   adjust: (group?: string, member?: string, targetItemId?: string) => void;
   previewReady: (subset: Collection) => void;
   start: () => void;
+  startLabel?: string;
   origins?: BuildOrigins;
   actionHost?: HTMLElement | null;
   versioned?: VersionPreview;
@@ -203,7 +205,7 @@ export function ExecutionPreview({
         </button>
       )}
       <button className="primary" disabled={!plan.canStart} onClick={start}>
-        开始执行
+        {startLabel}
       </button>
     </footer>
   );
@@ -258,6 +260,7 @@ export function ExecutionPreview({
                 key={row.id}
                 className="review-group build-version-review"
                 aria-label={versionLabel(row, index)}
+                data-preview-target={row.id}
               >
                 <h4>{versionLabel(row, index)}</h4>
                 <BuildVersionFacts planned={row.target} />

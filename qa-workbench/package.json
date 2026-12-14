@@ -14,9 +14,10 @@
     "format:check": "prettier --check src scripts tests *.json *.ts *.html *.md",
     "dev:web": "vite",
     "dev:web:live": "node scripts/build.mjs --host-only && node scripts/dev-web-live.mjs",
-    "package:trial": "npm run build && node scripts/package-trial.mjs",
-    "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/manual/*.test.js",
+    "package:trial": "node scripts/package-trial.mjs",
+    "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js",
     "test:smoke": "node tests/smoke.mjs",
+    "test:packaged": "node tests/packaged-smoke.mjs",
     "test:regressions": "node tests/regressions.mjs",
     "test:prepared": "node tests/prepared-cases.mjs",
     "test:queue": "node tests/target-queue.mjs",
@@ -30,6 +31,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@electron/packager": "20.1.1",
     "@types/node": "24.19.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

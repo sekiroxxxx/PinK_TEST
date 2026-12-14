@@ -107,6 +107,7 @@ try {
   // A saved Dashboard path can open explicitly, or reopen the existing queue draft.
   await button(firstEditor, "开启 Dashboard").waitFor();
   await button(studio, "查看启动现场").click();
+  await button(studio, "编排接入队列").click();
   const inlineQueue = studio.locator('[data-page="scene-queue"]');
   await button(inlineQueue, "添加待补项").click();
   assert.equal(await label(dlg("版本项"), "工程目录").inputValue(), "");
@@ -149,7 +150,7 @@ try {
           const db = request.result;
           const tx = db.transaction("drafts", "readwrite");
           const drafts = tx.objectStore("drafts");
-          const roundKey = "build-round:creator-build:build";
+          const roundKey = "build-round:creator-build:build:v2";
           const previous = drafts.get(roundKey);
           previous.onsuccess = () => {
             const row = previous.result;
@@ -200,6 +201,7 @@ try {
   assert.equal((await log()).length, 1);
   await button(firstEditor, "重试开启 Dashboard").click();
   await panel.getByText(/上次读取/).waitFor();
+  await button(studio, "编排接入队列").click();
   await dashboardSelection
     .getByRole("checkbox", { name: /Creator 3.8.7/ })
     .waitFor();
@@ -489,7 +491,13 @@ try {
     .waitFor();
   await button(monitor, "停止后续执行").click();
   await button(monitor, "等待收尾…").waitFor();
-  assert.ok((await log()).some((x) => x.action === "stop"));
+  const stoppedBuild = (await log()).find((x) => x.action === "stop");
+  assert.ok(stoppedBuild?.data);
+  await writeFile(
+    join(temp, "data/plugins/creator-build", stoppedBuild.data + ".finish"),
+    "",
+  );
+  await button(page, "导出本轮记录").waitFor();
   await button(page, "← 返回").click();
   await chooseChain(page, "pink-build:build");
   await material();
@@ -509,17 +517,15 @@ try {
     0,
   );
   await page.keyboard.press("Escape");
-  await button(studio, "集合与草稿").click();
-  await button(studio, "查看全部链路").click();
-  await page.getByRole("button", { name: /旧队列.*继续准备队列/ }).click();
-  const queue = page.locator('[data-page="creator-queue-studio"]');
-  const legacyRow = queue.locator(".studio-queue-item").first();
+  await chooseChain(page, "creator-build:build");
+  assert.equal(await button(studio, "集合与草稿").count(), 0);
+  await button(studio, "查看启动现场").click();
+  await button(studio, "编排接入队列").click();
+  const legacyRow = inlineQueue.locator(".studio-queue-item").first();
   await button(legacyRow, "编辑").click();
   await label(dlg("版本项"), "工程目录").fill("/changed-project");
   await button(dlg("版本项"), "用于此版本项").click();
   await legacyRow.getByText("/changed-project").waitFor();
-  await chooseChain(page, "creator-build:build");
-  await button(studio, "查看启动现场").click();
   await inlineQueue.getByText("/changed-project").waitFor();
   const buildRequestsBeforeQueue = (await log()).filter(
     (x) =>
@@ -658,15 +664,14 @@ try {
   await button(studio, "目录").click();
   await page.setViewportSize({ width: 1320, height: 900 });
 
-  await button(studio, "集合与草稿").click();
-  await button(studio, "查看全部链路").click();
-  await page.locator('[data-round="creator-build:build"]').click();
+  await button(page, "自己测试").click();
+  await button(page, "自动化测试").click();
   assert.equal(await units.count(), 2);
   await button(studio, "另存为集合").click();
   await label(save, "名称").fill("双组保存边界");
   await button(save, "确认").click();
   await save.waitFor({ state: "hidden" });
-  await button(studio, "集合与草稿").click();
+  await button(studio, "管理个人集合").click();
   const personal = studio
     .locator(".automation-collection")
     .filter({ hasText: "双组保存边界" });

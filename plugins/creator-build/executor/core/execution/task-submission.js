@@ -35,8 +35,10 @@ async function waitForSubmittedTask({ read, before, idOf, timeoutMessage, page, 
     }
 }
 
-async function followSubmittedTask({ id, read, onReceipt, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+async function followSubmittedTask({ id, read, onReceipt, now = Date.now, confirmationMs = 15000,
+    pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
     let retriedQueueRead = false;
+    let confirmationDeadline;
     for (;;) {
         let snapshot;
         try { snapshot = await read(id); }
@@ -50,6 +52,12 @@ async function followSubmittedTask({ id, read, onReceipt, pause = ms => new Prom
         if (task?.id !== id) throw Object.assign(new Error('BUILD_TASK_SCOPE_MISMATCH'), { code: 'BUILD_TASK_SCOPE_MISMATCH' });
         onReceipt(task, linkedTasks);
         if (settled) return task;
+        if (snapshot.reconciling) {
+            confirmationDeadline ??= now() + confirmationMs;
+            if (now() >= confirmationDeadline) {
+                throw Object.assign(new Error('BUILD_TASK_TERMINAL_UNCONFIRMED'), { code: 'BUILD_TASK_TERMINAL_UNCONFIRMED' });
+            }
+        } else confirmationDeadline = undefined;
         await pause(1000);
     }
 }

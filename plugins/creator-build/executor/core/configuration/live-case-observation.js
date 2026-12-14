@@ -8,13 +8,14 @@ const { readOpenPaasGames } = require('./openpaas-game');
 const { readAndroidApiLevels } = require('./android-api-level');
 const { defaultTarget } = require('../planning/case-generation');
 
-async function readCaseFields(frame, form, schema, identity, platform, targets, assertCurrent, { sdkPending = false } = {}) {
+async function readCaseFields(frame, form, schema, identity, platform, targets, assertCurrent, { sdkPending = false, only } = {}) {
     const template = fieldDefinitions(identity, schema);
     const purposes = targetPurposes(targets, template);
     if (supportsBundleLink(identity, template) && lockedRemoteValue(targets?.compression) !== undefined
         && !purposes.includes('remote')) purposes.push('remote');
     const schemaFields = [], controls = [];
     for (const purpose of purposes) {
+        if (only && !only.has(purpose)) continue;
         const expected = Object.prototype.hasOwnProperty.call(template, purpose) && template[purpose];
         if (!expected) continue;
         if (expected.control === 'game' && platform.platformId !== 'openpaas') continue;
@@ -22,6 +23,7 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
         const options = property.editPresentationOptions;
         const declaration = { binding, type: expected.type, values: property.enum, hidden: property.hidden && expected.control !== 'game',
             readonly: property.builderReadonly || options?.readonly || options?.disabled, verifyRules: property.external?.verifyRules,
+            builderRequired: property.builderRequired,
             minLength: property.minLength, maxLength: property.maxLength, pattern: property.pattern,
             minimum: property.minimum, maximum: property.maximum, exclusiveMinimum: property.exclusiveMinimum,
             exclusiveMaximum: property.exclusiveMaximum, multipleOf: property.multipleOf, integer: property.type === 'integer' };
@@ -38,6 +40,10 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
             }
             if (visible.length !== 1 || row.visible !== true || !row.id) continue;
             if (row.editable !== true && expected.control !== 'game') continue;
+            if (row.editable !== true && only) {
+                row.reason = 'FIELD_CHOICES_UNCONFIRMED';
+                continue;
+            }
             if (assertCurrent) await assertCurrent();
             const control = frame.locator('[id=' + JSON.stringify(row.id) + ']').filter({ visible: true });
             if (await control.count() !== 1) continue;
@@ -104,8 +110,10 @@ async function readCaseFields(frame, form, schema, identity, platform, targets, 
         safety: { draft: 'safe', tasks: 'idle' }, schemaFields, controls, template };
 }
 
-function selectableFields(observation) {
+function selectableFields(observation, fromModel = new Map()) {
     const candidates = Object.entries(observation.template).flatMap(([purpose, definition]) => {
+        const model = fromModel.get(purpose);
+        if (model) return model.field ? [model.field] : [];
         const field = fieldResult(observation, definition, purpose, { explicit: false, requiredChoices: [] });
         if (field.status !== 'verified') return [];
         const control = observation.controls.find(control => control.id === field.binding.controlId);
@@ -126,7 +134,7 @@ function selectableFields(observation) {
         ? { ...field, label: field.label + '（' + field.key.split('.').pop() + '）' } : field);
 }
 
-function fieldDiagnostics(observation, schema, form, editableFields) {
+function fieldDiagnostics(observation, schema, form, editableFields, fromModel = new Map()) {
     const offered = new Set(editableFields.map(field => field.id));
     const declared = declaredFields(observation.identity, schema);
     const result = declared.filter(field => !offered.has(field.purpose)).map(field => {
@@ -136,8 +144,9 @@ function fieldDiagnostics(observation, schema, form, editableFields) {
             && fieldResult(observation, observation.template[field.purpose], field.purpose, { explicit: false, requiredChoices: [] });
         return { id: field.purpose, key: field.key, scope: field.binding.schemaOwner,
             title: group?.label || field.property.title || field.property.label || field.key,
-            ...(group && field.property.builderRequired && { required: true }),
-            reason: field.unavailable || field.property.inventoryReason || observed?.reason || readiness?.reason || 'FIELD_CHOICES_UNAVAILABLE' };
+            ...((group || fromModel.has(field.purpose)) && field.property.builderRequired && { required: true }),
+            reason: field.unavailable || field.property.inventoryReason || fromModel.get(field.purpose)?.reason
+                || observed?.reason || readiness?.reason || 'FIELD_CHOICES_UNAVAILABLE' };
     });
     for (const field of form.fields) {
         if (field.visible && !field.key && (field.label || field.id))

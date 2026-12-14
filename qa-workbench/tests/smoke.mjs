@@ -1,6 +1,5 @@
 import { chooseChain, resumeCollection } from "./automation-navigation.mjs";
 import { _electron } from "playwright-core";
-import electron from "electron";
 import {
   mkdtemp,
   mkdir,
@@ -11,9 +10,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 
 const workbench = resolve(import.meta.dirname, "..");
+const packaged = process.env.QA_SMOKE_EXECUTABLE;
 const root = await mkdtemp(join(tmpdir(), "qa-workbench-smoke-"));
 const plugins = join(root, "plugins");
 const evidence = join(root, "evidence.txt");
@@ -28,26 +29,70 @@ await copyFile(
 );
 await writeFile(evidence, "isolated smoke evidence");
 const errors = [];
-async function launch() {
-  const packaged = process.env.QA_SMOKE_EXECUTABLE;
+async function launch(withDevelopmentFlags = false) {
+  const env = { ...process.env, QA_DATA_DIR: join(root, "data") };
+  for (const key of [
+    "ELECTRON_FORCE_IS_PACKAGED",
+    "QA_DEV_URL",
+    "QA_WEB_DEV_SERVICE",
+    "QA_WEB_BRIDGE_INFO",
+  ])
+    delete env[key];
+  if (packaged) {
+    delete env.QA_PLUGINS_DIR;
+    delete env.QA_AUTOMATION_NODE;
+    if (withDevelopmentFlags) {
+      env.QA_DEV_URL = "http://127.0.0.1:5187";
+      env.QA_WEB_DEV_SERVICE = "1";
+    }
+  } else {
+    env.QA_PLUGINS_DIR = plugins;
+    env.QA_AUTOMATION_NODE = process.execPath;
+  }
   const app = await _electron.launch({
-    executablePath: packaged || electron,
+    executablePath: packaged || (await import("electron")).default,
     args: packaged ? [] : [workbench],
-    env: {
-      ...process.env,
-      QA_DATA_DIR: join(root, "data"),
-      QA_PLUGINS_DIR: plugins,
-      QA_AUTOMATION_NODE: process.execPath,
-    },
+    cwd: packaged ? root : undefined,
+    env,
   });
-  const page = await app.firstWindow();
-  page.on("pageerror", (e) => errors.push(String(e)));
-  await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
-  return { app, page };
+  try {
+    const page = await app.firstWindow();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.getByRole("navigation", { name: "工作台导航" }).waitFor();
+    if (packaged) {
+      const runtime = await app.evaluate(({ app }) => ({
+        packaged: app.isPackaged,
+        appPath: app.getAppPath(),
+        resources: process.resourcesPath,
+      }));
+      assert.equal(runtime.packaged, true);
+      assert.equal(
+        fileURLToPath(page.url()),
+        join(runtime.appPath, "dist", "index.html"),
+      );
+      if (!withDevelopmentFlags) {
+        const settings = await page.evaluate(() => window.qa.getSettings());
+        assert.equal(
+          settings.pluginsDirectory,
+          join(runtime.resources, "plugins"),
+        );
+        assert.equal(settings.nodePath, "");
+      }
+    }
+    return { app, page };
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
 }
 let app, page;
 try {
   ({ app, page } = await launch());
+  if (packaged) {
+    const catalog = await page.evaluate(() => window.qa.plugins());
+    assert.deepEqual(catalog.plugins, []);
+    assert.deepEqual(catalog.errors, []);
+  }
   await page.evaluate(async () => {
     const { state } = await window.qa.bootstrap();
     state.projects = [{ id: "project", name: "隔离测试工程", description: "" }];
@@ -211,6 +256,22 @@ try {
     await readFile(restored.runs[0].issues[0].attachments[0].path, "utf8"),
     "isolated smoke evidence",
   );
+  if (packaged) {
+    await page.locator("summary[aria-label='更多功能']").click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.getByRole("dialog");
+    await settings.getByLabel("插件目录", { exact: true }).fill(plugins);
+    await settings
+      .getByRole("button", { name: "保存设置", exact: true })
+      .click();
+    await settings.waitFor({ state: "hidden" });
+    const catalog = await page.evaluate(() => window.qa.plugins());
+    assert.deepEqual(
+      catalog.plugins.map(({ id }) => id),
+      ["fixture"],
+    );
+    assert.deepEqual(catalog.errors, []);
+  }
   await page.getByRole("button", { name: /自动化测试/ }).click();
   await chooseChain(page, "fixture:runtime");
   await page.getByRole("button", { name: "预览执行计划", exact: true }).click();
@@ -256,12 +317,22 @@ try {
   await page.screenshot({ path: join(root, "automation.png") });
   await app.close();
   app = undefined;
-  await rm(plugins, { recursive: true });
-  await writeFile(
-    join(root, "data/settings-v2.json"),
-    "invalid optional backend settings",
-  );
-  ({ app, page } = await launch());
+  await rm(join(plugins, "fixture"), { recursive: true });
+  if (!packaged) {
+    await writeFile(
+      join(root, "data/settings-v2.json"),
+      "invalid optional backend settings",
+    );
+  }
+  ({ app, page } = await launch(Boolean(packaged)));
+  if (packaged) {
+    const saved = await page.evaluate(() => window.qa.bootstrap());
+    const catalog = await page.evaluate(() => window.qa.plugins());
+    assert.equal(saved.state.runs[0].id, state.runs[0].id);
+    assert.equal(saved.state.runs[0].issues[0].attachments.length, 1);
+    assert.deepEqual(catalog.plugins, []);
+    assert.deepEqual(catalog.errors, []);
+  }
   await page.addInitScript(() => {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (...args) {
@@ -298,6 +369,9 @@ try {
       passed: true,
       evidenceRoot: root,
       checks: [
+        ...(packaged
+          ? ["发布版加载包内页面", "设置加载外部插件", "重启后保留个人记录"]
+          : []),
         "两个入口",
         "人工快照与途中补项",
         "问题与真实附件复制",

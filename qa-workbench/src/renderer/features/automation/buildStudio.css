@@ -619,7 +619,7 @@
 .studio-hit {
   display: block;
 }
-.studio-foot > .primary {
+.studio-inspector .studio-foot > .primary {
   order: -1;
 }
 .studio-source button {

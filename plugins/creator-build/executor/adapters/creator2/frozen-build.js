@@ -8,6 +8,17 @@ const { isTerminalState } = require('../../core/evidence/history-checks');
 const { readFieldValue } = require('../../core/configuration/case-fields');
 const { matchesBuildPlatform, runtimePlatformId, taskFailureDetail, taskProgress } = require('../../core/execution/build-receipts');
 
+const nativeEntry = { file: 'main.js', title: '原生工程启动脚本', required: false };
+const subcontextEntry = { file: 'index.js', title: '开放数据域入口脚本', required: false };
+const artifactEntries = new Map([
+    ['huawei-agc', { file: 'frameworks/runtime-src/proj.android-studio/settings.gradle', title: 'AGC Gradle 工程配置' }],
+    ['android', nativeEntry],
+    ['ios', nativeEntry],
+    ['mac', nativeEntry],
+    ['wechatgame-subcontext', subcontextEntry],
+    ['bytedance-subcontext', subcontextEntry],
+]);
+
 function nativePhase(task) {
     const compile = task.status === 'success' && (task.compile || task.buildStageGroup?.build?.includes('make'));
     return compile ? { stage: 'compile', state: task.compile?.status || 'waiting' } : { stage: 'build', state: task.status };
@@ -93,6 +104,7 @@ function createBuildSession(projectPath, builder) {
             if (!linked && outputPath) assertTaskOutput(projectPath, outputPath, prepared.outputPath);
             const parameters = Object.fromEntries(Object.keys(prepared.expected).map(key => [key, readFieldValue(native.config, key)]));
             const state = terminal ? native.state === 'success' ? 'success' : 'failed' : 'running';
+            const artifactEntry = state === 'success' && artifactEntries.get(prepared.platformId);
             const error = native.stage === 'compile' ? native.compile?.error : native.error;
             const failure = state === 'failed' ? taskFailureDetail(projectPath, {
                 message: (typeof error === 'string' ? error : error?.message) || api.message, log: api.logPath || native.logPath,
@@ -102,6 +114,7 @@ function createBuildSession(projectPath, builder) {
                 nativeState: native.state, apiState: api?.state, state, stage: native.stage,
                 progress: taskProgress(api?.progress), ...failure, parameters,
                 parametersMatch: linked ? undefined : isDeepStrictEqual(parameters, prepared.expected), outputPath,
+                ...(artifactEntry && { artifactEntry: { ...artifactEntry } }),
                 reference: 'creator2.persisted-task.config' };
         },
     };

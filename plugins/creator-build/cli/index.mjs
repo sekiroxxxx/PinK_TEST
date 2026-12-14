@@ -3,7 +3,9 @@ import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
+import { randomUUID } from 'node:crypto';
+import { CreatorSessions } from '../executor/session.mjs';
+import dispatch from '../executor/core/execution/dispatch-order.js';
 import { createCaseExecution, prepareCases } from '../executor/index.mjs';
 
 const usage = [
@@ -39,11 +41,11 @@ async function waitForExecution(file, signal, preparedCases, expectedTarget) {
     }
 }
 
-const safePreparation = report => report.status !== 'failed' && report.tasks?.idle === true && report.tasks.unchanged
+const safePreparation = report => !report.preserveWindow && !dispatch.preparationHold(report) && report.status !== 'failed'
+    && report.tasks?.idle === true && report.tasks.unchanged
     && ['passed', 'not-needed'].includes(report.restoration?.status);
-const safeExecution = report => report.tasks?.idle === true && !report.tasks.error && report.buildSubmitted !== null
-    && !!report.execution && report.execution.reason !== 'RUN_TASK_STATE_UNVERIFIED'
-    && !report.execution.cases.some(row => row.outcome === 'unknown');
+const safeExecution = report => report.tasks?.idle === true && !!report.execution && !dispatch.executionHold(report)
+    && !report.execution.cases.some(row => row.preserveWindow);
 const readCases = async file => JSON.parse(await readFile(file, 'utf8'));
 
 async function assertNewCaseFile(file) {
@@ -72,30 +74,29 @@ async function main() {
     if (command === 'run') await assertNewCaseFile(values.cases);
     const target = {
         creatorPath: resolve(values.creator), projectPath: await realpath(resolve(values.project)),
-        version: values.version, timeoutMs: 120000,
+        version: values.version, launchMode: values.dashboard ? 'dashboard' : 'direct',
+        ...(values.dashboard && { dashboardPath: resolve(values.dashboard) }),
     };
     const standalone = command === 'execute' && createCaseExecution(await readCases(values.cases), { expectedTarget: target });
     const abort = new AbortController();
     const stop = () => abort.abort();
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    let dashboard, session, report, preparation;
+    const sessions = new CreatorSessions();
+    let session, report, preparation;
     let cleanup = 'disconnect';
     const runOptions = {
         signal: abort.signal,
         onProgress: status => console.error(JSON.stringify(status)),
     };
     try {
-        if (values.dashboard) {
-            dashboard = await startDashboard({ dashboardPath: resolve(values.dashboard), timeoutMs: 120000 });
-            session = await dashboard.openCreator(target);
-        } else session = await startCreator(target);
+        session = await sessions.acquire(target, randomUUID());
         if (abort.signal.aborted) throw new Error('RUN_STOP_REQUESTED');
         if (command === 'execute') {
             report = await standalone(session, runOptions);
             if (safeExecution(report)) cleanup = 'handoff';
         } else {
-            report = await prepareCases(session, { platformIds: values.platform });
+            report = await prepareCases(session, { platformIds: values.platform, signal: abort.signal });
             if (safePreparation(report)) cleanup = 'close';
             if (command === 'run' && cleanup === 'close' && report.cases.length) {
                 const preparedCases = report.cases;
@@ -119,23 +120,27 @@ async function main() {
         }
     } catch (error) {
         session ||= error.session;
-        report = { status: 'failed', error: error.message, stage: error.stage, outcome: error.outcome };
+        if (command === 'prepare' && error.stage === 'builder-startup' && error.outcome === 'blocked') cleanup = 'close';
+        report = { status: error.outcome === 'stopped' ? 'stopped' : 'failed',
+            error: error.message, stage: error.stage, outcome: error.outcome };
     }
     if (preparation) report.preparation = preparation;
     if (session) {
         try {
-            report.session = await session[cleanup]();
+            if (cleanup === 'close') report.session = await sessions.closeCurrent();
+            else if (cleanup === 'handoff') report.session = await sessions.handoff() ?? session.status();
+            else report.session = await sessions.release();
         } catch (error) {
             report.session = session.status();
             report.sessionError = error.message;
             report.status = 'failed';
         }
     }
-    if (dashboard) {
+    if (sessions.dashboard) {
         try {
-            if (report.session?.state === 'closed' || (!session && report.outcome === 'blocked'))
-                report.dashboard = await dashboard.close();
-            else await dashboard.disconnect();
+            const close = report.session?.state === 'closed' || (!session && report.outcome === 'blocked');
+            const dashboard = await sessions.finishDashboard(!close);
+            if (close) report.dashboard = dashboard;
         }
         catch (error) {
             report.dashboardError = error.message;

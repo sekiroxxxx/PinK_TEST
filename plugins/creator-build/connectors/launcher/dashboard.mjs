@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LaunchError, cdpArgs, remaining, waitFor, withDeadline } from './common.mjs';
+import { assertProjectCreationAllowed } from './project.mjs';
+import { readProject } from './project.mjs';
 
 // Executed in the verified Dashboard renderer. Keep all arguments explicit.
 export async function dashboardRequest({
@@ -58,31 +60,52 @@ export async function dashboardRequest({
       throw new Error('指定 Creator 安装未登记或未就绪');
     return editor;
   };
+  const family = version?.startsWith('2.') ? '2d' : '3d';
+  async function localTemplate() {
+    const templateRoot = real(path.join(resourcesPath, 'templates'));
+    const relative = templateRoot && path.relative(appPath, templateRoot);
+    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+      return null;
+    const template = path.join(templateRoot, family === '2d' ? 'hello-world' : 'hello-3d-world');
+    const manifest = family === '2d' ? 'project.json' : 'package.json';
+    const candidates = await send('lib-template:queryEditorTemplate', version);
+    if (!Array.isArray(candidates)) throw new Error('Dashboard 未返回有效的模板列表');
+    return candidates.some(item => real(item?.path) === template) &&
+      fs.statSync(path.join(template, 'assets'), { throwIfNoEntry: false })?.isDirectory() &&
+      fs.statSync(path.join(template, manifest), { throwIfNoEntry: false })?.isFile() ? template : null;
+  }
+  async function findProject(expectedPath) {
+    const list = await send('lib-project:queryAll');
+    function search(data, depth = 0) {
+      if (!data || typeof data !== 'object' || depth > 5) return null;
+      if (typeof data.path === 'string' &&
+          (real(data.path) === expectedPath || typeof data.name === 'string' &&
+            real(path.join(data.path, data.name)) === expectedPath)) return data;
+      for (const item of Object.values(data)) {
+        const found = search(item, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    return search(list);
+  }
+  if (action === 'hello-world-template') {
+    await requireReadyEditor();
+    const template = await localTemplate();
+    return { available: Boolean(template) };
+  }
   if (action === 'create') {
-    let template, family, base;
+    let template, base;
     try {
       await requireReadyEditor();
-      family = version.startsWith('2.') ? '2d' : '3d';
-      const templateName = family === '2d' ? 'hello-world' : 'hello-3d-world';
-      const manifest = family === '2d' ? 'project.json' : 'package.json';
       base = real(directory);
-      if (!base || !/^[a-zA-Z0-9_-]+$/.test(name) || fs.lstatSync(path.join(base, name), { throwIfNoEntry: false }))
-        throw new Error('测试工程必须使用独立的新目录');
+      if (!base || !/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error('测试工程需要有效父目录和工程名');
+      if (fs.lstatSync(path.join(base, name), { throwIfNoEntry: false }))
+        return { created: false, reasonCode: 'destination_exists', reason: '工程目标路径已存在，请选择已有工程或修改工程名' };
 
       if (!onlineTemplate) {
-        const templateRoot = real(path.join(resourcesPath, 'templates'));
-        const relative = templateRoot && path.relative(appPath, templateRoot);
-        if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-          throw new Error('指定安装缺少本地模板目录');
-        const candidates = await send('lib-template:queryEditorTemplate', version);
-        const matches = new Set((Array.isArray(candidates) ? candidates : []).flatMap(item => {
-          const candidate = real(item?.path);
-          return candidate && candidate === path.join(templateRoot, templateName) &&
-            fs.statSync(path.join(candidate, 'assets'), { throwIfNoEntry: false })?.isDirectory() &&
-            fs.statSync(path.join(candidate, manifest), { throwIfNoEntry: false })?.isFile() ? [candidate] : [];
-        }));
-        if (matches.size !== 1) throw new Error('所选 Creator 安装缺少可用的本地 Hello World 模板');
-        [template] = matches;
+        template = await localTemplate();
+        if (!template) throw new Error('所选 Creator 安装缺少可用的本地 Hello World 模板');
       }
 
       // Dashboard's own creation flow checks the Creator license before generating.
@@ -105,8 +128,12 @@ export async function dashboardRequest({
       return { created: false, reason: error.message };
     }
 
-    // Keep native online generation separate from launch so that the launch
-    // path can identify the process and set its CDP flags.
+    const destination = path.join(base, name);
+    function creationRejected(reason) {
+      if (fs.lstatSync(destination, { throwIfNoEntry: false }))
+        throw new Error(reason + '，目标目录已出现，结果待核对');
+      return { created: false, reason };
+    }
     if (onlineTemplate) {
       const product = {
         version: 'unknown', editorVersion: version, image: onlineTemplate.image,
@@ -115,48 +142,33 @@ export async function dashboardRequest({
       };
       const options = { name, path: base, version, source: 'template', immediatelyOpen: false };
       const result = await invoke('lib-project:generateFromProduct', ['complete project', product, 'creator-api', options], 75000);
-      if (result?.flag === 'fail') return { created: false, reason: 'Dashboard 创建 GI 工程失败（' + result.code + '）' };
+      if (result?.flag === 'fail') return creationRejected('Dashboard 创建 GI 工程失败（' + result.code + '）');
       if (result?.flag !== 'success') throw new Error('Dashboard 未回报 GI 工程创建结果');
-      return { created: true, project: path.join(base, name), template: onlineTemplate.id };
+    } else {
+      const created = await invoke('lib-project:generate', [
+        template, base, name, version, { projectType: family, source: 'template' },
+      ], 18000);
+      if (created === false) return creationRejected('Dashboard 未确认创建测试工程');
+      if (created !== true) throw new Error('Dashboard 未回报工程创建结果');
     }
-
-    const created = await invoke('lib-project:generate', [
-      template, base, name, version, { projectType: family, source: 'template' },
-    ], 18000);
-    if (created !== true && created !== false) throw new Error('Dashboard 未回报工程创建结果');
-    return created === true
-      ? { created: true, project: path.join(base, name), template }
-      : { created: false, reason: 'Dashboard 未确认创建测试工程' };
+    await requireReadyEditor();
+    if ((await findProject(destination))?.version !== version)
+      throw new Error('Dashboard 未确认新建工程的版本登记');
+    return { created: true, project: destination, template: onlineTemplate?.id ?? template };
   }
   if (action !== 'open') throw new Error('未知 Dashboard 请求');
-  const findProject = async () => {
-    const list = await send('lib-project:queryAll');
-    const search = (data, depth = 0) => {
-      if (!data || typeof data !== 'object' || depth > 5) return null;
-      if (typeof data.path === 'string') {
-        if (real(data.path) === project || typeof data.name === 'string' && real(path.join(data.path, data.name)) === project)
-          return data;
-      }
-      for (const item of Object.values(data)) {
-        const found = search(item, depth + 1);
-        if (found) return found;
-      }
-      return null;
-    };
-    return search(list);
-  };
   // Every outcome here precedes Project.open(), so it cannot mean an
   // unconfirmed Creator launch.
   let editor, profile, original, defaults;
   try {
     editor = await requireReadyEditor();
-    let registered = await findProject();
+    let registered = await findProject(project);
     if (!registered) {
       if (requireRegistered) throw new Error('Dashboard 未登记本轮创建的工程');
       // Dashboard 2.2.2 的静默参数拼写为 slient。既有记录由查询命中，不重复导入。
       const issues = await send('lib-project:add', project, { version, slient: true });
       if (!Array.isArray(issues) || issues.length !== 0) throw new Error('Dashboard 拒绝登记工程');
-      registered = await findProject();
+      registered = await findProject(project);
     }
     if (!registered || registered.version !== version) throw new Error('Dashboard 工程登记的实际版本不匹配');
 
@@ -226,19 +238,27 @@ export function dashboardDriver(host, page, app, pid) {
 
   return {
     request, serial,
-    async create(selected, destination, onlineTemplate, until) {
+    async create(selected, destination, onlineTemplate, until, signal) {
+      assertProjectCreationAllowed(signal);
       remaining(until, 'project-create');
       const result = await dispatch('project-create', async () => {
         const reply = await request({
           action: 'create', appPath: selected.appPath, resourcesPath: selected.resourcesPath, version: selected.version,
           ...destination, dashboardRender, onlineTemplate,
         }, until, 'project-create');
-        if (reply.created && reply.project !== destination.project)
+        if (!reply.created) return reply;
+        if (reply.project !== destination.project)
           throw new LaunchError('project-create', 'Dashboard 返回了不同的工程路径');
-        return reply;
+        const prepared = await readProject(reply.project, selected.version, { justCreated: true });
+        if (prepared.project !== destination.project)
+          throw new LaunchError('project-create', '创建后的工程路径与本轮目标不一致');
+        return { ...reply, prepared };
       });
-      if (!result.created) throw new LaunchError('project-create', result.reason || 'Dashboard 拒绝创建测试工程');
-      return result.template;
+      if (!result.created)
+        throw Object.assign(new LaunchError('project-create', result.reason || 'Dashboard 拒绝创建测试工程'), {
+          reasonCode: result.reasonCode,
+        });
+      return result;
     },
     async launch(selected, { project, projectFlag }, { justCreated, until }) {
       const before = await host.processes();

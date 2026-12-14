@@ -36,12 +36,23 @@ npm run test:regressions
 npm run test:prepared
 npm run test:queue
 npm run test:groups
-npm run package:trial
 ```
 
 smoke 启动隔离数据目录中的真实 Electron 窗口。自动化部分使用明确标注的接口夹具，不操作产品；人工部分实际保存记录与复制附件。可用 `QA_SMOKE_EXECUTABLE` 指定打包后的 Electron 程序执行同一流程。
 
-打包仅包含工作台、公共合同和必要依赖，**不构建或捆绑执行器**。macOS 和 Windows 分别在对应宿主打包，当前平台通过不代表另一平台完成验收。
+## 体验包
+
+在 macOS 或 Windows 的 `qa-workbench` 目录运行下列命令。将验收命令的路径换成打包输出的 ZIP。
+
+```sh
+npm ci
+npm run package:trial
+npm run test:packaged -- path/to/workbench.zip
+```
+
+打包会在独立暂存目录按锁文件重新编译公共契约和工作台，使用锁定版本的 Electron 组装应用。`release/` 中每份 ZIP 有独立构建号，包含工作台、运行依赖、使用说明和 `build-info.json`。清单记录源码基线提交、实际构建输入摘要、平台、架构及签名状态。成品测试从该 ZIP 解压启动，并通过设置接入外部测试插件。
+
+macOS 默认生成带临时签名的本机验收包。使用团队的 Developer ID 和 `notarytool` 钥匙串配置时，设置 `QA_WORKBENCH_MAC_SIGN_IDENTITY` 和 `QA_WORKBENCH_MAC_NOTARY_PROFILE`，再显式执行 `npm run package:trial -- --notarize`。Windows 输出便携包，在 Windows 实机执行同一条成品测试命令。
 
 ## 代码边界
 

@@ -3,8 +3,10 @@
 const { UiError } = require('../execution/case-errors');
 
 // Collect presentation and control state only, never field values or secrets.
-async function readFormPresentation(frame) {
-    const observation = await frame.locator('.builder-form-page,.builder-field,input[id],textarea[id],select[id],button[id][aria-haspopup],button[id][role="combobox"]').evaluateAll(nodes => {
+async function readFormPresentation(frame, controlIds) {
+    const selector = controlIds ? ['.builder-form-page', ...controlIds.map(id => '[id=' + JSON.stringify(id) + ']')].join(',')
+        : '.builder-form-page,.builder-field,input[id],textarea[id],select[id],button[id][aria-haspopup],button[id][role="combobox"]';
+    const observation = await frame.locator(selector).evaluateAll((nodes, targeted) => {
         const closest = (node, selector) => {
             for (; node; node = node.parentElement || node.getRootNode().host) if (node.matches(selector)) return node;
             return null;
@@ -35,7 +37,7 @@ async function readFormPresentation(frame) {
             const record = records.find(record => record.row === closest(control, '.builder-field'));
             if (record?.control && control.id === record.control.id + '-source'
                 && control.matches('button[role="combobox"]')) continue;
-            records.push({ control });
+            records.push({ control, ...(targeted && { row: closest(control, '.builder-field') }) });
         }
         return { fields: records.map(({ row, label, control }) => {
             const labelled = control && (control.labels && control.labels[0] || control.getRootNode().getElementById(control.getAttribute('aria-labelledby')));
@@ -51,8 +53,10 @@ async function readFormPresentation(frame) {
                 valueMissing: control && control.willValidate && control.validity ? control.validity.valueMissing === true : false,
                 readonly };
         }) };
-    });
-    if (observation.error || !observation.fields.length) throw new UiError(observation.error || 'FORM_PRESENTATION_UNAVAILABLE', 'Current form presentation is not observable');
+    }, Boolean(controlIds));
+    if (observation.error || !controlIds && !observation.fields.length) {
+        throw new UiError(observation.error || 'FORM_PRESENTATION_UNAVAILABLE', 'Current form presentation is not observable');
+    }
     return observation.fields;
 }
 
@@ -83,7 +87,15 @@ async function readPlatformCards(frame) {
                 || await tabs.nth(owned).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
             await tabs.nth(index).click(); owned = index;
             if (await tabs.nth(index).getAttribute('aria-selected') !== 'true') throw new Error('PLATFORM_TABS_CHANGED');
-            cards.push(...await read());
+            const pageCards = await read();
+            // The same card can occur on multiple tabs. Duplicates within one
+            // tab remain ambiguous even if the first tab had one match.
+            const previous = new Set(cards.map(card => card.label));
+            const seen = new Set();
+            for (const card of pageCards) {
+                if (!previous.has(card.label) || seen.has(card.label)) cards.push(card);
+                seen.add(card.label);
+            }
         }
     } catch (error) { failure = error; throw error; }
     finally {
@@ -99,7 +111,7 @@ async function readPlatformCards(frame) {
             failure.details = { ...failure.details, navigationCleanup: { message: cleanup.message, code: cleanup.code } };
         }
     }
-    return cards.filter((card, index) => cards.findIndex(other => other.label === card.label) === index);
+    return cards;
 }
 
 async function selectPlatformCard(frame, label) {
@@ -120,13 +132,17 @@ async function selectPlatformCard(frame, label) {
 }
 
 function matchPlatformCards(platforms, category, cards) {
-    if (!Array.isArray(cards) || cards.some(card => typeof card.label !== 'string' || !card.label)
-        || new Set(cards.map(card => card.label)).size !== cards.length) throw new Error('PLATFORM_CARDS_UNAVAILABLE');
-    return cards.map(card => {
+    if (!Array.isArray(cards)) throw new Error('PLATFORM_CARDS_UNAVAILABLE');
+    const counts = new Map();
+    for (const card of cards) {
+        if (typeof card?.label === 'string' && card.label) counts.set(card.label, (counts.get(card.label) || 0) + 1);
+    }
+    return [...counts].flatMap(([label, count]) => {
         const matches = platforms.filter(platform => platform.categoryId === category
-            && [platform.titleZh, platform.title].includes(card.label));
-        if (matches.length > 1) throw new Error('PLATFORM_CARD_AMBIGUOUS: ' + card.label);
-        return { id: matches[0]?.hostId || matches[0]?.id, label: card.label, category };
+            && [platform.titleZh, platform.title].includes(label));
+        if (!matches.length) return [{ label, category }];
+        return matches.map(entry => ({ id: entry.hostId || entry.id, label, category,
+            ...(count > 1 || matches.length > 1 ? { reason: 'ambiguous-card' } : {}) }));
     });
 }
 

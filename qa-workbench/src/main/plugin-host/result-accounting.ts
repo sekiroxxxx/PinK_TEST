@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
+  automaticPlanSchema,
   collectionMembers,
   caseTargetIds,
   queueDescriptorSchema,
@@ -11,10 +12,16 @@ import {
   type TaskRequest,
 } from "@qa/automation-contracts";
 
+import {
+  validateAutomaticPlan,
+  discoveredScope,
+} from "./automatic-accounting.js";
+
 const expectationSchema = z.object({
   id: z.string(),
   title: z.string(),
   targetItemId: z.string().optional(),
+  platformId: z.string().optional(),
   groupId: z.string().optional(),
   instanceId: z.string().optional(),
   caseId: z.string().optional(),
@@ -24,6 +31,7 @@ const scopeSchema = z.object({
   caseTargets: queueDescriptorSchema.optional(),
   target: z.record(z.string(), z.unknown()).optional(),
   requestDigest: z.string().optional(),
+  automaticPlan: automaticPlanSchema.optional(),
   items: z.array(expectationSchema),
   groups: z.array(
     z.object({
@@ -32,6 +40,7 @@ const scopeSchema = z.object({
       memberIds: z.array(z.string()),
       scopeId: z.string().optional(),
       targetItemId: z.string().optional(),
+      platformId: z.string().optional(),
     }),
   ),
 });
@@ -85,6 +94,9 @@ export function validateGroupPlan(
   preview: TaskPreview,
   descriptor?: CaseTargets,
 ) {
+  if (request.target.buildMode === "automatic")
+    return validateAutomaticPlan(request, preview, descriptor);
+  if (preview.automaticPlan) throw new Error("手工构建预览混入自动规则");
   const groups = groupsInPlanOrder(request, descriptor);
   if (!preview.canStart) return;
   const expected = preview.expectedItems;
@@ -170,6 +182,20 @@ export function confirmedScope(
   descriptor?: CaseTargets,
 ): ConfirmedScope | undefined {
   if (!preview.canStart) return;
+  if (
+    request.target.buildMode === "automatic" &&
+    preview.automaticPlan &&
+    descriptor
+  )
+    return {
+      legacy: false,
+      caseTargets: descriptor,
+      target: structuredClone(request.target),
+      requestDigest: requestDigest(request),
+      automaticPlan: structuredClone(preview.automaticPlan),
+      items: [],
+      groups: [],
+    };
   const members = collectionMembers(request.collection);
   const byId = new Map(members.map((m) => [m.instanceId, m]));
   const groups = (groupsInPlanOrder(request, descriptor) ?? []).map((g) => ({
@@ -231,6 +257,7 @@ export function sameConfirmedScope(
     !b ||
     a.legacy !== b.legacy ||
     a.requestDigest !== b.requestDigest ||
+    !isDeepStrictEqual(a.automaticPlan, b.automaticPlan) ||
     !isDeepStrictEqual(a.caseTargets, b.caseTargets) ||
     !isDeepStrictEqual(a.target, b.target) ||
     a.groups.length !== b.groups.length ||
@@ -275,14 +302,16 @@ function accountLiveOwnership(
 ): AutomationTask {
   if (!scope?.caseTargets) return task;
   const expected = new Map(scope.items.map((i) => [i.id, i]));
-  const groups = new Map(scope.groups.map((g) => [g.id, g.targetItemId]));
+  const groups = new Map(scope.groups.map((g) => [g.id, g]));
   const errors: string[] = [];
   const seenItems = new Set<string>(),
     seenGroups = new Set<string>();
   for (const group of task.groups ?? []) {
     if (
       !group.targetItemId ||
-      groups.get(group.groupId) !== group.targetItemId ||
+      groups.get(group.groupId)?.targetItemId !== group.targetItemId ||
+      (scope.automaticPlan &&
+        groups.get(group.groupId)?.platformId !== group.platformId) ||
       seenGroups.has(group.groupId)
     )
       errors.push("进度组合归属不一致或重复：" + group.groupId);
@@ -293,6 +322,7 @@ function accountLiveOwnership(
     if (
       !ref ||
       ref.groupId !== item.groupId ||
+      (scope.automaticPlan && ref.platformId !== item.platformId) ||
       ref.targetItemId !== item.targetItemId ||
       ref.instanceId !== item.instanceId ||
       ref.caseId !== item.caseId ||
@@ -312,8 +342,16 @@ export function accountResults(
   scope?: ConfirmedScope,
   issue?: string,
 ): AutomationTask {
-  if (!hasFinalReport(task)) return accountLiveOwnership(task, scope);
+  const final = hasFinalReport(task);
   const problems = issue ? [issue] : [];
+  if (scope?.automaticPlan)
+    scope = discoveredScope(task, scope, problems, final);
+  if (!final) {
+    const live = accountLiveOwnership(task, scope);
+    return problems.length
+      ? { ...live, errors: [...live.errors, ...problems] }
+      : live;
+  }
   const affected = new Set<string>();
   if (scope) {
     if (scope.caseTargets && scope.target) {
@@ -362,6 +400,7 @@ export function accountResults(
       } else if (
         rows[0].title !== group.title ||
         rows[0].targetItemId !== group.targetItemId ||
+        (scope.automaticPlan && rows[0].platformId !== group.platformId) ||
         (!scope.caseTargets && task.groups?.[index]?.groupId !== group.id)
       ) {
         affected.add(group.id);
@@ -423,6 +462,7 @@ export function accountResults(
           rows.length === 1 &&
           terminal(row.status) &&
           row.targetItemId === item.targetItemId &&
+          (!scope.automaticPlan || row.platformId === item.platformId) &&
           (item.groupId === undefined || row.groupId === item.groupId) &&
           (item.instanceId === undefined ||
             row.instanceId === item.instanceId ||

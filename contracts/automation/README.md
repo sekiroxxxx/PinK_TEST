@@ -71,6 +71,20 @@ npm run build
 
 共享样例位于 `tests/fixtures/case-targets.mjs`。运行 `npm test` 可验证样例和旧单目标合同。
 
+### 启动后发现平台的自动构建
+
+同一条 `build` 链路可以同时声明 `caseTargets` 和 `supportsAutomaticBuild: true`。手工模式仍在预览前提供按项目录和选值。自动模式使用一次 `preview(request)` 和一次 `start(previewId)`。
+
+| 阶段       | 自动模式的数据                                                                                                                                                                                                                                                                                                                                  |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 请求       | `target.buildMode = "automatic"`，`versionItems` 按执行顺序排列。整轮的 `defaultTemplate` 默认为 `hello-world`。有新建项时提供 `projectRoot`，每项可覆盖 `template` 或指定已有 `projectPath`。集合使用空 `cases`，省略 `groups`、`definitions` 和 `targetDefinitions`。                                                                         |
+| 预览       | 可开始的 `automaticPlan` 确认 `platformScope: "all"`、`groupingRevision` 和有序的 `targets`。每项按 `targetItemId` 关联，`project` 保存生效的模板和预期新路径，或已有工程路径。`selectedCount` 表示版本项数，`resolvedCount` 与 `plannedSubmissions` 均为 `null`，省略手工预览的 `expectedItems`。                                              |
+| 建项       | 执行器确认创建后，在首次启动前持久化创建回执，并在 `task.actualTarget.versionItems` 保留 `versionItemId`、`creationReceiptId` 和 `projectPath`。重试时核验原回执。创建结果不明时记录原因并暂停派发。                                                                                                                                            |
+| 发现       | `task.discoveries` 每项由 `targetItemId` 标识。尚未发现用 `pending` 和空平台数组表示，完整发现用 `complete`，中断用 `interrupted` 并保留原因及已知平台。终止时仍为 `pending` 的项必须给出原因。平台按 `platformId` 标识，带组和预期执行项。没有可执行组的平台给出结论和原因。                                                                   |
+| 登记与归档 | 每项发现完成或中断后，执行器将 `{taskId,requestId,...discovery}` 原子写入任务目录的 `discovery/<targetItemId>.json`，只登记一次，先于该项任何原生提交。组和执行项都回传 `targetItemId` 和 `platformId`。归档保留原请求、规则预览、任务（含发现清单）、日志和产物，`cases: []`。宿主将结果与已登记的清单核对；独立导入的 JSON 可用内嵌清单回看。 |
+
+可运行样例为 `tests/fixtures/automatic-build.mjs` 的 `automaticBuildFixture()`。它覆盖已知失败后继续、现场不明时保留后续项为未派发，以及 GI 首次启动重试时沿用同一创建回执。
+
 ## 任务与归档
 
 目标队列由插件在链路描述中声明 `targetQueue: { itemsKey, itemIdKey, resultFields? }`。工作台通过目标 schema 生成有序表单，增项时分配稳定编号，排序保留编号。请求行位于 `target[itemsKey]`，执行器按同一编号回报 `actualTarget[itemsKey]`。任务快照同时保存 `targetQueue` 和展示字段，使插件移除后的结果页仍能逐项回看。准入、串行派发和收尾由插件执行。

@@ -6,6 +6,25 @@ const settled = ['passed', 'failed', 'blocked'];
 const outcomes = [...settled, 'running', 'not-run', 'unknown'];
 const submissions = ['not-submitted', 'submitted', 'unknown'];
 
+function preparationHold(report) {
+    if (report.holdReason) return report.holdReason;
+    if (report.tasks?.error) return report.tasks.error;
+    if (report.tasks?.idle === false) return 'Builder 队列尚未空闲';
+    if (report.tasks?.unchanged === false || report.buildSubmitted !== false)
+        return 'Builder 准备期间的任务状态待确认';
+    if (report.restoration?.status === 'failed') return report.restoration.reason || 'Builder 界面收尾待确认';
+}
+
+function executionHold(report) {
+    if (report.tasks?.error) return report.tasks.error;
+    const unknown = report.execution?.cases?.find(row => row.outcome === 'unknown' || row.submission?.status === 'unknown');
+    if (unknown || report.buildSubmitted === null)
+        return unknown?.reason || report.execution?.reason || '本次提交或归属状态不明';
+    if (report.tasks?.idle === false) return 'Builder 队列尚未空闲';
+    if (report.execution?.status === 'halted' && report.execution.reason !== 'RUN_STOP_REQUESTED')
+        return report.execution.reason || '执行现场待确认';
+}
+
 function assessDispatch(plan, { caseId, runId, evidence, environmentSafe, stopRequested }) {
     const reject = (status, reason, details) => ({ status, reason, caseId, ...details });
     const declared = new Set(plan.cases.map(testCase => testCase.id));
@@ -57,4 +76,4 @@ function assessDispatch(plan, { caseId, runId, evidence, environmentSafe, stopRe
     return { status: 'ready', caseId };
 }
 
-module.exports = { assessDispatch };
+module.exports = { assessDispatch, preparationHold, executionHold };

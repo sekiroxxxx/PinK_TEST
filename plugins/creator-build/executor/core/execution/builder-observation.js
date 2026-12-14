@@ -8,7 +8,7 @@ const { queueIsIdle, activeQueueError, activeQueueCode } = require('../evidence/
 const { fieldDefinitions, readFieldValue } = require('../configuration/case-fields');
 const { prepareBuildIntent } = require('../planning/prepare-plan');
 const { buildPlatformScope } = require('../planning/build-platform-scope');
-const { readBuildReceipts, orderBuildRecords, caseTasks } = require('./build-receipts');
+const { readBuildReceipts, orderBuildRecords, caseTasks, terminalBuild } = require('./build-receipts');
 const { compressionTargets, generatedName } = require('../planning/case-steps');
 const { lockedRemoteValue, supportsBundleLink } = require('../configuration/main-bundle-configuration');
 const { caseTemplate } = require('../configuration/case-templates');
@@ -53,8 +53,8 @@ function summarizeTasks(value, count) {
 function publicSchema(node, sensitive = false) {
     if (Array.isArray(node)) return node.map(value => publicSchema(value, sensitive));
     if (!node || typeof node !== 'object') return node;
-    return Object.fromEntries(Object.entries(node).filter(([key]) => !/^(default|current|currentValue|value|examples?|const)$/i.test(key)
-        && !(sensitive && /^(enum|enumDescriptions|choices|options|placeholder)$/i.test(key)))
+    return Object.fromEntries(Object.entries(node).filter(([key]) => !/^(default|current|currentValue|value|examples?|const|builderSelectedChoice)$/i.test(key)
+        && !(sensitive && /^(enum|enumDescriptions|choices|options|placeholder|builderUnavailableChoices)$/i.test(key)))
         .map(([key, value]) => [key, publicSchema(value, sensitive || /password|secret|token|appid|game.?id|xxtea|certificate|private|keystore/i.test(key))]));
 }
 
@@ -77,8 +77,8 @@ function normalizeCatalog(catalog) {
     return { categories: Array.from(categories.values()), platforms };
 }
 
-async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog,
-    refreshAndroidForm, androidToolsPending = [],
+async function observeBuilder({ host, builder, view, platformIds, selections, run, build, readCatalog, signal,
+    refreshAndroidForm, androidToolsPending = [], formChecks,
     openCategory, openPlatform, readCategory, readNative, readQueue, createNavigationAdapter = navigationAdapter }) {
     const report = { kind: 'creator-builder-observation', formatVersion: 1, status: 'failed', buildSubmitted: false,
         identity: { creatorVersion: host.version, os: host.os, builderUiVersion: host.builderUiVersion,
@@ -125,38 +125,40 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         });
     }
     async function followBuild(taskId) {
-        let receipts = await readReceipts(), settled = false;
-        if (receipts[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
-        if (receipts.every(task => task.state !== 'running')) {
-            const current = await readTasks({ allowActive: true });
-            const scope = assertBuildScope(current);
-            const records = orderBuildRecords(scope.records, prepared, build);
-            if (records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        const current = await readTasks({ allowActive: true });
+        const scope = assertBuildScope(current);
+        const records = orderBuildRecords(scope.records, prepared, build);
+        if (records[0]?.id !== taskId) throw new Error('BUILD_TASK_SCOPE_MISMATCH');
+        const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
+        if (tasksById.size !== current.tasks.length) throw new Error('BUILD_TASK_QUERY_INVALID');
+        const terminal = build.isNativeSettled || terminalBuild;
+        const receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0));
+        const allTerminal = receipts.every(task => task.state !== 'running');
+        const settled = allTerminal && current.idle;
+        // A linked build can legitimately outlive its primary. Compare the two
+        // sources for each task separately before starting a confirmation timer.
+        const reconciling = !settled && (current.idle || allTerminal || records.some(record => {
+            const apiTask = tasksById.get(record.id);
+            return !apiTask || terminal(record) !== terminal(apiTask);
+        }));
+        if (settled) {
             const ids = records.map(record => record.id);
             const expectedIds = [...baseline.taskIds.filter(id => !scope.evicted.has(id)), ...ids];
-            const currentIds = new Set(current.taskIds);
-            const tasksById = new Map(current.tasks.map(row => [String(row.id), row]));
-            receipts = records.map((record, index) => build.receipt(record, tasksById.get(record.id), prepared, index > 0));
-            if (current.idle) {
-                if (current.taskIds.length !== expectedIds.length || expectedIds.some(id => !currentIds.has(id))) {
-                    throw new Error('BUILD_TASK_SET_CHANGED');
-                }
-                if (build.expectsLinked?.(records[0]) && records.length !== 2) throw new Error('BUILD_TASK_LINK_UNVERIFIED');
-            }
-            if (current.idle && receipts.every(task => task.state !== 'running')) {
-                completed.push(...ids);
-                baseline = current;
-                prepared = undefined;
-                settled = true;
-            }
+            if (current.taskIds.length !== expectedIds.length || expectedIds.some(id => !tasksById.has(id)))
+                throw new Error('BUILD_TASK_SET_CHANGED');
+            if (build.expectsLinked?.(records[0]) && records.length !== 2) throw new Error('BUILD_TASK_LINK_UNVERIFIED');
+            completed.push(...ids);
+            baseline = current;
+            prepared = undefined;
         }
         const [task, ...linkedTasks] = receipts;
         const activeTask = receipts.find(row => row.state === 'running') || task;
         run.onProgress?.({ platformId: activeTask.builderPlatform, taskId: activeTask.id, stage: activeTask.stage,
-            fraction: activeTask.progress, state: settled ? activeTask.state : activeTask.state === 'running' ? 'running' : 'settling' });
-        return { task, linkedTasks, settled };
+            fraction: activeTask.progress, state: settled ? activeTask.state : reconciling ? 'settling' : 'running' });
+        return { task, linkedTasks, settled, reconciling };
     }
     try {
+        if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
         const initial = await readTasks();
         if (build && !isDeepStrictEqual(initial.taskIds.slice().sort(), Object.keys(initial.native.taskRecords).sort())) {
             throw new Error('BUILD_TASK_BASELINE_MISMATCH');
@@ -173,15 +175,18 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         const plan = selections && prepareBuildIntent(identity, selections, buildPlatformScope(report.catalog, registered, item => item.id));
         const approval = plan && { identity, digest: plan.digest };
         if (plan) report.intent = plan;
-        if (!plan && registered.includes('openpaas')) await builder.preferences.disableAutomaticSudLinkage();
+        if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
         const requestedPlatforms = platformIds?.length ? platformIds
             : [...new Set([...report.catalog.platforms.map(platform => platform.id), ...registered])];
         const input = {
-            catalog: report.catalog, registered, identity, platformIds: requestedPlatforms,
-            refreshAndroidForm, androidToolsPending,
+            catalog: report.catalog, registered, identity, platformIds: requestedPlatforms, hiddenOnHost: live.hiddenOnHost,
+            unresolved: live.unresolved,
+            refreshAndroidForm, androidToolsPending, signal, formChecks,
             configuration: plan && { plan, approval, runId: run.id },
         };
         const callBuilder = async (method, args = []) => {
+            if (!plan && method === 'disable-sud-linkage' && registered.includes('openpaas'))
+                return builder.preferences.disableAutomaticSudLinkage();
             if (method === 'guard' || plan && method === 'task-state') {
                 const current = await readTasks({ allowActive: !!prepared && method === 'task-state' });
                 if (prepared && method === 'task-state') assertBuildScope(current);
@@ -238,12 +243,18 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
             if (method === 'read-category') return readCategory();
             if (method === 'open-platform' && registered.includes(args[0])
                 && report.catalog.platforms.some(item => item.id === args[0] && item.nativeEntry)) return openPlatform(args[0]);
-            if (method === 'schema' && registered.includes(args[0])) {
-                const schema = await builder.getPlatformBuildSchema(args[0]);
+            if ((method === 'schema' || method === 'form-observation' && !plan) && registered.includes(args[0])) {
+                const forPreparation = method === 'form-observation';
+                const form = forPreparation && builder.getPlatformFormObservation
+                    ? await builder.getPlatformFormObservation(args[0])
+                    : { schema: await builder.getPlatformBuildSchema(args[0]) };
+                const { schema, runtimeChoices, hasModel, modelOnly } = form;
                 if (!schema?.common?.properties || !schema.platformOptions) throw new Error('OBSERVATION_SCHEMA_INVALID');
                 const sanitized = publicSchema(schema);
                 if (build) schemas.set(args[0], sanitized);
-                return sanitized;
+                if (!forPreparation) return sanitized;
+                return { schema: sanitized, hasModel, modelOnly, runtimeChoices,
+                    selectedCompression: schema.common.properties.mainBundleCompressionType?.builderSelectedChoice };
             }
             if (method === 'category' && categories.has(args[0])) return openCategory(args[0]);
             throw new Error('OBSERVATION_REQUEST_OUTSIDE_SCOPE');
@@ -255,7 +266,8 @@ async function observeBuilder({ host, builder, view, platformIds, selections, ru
         Object.assign(report, result);
     } catch (error) {
         report.error = error.message;
-        if (!baseline) {
+        if (error.message === 'RUN_STOP_REQUESTED') report.status = 'stopped';
+        if (!baseline && error.message !== 'RUN_STOP_REQUESTED') {
             report.tasks.error = error.message;
             if (error.code === activeQueueCode) report.tasks.idle = false;
         }

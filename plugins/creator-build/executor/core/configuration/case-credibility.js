@@ -27,6 +27,18 @@ function validText(value, schema) {
         && (schema.pattern === undefined || new RegExp(schema.pattern, 'u').test(value));
 }
 
+function fieldConstraints(field, purpose, control) {
+    if (control === 'number') return { minimum: field.minimum, maximum: field.maximum, exclusiveMinimum: field.exclusiveMinimum,
+        exclusiveMaximum: field.exclusiveMaximum, multipleOf: field.multipleOf,
+        integer: field.integer ?? field.type === 'integer' };
+    if (control === 'text') {
+        const rules = field.verifyRules ?? field.external?.verifyRules;
+        return { minLength: field.minLength, maxLength: field.maxLength, pattern: field.pattern,
+            ...(purpose !== 'name' && !field.builderRequired && !(Array.isArray(rules) && rules.includes('required'))
+                && { allowEmpty: true }) };
+    }
+}
+
 function fieldResult(observation, template, purpose, { explicit, target, requiredChoices }) {
     const expected = template.binding || { key: template.key, schemaOwner: 'common' };
     const result = { purpose, ...expected, ...(explicit ? { target } : {}) };
@@ -67,15 +79,12 @@ function fieldResult(observation, template, purpose, { explicit, target, require
         }
     }
     if (template.control === 'number') {
-        const constraints = { minimum: field.minimum, maximum: field.maximum, exclusiveMinimum: field.exclusiveMinimum,
-            exclusiveMaximum: field.exclusiveMaximum, multipleOf: field.multipleOf, integer: field.integer };
+        const constraints = fieldConstraints(field, purpose, template.control);
         if (explicit && !validNumber(target, constraints)) return blocked('TARGET_INVALID');
         return { ...verified, constraints };
     }
     if (template.control === 'text') {
-        const constraints = { minLength: field.minLength, maxLength: field.maxLength, pattern: field.pattern,
-            ...(purpose !== 'name' && !(Array.isArray(field.verifyRules) && field.verifyRules.includes('required'))
-                && { allowEmpty: true }) };
+        const constraints = fieldConstraints(field, purpose, template.control);
         try {
             if (constraints.pattern !== undefined) new RegExp(constraints.pattern, 'u');
             if (explicit && !validText(target, constraints)) return blocked('TARGET_INVALID');
@@ -185,4 +194,4 @@ function verifyCaseInputs(observation, request, { requiredChoices = {}, template
         identity, platform, source: observation.source, explicit, targets, fields, derived, diagnostics }));
 }
 
-module.exports = { validText, validNumber, verifyCaseInputs, fieldResult };
+module.exports = { validText, validNumber, verifyCaseInputs, fieldResult, fieldConstraints };

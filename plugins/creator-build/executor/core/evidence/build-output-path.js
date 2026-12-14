@@ -38,16 +38,16 @@ function checkWebEntryPoint(projectPath, task) {
     return inspectArtifact(projectPath, task, 'index.html');
 }
 
-const platformEntries = {
-    'alipay-mini-game': ['game.json', '支付宝小游戏配置'],
-    'huawei-agc': ['proj/settings.gradle', 'AGC Gradle 工程配置'],
-};
+const alipayEntry = { file: 'game.json', title: '支付宝小游戏配置' };
 
 function checkBuildArtifact(projectPath, task) {
-    const entry = platformEntries[task.builderPlatform];
-    if (!entry || task.state !== 'success') return checkWebEntryPoint(projectPath, task);
-    const [file, title] = entry;
-    return { ...inspectArtifact(projectPath, task, file), file, title };
+    if (task.state !== 'success') return;
+    const entry = task.artifactEntry ?? (task.builderPlatform === 'alipay-mini-game' ? alipayEntry : undefined);
+    if (!entry) return checkWebEntryPoint(projectPath, task);
+    const { file, title, required } = entry;
+    const checked = inspectArtifact(projectPath, task, file);
+    if (checked.status === 'failed' && required === false) checked.status = 'unknown';
+    return { ...checked, file, title };
 }
 
 function inspectArtifact(projectPath, task, relative) {

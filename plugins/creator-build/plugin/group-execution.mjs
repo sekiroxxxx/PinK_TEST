@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { applyAgcMaterialCheck, applyFieldChecks, writeJson } from './results.mjs';
 import templates from '../executor/core/configuration/case-templates.js';
 import paths from '../executor/core/evidence/build-output-path.js';
+import dispatch from '../executor/core/execution/dispatch-order.js';
 
 async function snapshotEntry(directory, project, row, relativePath, file) {
     const check = row.artifactCheck;
@@ -53,7 +54,7 @@ function markRemaining(task, status, reason) {
 
 function projectResult(group, members, itemMap, row, report) {
     if (!row) {
-        group.status = report.buildSubmitted === false ? 'blocked' : 'unknown';
+        group.status = report.buildSubmitted !== false ? 'unknown' : report.status === 'stopped' ? 'skipped' : 'blocked';
         group.reason = report.error || report.execution?.reason || '未取得本组执行结果';
         for (const m of members) Object.assign(itemMap.get(m.member.instanceId), { status: group.status, reason: group.reason });
         return;
@@ -100,9 +101,9 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
         const rows = report.execution?.cases || [];
         const row = rows.length === 1 && rows[0].platform.platformId === unit.selection.platform.platformId ? rows[0] : undefined;
         projectResult(group, unit.members, itemMap, row, report);
-        const halted = report.execution?.status === 'halted' && report.execution.reason !== 'RUN_STOP_REQUESTED';
-        if (report.buildSubmitted === null || report.tasks?.error || report.tasks?.idle === false || row?.outcome === 'unknown' || halted
-            || (!row && report.buildSubmitted !== false)) unsafe = report.tasks?.error || row?.reason || report.execution?.reason || '本组提交或归属状态不明';
+        if (row?.preserveWindow) task.actualTarget.preserveWindow = true;
+        unsafe = dispatch.executionHold(report);
+        if (!row && report.buildSubmitted !== false) unsafe ||= '本组提交或归属状态不明';
         const base = (plan.targetItemId ? 'targets/' + plan.targetItemId + '/' : '') + 'groups/' + group.groupId;
         const entry = { groupId: group.groupId, instanceIds: unit.members.map(m => m.member.instanceId), report };
         let archiveError;
@@ -128,10 +129,13 @@ export async function executeGroups(state, plan, session, artifacts, checkpoint)
             if (group.status === 'passed') group.status = 'failed';
             group.reason ||= archiveError;
         }
-        if (row?.outcome !== 'not-run') task.counts.completed += unit.members.length;
+        if (group.status !== 'skipped') task.counts.completed += unit.members.length;
         if (unsafe) { group.status = 'unknown'; group.reason ||= unsafe; task.errors.push(unsafe); }
         checkpoint();
-        if (unsafe || archiveError) { markRemaining(task, 'skipped', unsafe || archiveError); break; }
+        if (unsafe || archiveError || row?.preserveWindow) {
+            markRemaining(task, 'skipped', unsafe || archiveError || row.reason);
+            break;
+        }
     }
     markRemaining(task, 'skipped', '已停止后续派发');
     const states = task.groups.map(g => g.status);

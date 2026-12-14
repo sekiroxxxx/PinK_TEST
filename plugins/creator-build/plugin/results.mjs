@@ -1,27 +1,40 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import templates from '../executor/core/configuration/case-templates.js';
 import agc from '../executor/core/configuration/agc-material.js';
+import dispatch from '../executor/core/execution/dispatch-order.js';
 import { caseTargets, chainId, pluginId } from './cases.mjs';
 
-export async function writeJson(directory, name, value) {
+export async function writeJson(directory, name, value, { immutable = false } = {}) {
     await mkdir(directory, { recursive: true });
     const tmp = join(directory, name + '.' + randomUUID() + '.tmp');
+    const file = join(directory, name);
     await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
-    await rename(tmp, join(directory, name));
+    if (!immutable) return rename(tmp, file);
+    try { await link(tmp, file); }
+    finally { await rm(tmp, { force: true }); }
 }
 
 export function newTask(plan, version) {
+    const automatic = plan.preview.automaticPlan;
+    const versionItems = plan.targets?.map(item => {
+        const row = { versionItemId: item.targetItemId, requestedVersion: item.target.version,
+            launchMode: item.target.launchMode, state: 'pending' };
+        if (!automatic) return { ...row, projectPath: item.target.projectPath };
+        const { project, target } = item;
+        return { ...row, status: 'pending',
+            ...(project.source === 'template' ? { expectedProjectPath: project.expectedProjectPath } : { projectPath: project.projectPath }),
+            ...(target.creationReceiptId && { creationReceiptId: target.creationReceiptId }),
+        };
+    });
     return { id: randomUUID(), pluginId, pluginVersion: version, chainId, collectionId: plan.request.collection.id,
         requestId: plan.preview.requestId, title: plan.request.title, startedAt: new Date().toISOString(),
         lifecycle: 'preparing', outcome: 'pending', phase: { id: 'connecting', label: '接入 Creator' },
-        counts: { total: plan.members.length, completed: 0 }, requestedTarget: plan.request.target, errors: [],
-        ...(plan.targets && { caseTargets: { ...caseTargets }, actualTarget: { versionItems: plan.targets.map(item => ({
-            versionItemId: item.targetItemId, requestedVersion: item.target.version,
-            projectPath: item.target.projectPath, launchMode: item.target.launchMode, state: 'pending',
-        })) } }),
+        counts: { total: automatic ? null : plan.members.length, completed: 0 }, requestedTarget: plan.request.target, errors: [],
+        ...(versionItems && { caseTargets: { ...caseTargets }, actualTarget: { versionItems } }),
+        ...(automatic && { discoveries: automatic.targets.map(({ targetItemId }) => ({ targetItemId, status: 'pending', platforms: [] })) }),
         ...(plan.groups && { groups: plan.groups.map(({ groupId, title, targetItemId }) => ({
             groupId, title, ...(targetItemId && { targetItemId }), status: 'pending', checks: [], nativeTasks: [], evidence: [],
         })) }),
@@ -113,7 +126,7 @@ export function applyReport(task, plan, report) {
     for (const item of task.items) {
         const row = rows.find(candidate => candidate.platform.platformId === item.target);
         if (!row) {
-            item.status = report.buildSubmitted === null ? 'unknown' : 'blocked';
+            item.status = report.buildSubmitted === null ? 'unknown' : report.status === 'stopped' ? 'skipped' : 'blocked';
             item.reason = report.error || report.execution?.reason || '未取得平台执行结果';
             continue;
         }
@@ -137,9 +150,10 @@ export function applyReport(task, plan, report) {
         item.evidence.push({ title: 'Builder 执行记录', path: 'builder-result.json' });
     }
     task.counts.completed = rows.filter(row => row.outcome !== 'not-run').length;
-    const unknown = report.buildSubmitted === null || !!report.tasks?.error || task.items.some(item => item.status === 'unknown');
+    const hold = dispatch.executionHold(report);
+    const unknown = Boolean(hold) || task.items.some(item => item.status === 'unknown');
     task.lifecycle = unknown ? 'unknown' : 'finished';
-    const stopped = report.execution?.reason === 'RUN_STOP_REQUESTED';
+    const stopped = report.status === 'stopped' || report.execution?.reason === 'RUN_STOP_REQUESTED';
     if (unknown) task.outcome = 'unknown';
     else if (task.items.some(item => item.status === 'failed')) task.outcome = 'failed';
     else if (stopped) task.outcome = 'stopped';
@@ -147,6 +161,8 @@ export function applyReport(task, plan, report) {
     else task.outcome = 'blocked';
     task.phase = { id: task.outcome, label: unknown ? '现场待确认' : stopped ? '已停止后续派发' : '执行结束' };
     for (const message of [report.error, report.tasks?.error, report.execution?.reason]) if (message) task.errors.push(message);
+    if (hold && !task.errors.includes(hold)) task.errors.push(hold);
+    return hold;
 }
 
 function archivePath(directory, id, file) {

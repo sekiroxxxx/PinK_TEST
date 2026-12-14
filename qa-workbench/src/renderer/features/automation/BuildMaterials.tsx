@@ -1,9 +1,172 @@
 import { useState } from "react";
-import { Dialog } from "../../components/Dialog";
+import { Dialog, PathInput } from "../../components/Dialog";
 import { SchemaInput } from "../structured/SchemaInput";
 import { message } from "./presentation";
-import type { BuildChain, BuildTarget } from "./buildStudioModel";
+import type {
+  BuildChain,
+  BuildTarget,
+  CreatorSettings,
+} from "./buildStudioModel";
+import {
+  effectiveAgcMaterial,
+  type AutomaticBuildVersion,
+  type AgcMaterial,
+} from "./automaticBuildDraft";
 import type { SetupActionResult } from "@qa/automation-contracts";
+
+export function agcSummary(material: ReturnType<typeof effectiveAgcMaterial>) {
+  if (!material.path) return "未指定补充文件";
+  const source = material.source === "override" ? "本版指定" : "整轮默认";
+  const policy = material.replace ? "允许替换无效配置" : "不允许替换";
+  return [source, material.path, policy].join(" · ");
+}
+
+export function AutomaticAgcDialog({
+  settings,
+  row,
+  save,
+  close,
+}: {
+  settings: CreatorSettings;
+  row?: AutomaticBuildVersion;
+  save: (material: AgcMaterial) => void;
+  close: () => void;
+}) {
+  const initial = row ?? settings;
+  const [file, setFile] = useState(initial.agcServiceConfigPath ?? "");
+  const [inherit, setInherit] = useState(!!row && !file);
+  const [replace, setReplace] = useState(initial.replaceAgcServiceConfig);
+  const path = file.trim();
+  const material: AgcMaterial = inherit
+    ? replace === undefined
+      ? {}
+      : { replaceAgcServiceConfig: replace }
+    : path
+      ? {
+          agcServiceConfigPath: path,
+          replaceAgcServiceConfig: replace === true,
+        }
+      : {};
+  const effective = effectiveAgcMaterial(settings, material);
+  function restoreDefault() {
+    setInherit(true);
+    setFile("");
+    setReplace(undefined);
+  }
+  return (
+    <Dialog
+      title={row ? "此版本 AGC 材料" : "整轮 AGC 材料"}
+      onClose={close}
+      footer={
+        <>
+          <button onClick={close}>取消</button>
+          <button
+            className="primary"
+            disabled={!!row && !inherit && !path}
+            onClick={() => save(material)}
+          >
+            {row ? "用于此版本" : "用于整轮"}
+          </button>
+        </>
+      }
+    >
+      <p className="hint">
+        {row
+          ? "Creator " +
+            row.version +
+            " · " +
+            (row.projectPath || "构建时新建工程")
+          : "全平台构建时，未单独指定文件的版本使用此默认文件。"}
+      </p>
+      {row && (
+        <label className="field">
+          文件来源
+          <select
+            value={inherit ? "default" : "override"}
+            onChange={(event) => {
+              if (event.target.value === "default") restoreDefault();
+              else {
+                setInherit(false);
+                setReplace(false);
+              }
+            }}
+          >
+            <option value="default">继承整轮文件</option>
+            <option value="override">为此版本另选文件</option>
+          </select>
+        </label>
+      )}
+      {inherit ? (
+        <label className="field">
+          替换权限
+          <select
+            value={replace === undefined ? "inherit" : String(replace)}
+            onChange={(event) => {
+              const policy = event.target.value;
+              setReplace(policy === "inherit" ? undefined : policy === "true");
+            }}
+          >
+            <option value="inherit">跟随整轮设置</option>
+            <option value="false">此版本不允许替换</option>
+            <option value="true" disabled={!settings.agcServiceConfigPath}>
+              本轮允许此版本替换无效配置
+            </option>
+          </select>
+        </label>
+      ) : (
+        <>
+          <PathInput
+            label="华为 AGC 服务配置文件"
+            kind="file"
+            value={file}
+            onChange={(value) => {
+              setFile(value);
+              setReplace(false);
+            }}
+          />
+          <label className="studio-check">
+            <input
+              type="checkbox"
+              checked={!!path && replace === true}
+              disabled={!path}
+              onChange={(event) => setReplace(event.target.checked)}
+            />
+            本轮允许替换未通过校验的 AGC 配置
+          </label>
+        </>
+      )}
+      {row ? (
+        <>
+          <p role="status" className="agc-summary">
+            生效设置 ·{" "}
+            {inherit || path ? agcSummary(effective) : "请为此版本选择文件"}
+          </p>
+          {(!inherit || replace !== undefined) && (
+            <button className="text-button" onClick={restoreDefault}>
+              恢复整轮设置
+            </button>
+          )}
+        </>
+      ) : (
+        file && (
+          <button
+            className="text-button"
+            onClick={() => {
+              setFile("");
+              setReplace(false);
+            }}
+          >
+            移除默认文件
+          </button>
+        )
+      )}
+      <p className="hint">
+        优先使用工程中有效的 AGC 配置。补充文件使用本机 JSON
+        绝对路径，缺失或不可读时由 Builder 校验。
+      </p>
+    </Dialog>
+  );
+}
 
 export function BuildMaterials({
   pluginId,
@@ -13,6 +176,7 @@ export function BuildMaterials({
   close,
   applying,
   applied,
+  toolsOnly = false,
 }: {
   pluginId: string;
   chain: BuildChain;
@@ -21,9 +185,10 @@ export function BuildMaterials({
   close: () => void;
   applying: () => void;
   applied: (message: string) => void;
+  toolsOnly?: boolean;
 }) {
   const props = chain.targetSchema.properties ?? {};
-  const agc = props.agcServiceConfigPath,
+  const agc = toolsOnly ? undefined : props.agcServiceConfigPath,
     manifest = props.materialsPath;
   const key = agc ? "agcServiceConfigPath" : "materialsPath";
   const [file, setFile] = useState(String(target[key] ?? ""));
@@ -86,7 +251,7 @@ export function BuildMaterials({
   }
   return (
     <Dialog
-      title="材料与工具"
+      title={toolsOnly ? "Android 工具路径" : "材料与工具"}
       onClose={() => {
         if (!busy) close();
       }}

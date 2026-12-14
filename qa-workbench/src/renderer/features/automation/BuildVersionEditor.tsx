@@ -209,10 +209,13 @@ export function versionPreparationLabel(
 
 export function BuildVersionEditorRail({
   rows,
-  drafts,
+  drafts = [],
   selected,
-  acquiring,
+  acquiring = {},
   pluginId,
+  projectLabel,
+  readOnly = false,
+  minimumRows = 1,
   folded,
   toggleFold,
   choose,
@@ -221,10 +224,13 @@ export function BuildVersionEditorRail({
   remove,
 }: {
   rows: ReturnType<typeof buildVersionRows>;
-  drafts: TargetCaseDraft[];
+  drafts?: TargetCaseDraft[];
   selected: string;
-  acquiring: Readonly<Record<string, string>>;
+  acquiring?: Readonly<Record<string, string>>;
   pluginId: string;
+  projectLabel?: (row: ReturnType<typeof buildVersionRows>[number]) => string;
+  readOnly?: boolean;
+  minimumRows?: number;
   folded: boolean;
   toggleFold: () => void;
   choose: (id: string) => void;
@@ -245,13 +251,23 @@ export function BuildVersionEditorRail({
     );
   }).length;
 
-  function projectLabel(row: (typeof rows)[number]) {
-    return (
-      versionProject(row.target).split(/[/\\]/).filter(Boolean).at(-1) ||
-      "工程待选择"
-    );
+  function labels(row: (typeof rows)[number]) {
+    const bucket = byId.get(row.id);
+    return {
+      project:
+        projectLabel?.(row) ??
+        (versionProject(row.target).split(/[/\\]/).filter(Boolean).at(-1) ||
+          "工程待选择"),
+      status: versionPreparationLabel(
+        row,
+        bucket,
+        !!acquiring[row.id],
+        pluginId,
+      ),
+    };
   }
 
+  const currentLabels = current ? labels(current) : undefined;
   return (
     <section className="build-version-list" aria-label="本轮构建版本">
       <div className="build-version-disclosure">
@@ -266,25 +282,18 @@ export function BuildVersionEditorRail({
           <strong>本轮版本</strong>
           <small>{rows.length} 项</small>
         </button>
-        {!folded && (
+        {!folded && !readOnly && (
           <button type="button" className="text-button" onClick={add}>
             添加版本
           </button>
         )}
       </div>
-      {folded && current && (
+      {folded && current && currentLabels && (
         <div className="build-version-folded-summary">
           <strong title={versionProject(current.target)}>
-            {versionTitle(current.target)} · {projectLabel(current)}
+            {versionTitle(current.target)} · {currentLabels.project}
           </strong>
-          <small>
-            {versionPreparationLabel(
-              current,
-              byId.get(current.id),
-              !!acquiring[current.id],
-              pluginId,
-            )}
-          </small>
+          {currentLabels.status && <small>{currentLabels.status}</small>}
           {attention > 0 && <small>{attention} 个版本需处理</small>}
         </div>
       )}
@@ -293,6 +302,7 @@ export function BuildVersionEditorRail({
           {rows.map((row, index) => {
             const bucket = byId.get(row.id);
             const window = versionWindowStatus(bucket?.attempt?.actualTarget);
+            const { status, project } = labels(row);
             return (
               <li key={row.id}>
                 <button
@@ -301,24 +311,15 @@ export function BuildVersionEditorRail({
                   onClick={() => choose(row.id)}
                 >
                   <strong>{versionLabel(row, index)}</strong>
-                  <small>
-                    {versionPreparationLabel(
-                      row,
-                      bucket,
-                      !!acquiring[row.id],
-                      pluginId,
-                    )}
-                  </small>
+                  {status && <small>{status}</small>}
                   {window && <small>{window}</small>}
-                  <small title={versionProject(row.target)}>
-                    {projectLabel(row)}
-                  </small>
+                  <small title={versionProject(row.target)}>{project}</small>
                 </button>
               </li>
             );
           })}
         </ol>
-        {position >= 0 && (
+        {position >= 0 && !readOnly && (
           <div className="build-version-actions">
             <button
               type="button"
@@ -336,7 +337,7 @@ export function BuildVersionEditorRail({
             </button>
             <button
               type="button"
-              disabled={rows.length < 2 || !!acquiring[selected]}
+              disabled={rows.length <= minimumRows || !!acquiring[selected]}
               onClick={() => remove(selected)}
             >
               移出此版本
@@ -355,6 +356,7 @@ export function freshVersionTarget(
   const result = freshMaterialTarget(target);
   if (!inheritProject) {
     delete result.projectPath;
+    delete result.creationReceiptId;
     delete result.agcServiceConfigPath;
   }
   return result;

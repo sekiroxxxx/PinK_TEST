@@ -108,27 +108,52 @@ export function PathInput({
   onChange: (value: string) => void;
   kind?: "file" | "directory";
 }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState("");
+  async function choosePath() {
+    const field = input.current;
+    if (!field) return;
+    const originalPath = field.value;
+    setPicking(true);
+    setPickError("");
+    try {
+      const path = await window.qa.pickPath(kind);
+      if (path && input.current === field && field.value === originalPath)
+        onChange(path);
+    } catch (error) {
+      if (input.current === field)
+        setPickError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (input.current === field) setPicking(false);
+    }
+  }
   return (
     <label className="field">
       <span>{label}</span>
       <span className="path-input">
         <input
+          ref={input}
           value={value}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => {
+            setPickError("");
+            onChange(event.target.value);
+          }}
         />
         <button
           type="button"
-          disabled={!hasHostAccess}
+          disabled={!hasHostAccess || picking}
           title={!hasHostAccess ? "浏览器中请手动填写路径" : undefined}
-          onClick={() => {
-            void window.qa.pickPath(kind).then((path) => {
-              if (path) onChange(path);
-            });
-          }}
+          onClick={() => void choosePath()}
         >
-          选择
+          {picking ? "选择中…" : "选择"}
         </button>
       </span>
+      {pickError && (
+        <small className="error-text" role="alert">
+          {pickError}
+        </small>
+      )}
     </label>
   );
 }

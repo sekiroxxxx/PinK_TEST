@@ -1,6 +1,6 @@
 import { dashboardDriver } from './dashboard.mjs';
 import { connectBrowser, creatorSession, pagePath, pages, reportStatus } from './creator-session.mjs';
-import { creationDestination, lookupGiTemplate, readProject } from './project.mjs';
+import { assertProjectCreationAllowed, creationDestination, lookupGiTemplate, readProject } from './project.mjs';
 import { LaunchError, deadline, remaining, waitFor, withDeadline } from './common.mjs';
 import * as host from './macos.mjs';
 
@@ -22,8 +22,26 @@ async function launchDirect(app, { project, projectFlag }, until) {
   }
 }
 
-async function openVersion(options, dashboard) {
+async function readCreator(creatorPath, version) {
+  const app = await host.readApp(creatorPath, 'creator');
+  if (version !== undefined && version !== app.version)
+    throw new LaunchError('installation', 'Creator 安装版本与本轮计划不一致');
+  return app;
+}
+
+async function createProject(dashboard, app, { projectPath, template, signal }, until, onCreating) {
+  assertProjectCreationAllowed(signal);
+  if (!dashboard || !['hello-world', 'gi'].includes(template))
+    throw new LaunchError('project-template', '请选择 Dashboard 支持的 Hello World 或 GI 模板');
+  const destination = await creationDestination(projectPath);
+  const onlineTemplate = template === 'gi' ? await lookupGiTemplate(app.version, until) : undefined;
+  onCreating?.(destination.project);
+  return dashboard.create(app, destination, onlineTemplate, until, signal);
+}
+
+async function openVersion(options, dashboard, receipt) {
   const { creatorPath, projectPath, version, taskId, versionItemId, onStatus, template, timeoutMs } = options;
+  if (receipt && template !== undefined) throw new LaunchError('project', '按回执打开工程时不能指定新模板');
   if (onStatus !== undefined && typeof onStatus !== 'function') throw new TypeError('onStatus 必须是函数');
   if (taskId !== undefined || versionItemId !== undefined) {
     if (typeof taskId !== 'string' || !taskId || typeof versionItemId !== 'string' || !versionItemId)
@@ -33,33 +51,23 @@ async function openVersion(options, dashboard) {
   const run = async () => {
     const until = deadline(timeoutMs);
     reportStatus(onStatus, { ...target, state: 'preparing' });
-    const app = await host.readApp(creatorPath, 'creator');
-    if (version !== undefined && version !== app.version)
-      throw new LaunchError('installation', 'Creator 安装版本与本轮计划不一致');
+    const app = await readCreator(creatorPath, version);
     target.requestedVersion = app.version;
 
-    let templateId;
-    let requestedProject = projectPath;
-    const justCreated = template !== undefined;
-    if (justCreated) {
-      if (!dashboard || !['hello-world', 'gi'].includes(template))
-        throw new LaunchError('project-template', '请选择 Dashboard 支持的 Hello World 或 GI 模板');
-      const destination = await creationDestination(projectPath);
-      requestedProject = destination.project;
-      target.projectPath = requestedProject;
-      const onlineTemplate = template === 'gi' ? await lookupGiTemplate(app.version, until) : undefined;
+    const created = template !== undefined ? await createProject(dashboard, app, options, until, path => {
+      target.projectPath = path;
       reportStatus(onStatus, { ...target, state: 'creating', template });
-      templateId = await dashboard.create(app, destination, onlineTemplate, until);
-    }
-    const prepared = await readProject(requestedProject, app.version, { justCreated });
-    if (justCreated && prepared.project !== requestedProject)
-      throw new LaunchError('project', '创建后的工程路径与本轮目标不一致');
+    }) : undefined;
+    const justCreated = Boolean(created || receipt);
+    const prepared = created?.prepared ?? await readProject(projectPath, app.version, { justCreated });
+    if (receipt && (receipt.projectPath !== prepared.project || receipt.creatorPath !== app.appPath || receipt.version !== app.version))
+      throw new LaunchError('project', '工程创建回执与所选安装版本或工程路径不一致');
     target.projectPath = prepared.project;
     reportStatus(onStatus, { ...target, state: 'starting' });
     const owner = dashboard
       ? await dashboard.launch(app, prepared, { justCreated, until })
       : await launchDirect(app, prepared, until);
-    const session = creatorSession(host, owner, app, prepared.project, target, onStatus, templateId);
+    const session = creatorSession(host, owner, app, prepared.project, target, onStatus, created?.template ?? receipt?.templateId);
     // Keep the owned process reachable even if editor readiness or CDP fails.
     try { return await session.connect({ until }); }
     catch (error) { throw Object.assign(error, { session }); }
@@ -141,6 +149,42 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
       },
       openCreator(options) {
         return openVersion({ ...options, timeoutMs: options.timeoutMs ?? timeoutMs }, driver);
+      },
+      async listProjectTemplates({ creatorPath, version, timeoutMs: requestTimeout }) {
+        const selected = await readCreator(creatorPath, version);
+        const until = deadline(requestTimeout ?? timeoutMs);
+        const [local, gi] = await Promise.allSettled([
+          driver.request({
+            action: 'hello-world-template', appPath: selected.appPath, resourcesPath: selected.resourcesPath,
+            version: selected.version,
+          }, until, 'project-template'),
+          lookupGiTemplate(selected.version, until),
+        ]);
+        function unavailable(template, reason) { return { template, status: 'unavailable', reason }; }
+        function unknown(template, failure) { return { template, status: 'unknown', reason: failure.message }; }
+        return [
+          local.status === 'rejected' ? unknown('hello-world', local.reason)
+            : local.value.available ? { template: 'hello-world', status: 'available' }
+              : unavailable('hello-world', '所选 Creator 安装缺少可用的本地 Hello World 模板'),
+          gi.status === 'fulfilled' ? { template: 'gi', status: 'available' }
+            : gi.reason.reasonCode === 'template_unavailable' ? unavailable('gi', gi.reason.message)
+              : unknown('gi', gi.reason),
+        ];
+      },
+      createProjectFromTemplate(options) {
+        return driver.serial(async () => {
+          const selected = await readCreator(options.creatorPath, options.version);
+          const created = await createProject(driver, selected, options, deadline(options.timeoutMs ?? timeoutMs));
+          return {
+            dashboardPath: app.appPath, creatorPath: selected.appPath, version: selected.version,
+            projectPath: created.prepared.project, template: options.template, templateId: created.template,
+          };
+        });
+      },
+      async openCreatedProject(options, receipt) {
+        if (receipt?.dashboardPath !== app.appPath)
+          throw new LaunchError('project', '工程创建回执与所选 Dashboard 不一致');
+        return openVersion({ ...options, timeoutMs: options.timeoutMs ?? timeoutMs }, driver, receipt);
       },
       openCreatorFromTemplate(options) {
         return openVersion({

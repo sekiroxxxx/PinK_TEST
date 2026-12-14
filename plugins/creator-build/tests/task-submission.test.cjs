@@ -45,6 +45,23 @@ test('a known task stays owned beyond three minutes and waits for the queue to s
     await assert.rejects(followSubmittedTask({ id: 'owned', read: async () => ({ task: { id: 'unrelated' }, settled: true }),
         onReceipt: () => assert.fail('must not adopt another task') }), { code: 'BUILD_TASK_SCOPE_MISMATCH' });
 });
+
+test('only continuous disagreement consumes the settlement deadline', async () => {
+    let elapsed = 0;
+    const observations = [];
+    await assert.rejects(followSubmittedTask({
+        id: 'owned', now: () => elapsed, confirmationMs: 3000,
+        pause: async ms => { elapsed += ms; },
+        async read(id) {
+            const reconciling = elapsed < 2000 || elapsed >= 6000;
+            return { task: { id, state: 'running', nativeState: reconciling ? 'success' : 'processing' },
+                reconciling, settled: false };
+        },
+        onReceipt: task => observations.push(task),
+    }), { code: 'BUILD_TASK_TERMINAL_UNCONFIRMED' });
+    assert.equal(elapsed, 9000);
+    assert.equal(observations.at(-1).nativeState, 'success');
+});
 const { readUiDiagnostics, readBuildReadiness } = require('../executor/core/execution/ui-diagnostics');
 
 for (const idKey of ['id', 'taskId']) {

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { openBuilder, readCreator3Queue } from './adapters/creator3/session.mjs';
+import { openBuilder, readCreator3QueueWhenReady } from './adapters/creator3/session.mjs';
 import { openBuilder2, readCreator2Queue } from './adapters/creator2/session.mjs';
 import buildAdapter from './adapters/creator3/frozen-build.js';
 import buildAdapter2 from './adapters/creator2/frozen-build.js';
 import observer from './core/execution/builder-observation.js';
+import automaticVersion from './core/planning/automatic-version.js';
 import caseSteps from './core/planning/case-steps.js';
 import agc from './core/configuration/agc-material.js';
 import androidApiLevel from './core/configuration/android-api-level.js';
@@ -20,17 +21,37 @@ const identifier = /^[a-z\d][a-z\d_.-]*$/i;
 
 export async function assertBuilderIdle(session) {
     if (session.status().state !== 'connected') throw new Error('BUILDER_SESSION_NOT_CONNECTED');
-    const queue = session.version?.startsWith('2.') ? await readCreator2Queue(session.browser) : await readCreator3Queue(session.page);
+    const queue = session.version?.startsWith('2.')
+        ? await readCreator2Queue(session.browser, session.project, session.page) : await readCreator3QueueWhenReady(session.page);
     if (!history.queueIsIdle(queue)) throw history.activeQueueError();
 }
 
-async function withBuilder(session, platformIds, action) {
+async function openReadyBuilder(session, signal) {
+    if (signal?.aborted) throw Object.assign(new Error('RUN_STOP_REQUESTED'), { outcome: 'stopped', stage: 'builder-startup' });
+    const open = session.version?.startsWith('2.') ? openBuilder2 : openBuilder;
+    try { return await open(session, { signal }); }
+    catch (error) {
+        // A failed panel open has not submitted a case. Confirm control and
+        // queue state before allowing a different version to proceed.
+        if (error.outcome === 'unknown' || session.status().state !== 'connected'
+            || ['BUILDER_IDENTITY_UNVERIFIED', 'OBSERVATION_WINDOW_AMBIGUOUS'].includes(error.message)) {
+            throw Object.assign(error, { outcome: 'unknown' });
+        }
+        try { await assertBuilderIdle(session); }
+        catch (queueError) {
+            throw Object.assign(new Error(error.message + ' · ' + queueError.message, { cause: error }), { outcome: 'unknown' });
+        }
+        throw Object.assign(error, { outcome: signal?.aborted ? 'stopped' : 'blocked', stage: 'builder-startup' });
+    }
+}
+
+async function withBuilder(session, platformIds, signal, action) {
     if (active.has(session)) throw new Error('BUILDER_EXECUTOR_BUSY');
     active.add(session);
     try {
-        if (session.version?.startsWith('2.')) return await action(await openBuilder2(session));
-        const builder = await openBuilder(session);
-        if (platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform)) return await action(builder);
+        const builder = await openReadyBuilder(session, signal);
+        if (session.version?.startsWith('2.') || platformIds.length && !platformIds.some(androidApiLevel.isAndroidBuildPlatform))
+            return await action(builder);
         const { sdkRevision, pending } = await readAndroidToolState(session);
         const refreshAndroidForm = sdkRevision > (sdkObservations.get(session) || 0);
         const report = await action({ ...builder, refreshAndroidForm, androidToolsPending: pending });
@@ -43,13 +64,15 @@ async function withBuilder(session, platformIds, action) {
     finally { active.delete(session); }
 }
 
-export async function prepareCases(session, { platformId, platformIds = platformId === undefined ? [] : [platformId] } = {}) {
+export async function prepareCases(session, {
+    platformId, platformIds = platformId === undefined ? [] : [platformId], signal, formChecks,
+} = {}) {
     if (!Array.isArray(platformIds) || new Set(platformIds).size !== platformIds.length
         || platformIds.some(id => typeof id !== 'string' || !identifier.test(id))) throw new Error('BUILDER_PLATFORMS_INVALID');
     const requested = [...platformIds];
-    return withBuilder(session, requested, async builder => {
-        const report = await observeBuilder({ ...builder, platformIds: requested });
-        if (report.status === 'failed') return { ...report, cases: [] };
+    return withBuilder(session, requested, signal, async builder => {
+        const report = await observeBuilder({ ...builder, platformIds: requested, signal, formChecks });
+        if (report.status === 'failed' || report.status === 'stopped') return { ...report, cases: [] };
         if (!report.tasks.unchanged || !['passed', 'not-needed'].includes(report.restoration.status))
             return { ...report, status: 'failed', error: 'BUILD_PREPARATION_AUDIT_FAILED', cases: [] };
         const cases = report.platforms.filter(row => row.status === 'read').map(row => {
@@ -61,6 +84,33 @@ export async function prepareCases(session, { platformId, platformIds = platform
             };
         });
         return { ...report, cases };
+    });
+}
+
+export async function prepareVersionBuild(session, { targetItemId, expectedTarget, signal } = {}) {
+    if (typeof targetItemId !== 'string' || !targetItemId.trim()
+        || typeof expectedTarget?.version !== 'string' || typeof expectedTarget?.projectPath !== 'string') {
+        throw new Error('BUILD_VERSION_TARGET_REQUIRED');
+    }
+    let report = { status: 'failed', buildSubmitted: false, identity: {
+        creatorVersion: session.version, projectPath: session.project,
+    } };
+    let holdReason;
+    if (session.status().state !== 'connected' || session.version !== expectedTarget.version || session.project !== expectedTarget.projectPath) {
+        holdReason = 'BUILD_CASE_TARGET_CHANGED';
+    } else if (!signal?.aborted) {
+        try {
+            report = await prepareCases(session, { signal });
+        } catch (error) {
+            report.error = error?.message || String(error);
+            if (error?.outcome === 'unknown' || report.error === 'BUILDER_EXECUTOR_BUSY' || session.status().state !== 'connected') {
+                holdReason = report.error;
+            }
+        }
+        if (session.status().state !== 'connected') holdReason ||= 'Builder 会话已断开';
+    }
+    return automaticVersion.prepareAutomaticVersion(report, {
+        targetItemId, expectedTarget, makeExecution: createCaseExecution, stopped: signal?.aborted, holdReason,
     });
 }
 
@@ -104,8 +154,8 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
         if (target && (target.version !== session.version || target.projectPath !== session.project)) {
             throw new Error('BUILD_CASE_TARGET_CHANGED');
         }
-        const report = await withBuilder(session, selections.map(row => row.platform.platformId), async builder => observeBuilder({
-            ...builder, selections, run: { id: randomUUID(), signal, onProgress },
+        const report = await withBuilder(session, selections.map(row => row.platform.platformId), signal, async builder => observeBuilder({
+            ...builder, selections, signal, run: { id: randomUUID(), signal, onProgress },
             build: (builder.host.version.startsWith('2.') ? buildAdapter2.createBuildSession : createBuildSession)(
                 builder.host.projectPath, builder.builder),
         }));

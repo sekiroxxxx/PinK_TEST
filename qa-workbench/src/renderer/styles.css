@@ -397,6 +397,14 @@ nav button.active {
   display: flex;
   gap: 8px;
 }
+.path-input > input {
+  flex: 1;
+  min-width: 0;
+}
+.path-input > button {
+  flex: none;
+  white-space: nowrap;
+}
 .form-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

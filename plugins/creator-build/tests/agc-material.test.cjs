@@ -193,7 +193,8 @@ test('a newly registered platform generates fields from the Builder model and re
     }, [
         modelField('enabled', 'boolean'), modelField('caption', 'text'),
         modelField('quality', 'select', { choices: [{ value: 1, label: 'Normal' }, { value: 2, label: 'High' }] }),
-        modelField('orientation', 'object', { properties: { portrait: { kind: 'boolean' }, landscape: { kind: 'boolean' } } }),
+        modelField('orientation', 'object', { properties: { portrait: { kind: 'boolean' },
+            landscape: { kind: 'boolean', readonly: true } } }),
     ]);
     const field = (id, controlType, label) => ({ id, controlType, label, visible: true, editable: true });
     const controls = [
@@ -205,7 +206,7 @@ test('a newly registered platform generates fields from the Builder model and re
         field('custom-import', 'button', 'Special import'),
     ];
     let active, menuOpen = false, pendingPath, imported = false;
-    const opened = [], stateReads = [], preflights = [];
+    const opened = [], stateReads = [], preflights = [], formReads = [];
     const rootFrame = {
         childFrames: () => [],
         evaluate: async () => undefined,
@@ -239,7 +240,10 @@ test('a newly registered platform generates fields from the Builder model and re
                 ] }),
                 async evaluateAll() {
                     if (selector === '.platform-card') return [];
-                    assert.match(selector, /input\[id\]/);
+                    formReads.push(selector);
+                    if (!selector.includes('input[id]')) {
+                        return { fields: controls.filter(control => selector.includes('[id=' + JSON.stringify(control.id) + ']')) };
+                    }
                     return { fields: active === platform ? [...controls, field(agcConfigControl, 'text', 'Service material')] : controls };
                 },
                 async click() {
@@ -266,6 +270,7 @@ test('a newly registered platform generates fields from the Builder model and re
         builder: {
             getSupportedPlatforms: async () => platforms.map(row => row.id),
             getPlatformBuildSchema: async id => schemaFor(id),
+            getPlatformFormObservation: async id => ({ schema: schemaFor(id), hasModel: true }),
             async readAgcConfig(id) {
                 stateReads.push(id);
                 return imported ? { valid: true, path: destination } : { valid: false };
@@ -290,6 +295,8 @@ test('a newly registered platform generates fields from the Builder model and re
     assert.equal(preparation.buildSubmitted, false);
     assert.equal(preparation.tasks.unchanged, true);
     const [prepared] = preparation.platforms;
+    assert.equal(prepared.form.source, 'builder-form-model');
+    assert.deepEqual(formReads, []);
     assert.deepEqual(prepared.editableFields.map(({ key, control }) => [key, control]), [
         ['packages.fixture-settings.enabled', 'toggle'],
         ['packages.fixture-settings.caption', 'text'],
@@ -297,10 +304,29 @@ test('a newly registered platform generates fields from the Builder model and re
         ['packages.fixture-settings.orientation.portrait', 'toggle'],
     ]);
     assert.deepEqual(prepared.editableFields[2].choices, [{ value: 1, label: 'Normal' }, { value: 2, label: 'High' }]);
-    assert.ok(prepared.fieldDiagnostics.some(row => row.id === 'custom-import' && row.reason === 'FIELD_BINDING_UNVERIFIED'));
     assert.ok(prepared.fieldDiagnostics.some(row => row.key === 'packages.fixture-settings.orientation.landscape'
         && row.reason === 'FIELD_NOT_EDITABLE'));
     assert.deepEqual(stateReads, []);
+
+    const orientation = 'packages.fixture-settings.orientation.';
+    const checked = await observeBuilder({ ...session, platformIds: [platform.id, other.id], formChecks: [
+        { id: 'orientation-toggles', required: true, controlKeys: [orientation + 'portrait', orientation + 'reverse'],
+            appliesTo: ({ identity, platform: current }) => identity.projectPath === projectPath && current.platformId === platform.id,
+            verify: ({ form }) => ['portrait', 'reverse'].some(key =>
+                !form.fields.some(field => field.key === orientation + key && field.visible)) ? 'Fixture toggle missing' : undefined },
+        { id: 'portrait', appliesTo: ({ platform: current }) => current.platformId === platform.id,
+            controlKeys: [orientation + 'portrait'], verify: ({ form }) =>
+                form.fields.some(field => field.key === orientation + 'portrait' && field.visible) ? undefined : 'Portrait missing' },
+        { id: 'advisory', appliesTo: ({ platform: current }) => current.platformId === other.id, verify: () => 'Advisory only' },
+    ] });
+    assert.equal(checked.status, 'partial');
+    assert.equal(checked.platforms[0].reason, 'Fixture toggle missing');
+    assert.equal(checked.platforms[0].editableFields.length, 0);
+    assert.deepEqual(checked.platforms[0].formChecks[1], { id: 'portrait', required: false, status: 'passed' });
+    assert.equal(checked.platforms[1].status, 'read');
+    assert.deepEqual(checked.platforms[1].formChecks, [{ id: 'advisory', required: false, status: 'failed', reason: 'Advisory only' }]);
+    assert.equal(checked.tasks.unchanged, true);
+    assert.deepEqual(formReads, ['.builder-form-page,[id="field-package:fixture-settings:orientation-portrait"]']);
 
     const execution = await observeBuilder({ ...session, run: { id: 'registered-fixture' },
         selections: platforms.map(({ id, categoryId }) => ({

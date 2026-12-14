@@ -43,6 +43,7 @@ const autoPage = z.union([
     pluginId: z.string(),
     id: z.string(),
     back: autoEntry,
+    versionItemId: z.string().optional(),
   }),
 ]);
 const manualPage = z.union([
@@ -118,7 +119,7 @@ export function storePositions(positions: WorkPositions) {
   });
 }
 export function moduleOf(page: Page): WorkModule | undefined {
-  if (page.kind === "records") return;
+  if (page.kind === "records" || page.kind === "automation-report") return;
   return page.kind === "automation-entry" || page.kind === "automation-run"
     ? "automatic"
     : "manual";

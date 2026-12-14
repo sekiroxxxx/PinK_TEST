@@ -264,7 +264,7 @@ test('a missing game list leaves other platform fields available and reports the
         sessions: { async acquire() { return { status: () => ({ actualVersion: '3.8.7' }) }; }, async release() {} },
         prepare: async () => ({
             identity: { creatorVersion: '3.8.7', projectPath: dir },
-            status: 'passed',
+            status: 'passed', buildSubmitted: false,
             platforms: [{ id: 'openpaas', status: 'read',
                 fieldDiagnostics: [{ key: gameKey, reason: 'OPENPAAS_GAMES_UNAVAILABLE' }] }],
             cases: [{ title: 'SUD', platform, steps: [],
@@ -328,7 +328,7 @@ test('a saved dynamic definition accepts boolean false after reopening and binds
         sessions: { async acquire(value) { acquired.push(value); return { status: () => ({ actualVersion: '3.8.7' }) }; },
             async release() { return { actualVersion: '3.8.7', projectPath: dir, state: 'disconnected', processState: 'running' }; },
             async shutdown() {} },
-        prepare: async () => ({ identity, status: 'passed', platforms: [{ id: 'web-desktop', status: 'read' }],
+        prepare: async () => ({ identity, status: 'passed', buildSubmitted: false, platforms: [{ id: 'web-desktop', status: 'read' }],
             cases: [{ title: 'Web 桌面端', platform,
                 editableFields: [{ id: 'md5', control: 'toggle', label: 'MD5 缓存' }, { id: 'name', control: 'text', label: '游戏名称' }],
                 steps: [{ purpose: 'name', target: 'selftest' }] }] }),

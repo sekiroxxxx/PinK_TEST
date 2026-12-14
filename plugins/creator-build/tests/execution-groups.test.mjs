@@ -13,6 +13,8 @@ import { WorkbenchSession } from '../plugin/session.mjs';
 import { createPlugin } from '../plugin/index.mjs';
 import creator2Build from '../executor/adapters/creator2/frozen-build.js';
 import observation from '../executor/core/execution/builder-observation.js';
+import submission from '../executor/core/execution/task-submission.js';
+import { assertBuilderIdle } from '../executor/index.mjs';
 
 const platform = { categoryId: 'native', platformId: 'web-desktop' };
 const width = 'packages.web-desktop.resolution.designWidth';
@@ -96,17 +98,36 @@ test('multi-version execution freezes version order and separates identical nati
     assert.deepEqual(plan.preview.expectedItems.map(item => item.targetItemId), ['A','B']);
     const task = newTask(plan, '0.1.0');
     const directory = join(root, 'archive');
-    const sessions = {
-        async acquire(target, _taskId, { targetItemId }) {
-            sequence.push('open-' + targetItemId);
-            this.current = targetItemId;
-            return { status: () => ({ actualVersion: target.version, projectPath: target.projectPath, state: 'connected' }) };
-        },
-        async closeCurrent() { sequence.push('close-' + this.current); return { state: 'closed' }; },
-        async finishDashboard() {},
-    };
+    const replacedProject = join(root, 'old-A');
+    const newerProject = versions[0].projectPath;
+    await mkdir(replacedProject);
+    const oldPid = 201, newPid = 202;
+    const sessions = new WorkbenchSession({ assertIdle: async () => {}, async direct({ version, projectPath, versionItemId }) {
+        const label = projectPath === replacedProject ? 'old-A' : versionItemId;
+        const pid = projectPath === replacedProject ? oldPid : projectPath === newerProject ? newPid : 203;
+        sequence.push('open-' + label);
+        let state = 'connected';
+        const status = () => ({ actualVersion: version, projectPath, state, pid });
+        return {
+            status,
+            async connect() { state = 'connected'; return this; },
+            async disconnect() { sequence.push('disconnect-' + label); state = 'disconnected'; return status(); },
+            async close() { sequence.push('close-' + label); state = 'closed'; return status(); },
+        };
+    } });
+    const retained = await sessions.acquire({ ...versions[0], projectPath: replacedProject }, 'prepare-old-A',
+        { targetItemId: 'A', requestId: 'read-old-A' });
+    await sessions.release();
+    await sessions.acquire(versions[0], 'prepare-new-A', { targetItemId: 'A', requestId: 'read-new-A' });
+    await sessions.release();
+    sequence.length = 0;
     await executeVersions({ task, directory, abort: new AbortController() }, plan, sessions, [], () => {});
-    assert.deepEqual(sequence, ['open-A','close-A','open-B','close-B']);
+    assert.deepEqual(sequence, ['disconnect-A','open-B','disconnect-B','close-A','close-B']);
+    assert.equal(retained.status().state, 'disconnected');
+    assert.deepEqual(task.actualTarget.versionItems.map(row => [row.projectPath, row.pid, row.cleanupState]), [
+        [newerProject, newPid, 'closed'],
+        [versions[1].projectPath, 203, 'closed'],
+    ]);
     assert.equal(task.outcome, 'passed');
     assert.deepEqual(task.groups.map(group => [group.targetItemId, group.nativeTasks[0].id]), [['A','42'],['B','42']]);
     for (const group of task.groups) {
@@ -115,7 +136,7 @@ test('multi-version execution freezes version order and separates identical nati
     }
 });
 
-test('preparing another version reports the prior owned window closed, including when the new launch fails', async () => {
+test('a failed switch leaves the earlier preparation available on its original PID', async () => {
     const transitions = [];
     const target = id => ({ version: id === 'A' ? '2.4.12' : '3.8.7', projectPath: '/' + id, launchMode: 'direct' });
     const sessions = new WorkbenchSession({ assertIdle: async () => {}, direct: async options => {
@@ -131,15 +152,70 @@ test('preparing another version reports the prior owned window closed, including
             async handoff() { assert.fail('The previous preparation must remain available for execution'); },
         };
     } });
-    await sessions.acquire(target('A'), 'prepare-a', { targetItemId: 'A', requestId: 'request-a' });
+    const a = await sessions.acquire(target('A'), 'prepare-a', { targetItemId: 'A', requestId: 'request-a' });
     await sessions.release();
     await assert.rejects(sessions.acquire(target('B'), 'prepare-b', { targetItemId: 'B', requestId: 'request-b' }), /blocked/);
-    assert.deepEqual(sessions.releasedTarget, { targetItemId: 'A', requestId: 'request-a', state: 'closed', processState: 'closed', pid: 42 });
-    assert.deepEqual(transitions, ['open A', 'close A', 'open B']);
+    assert.equal(a.status().state, 'disconnected');
+    assert.equal(await sessions.acquire(target('A'), 'configure-android'), a);
+    await sessions.release();
+    assert.equal(await sessions.acquire(target('A'), 'build-a', { targetItemId: 'A', retainWindow: true }), a);
+    assert.equal(a.status().pid, 42);
+    assert.deepEqual(transitions, ['open A', 'open B']);
+});
+
+test('tool setup and subsequent preparation share one verified window through round cleanup', async () => {
+    const calls = [];
+    const sessions = new WorkbenchSession({ async direct() {
+        calls.push('open');
+        let state = 'connected';
+        const status = () => ({ state, pid: 123 });
+        return {
+            status, async connect() { calls.push('verify'); state = 'connected'; return this; },
+            async disconnect() { state = 'disconnected'; return status(); },
+            async close() { calls.push('close'); state = 'closed'; return status(); },
+        };
+    }, assertIdle: async () => calls.push('idle') });
+    const target = { launchMode: 'direct', creatorPath: '/creator', version: '3.8.7', projectPath: '/qa' };
+    const tools = await sessions.acquire(target, 'configure-android');
+    await sessions.release();
+    const prepared = await sessions.acquire(target, 'prepare', { targetItemId: 'A', requestId: 'read' });
+    assert.equal(prepared, tools);
+    assert.deepEqual(calls, ['open', 'verify']);
+    await sessions.release();
+    const automatic = await sessions.acquire(target, 'automatic', { targetItemId: 'A', retainWindow: false });
+    assert.equal(automatic, prepared);
+    await sessions.closeCurrent();
+    assert.deepEqual(calls, ['open', 'verify', 'verify', 'verify', 'idle', 'close']);
+});
+
+test('a detached version can be handed to QA and is excluded from later cleanup', async () => {
+    const target = id => ({ version: '3.8.7', projectPath: '/' + id, launchMode: 'direct' });
+    const closed = [];
+    const sessions = new WorkbenchSession({ assertIdle: async () => {}, async direct({ versionItemId, projectPath, version }) {
+        let state = 'connected';
+        const status = () => ({ state, actualVersion: version, projectPath, pid: versionItemId === 'A' ? 42 : 43 });
+        return {
+            status,
+            async connect() { state = 'connected'; return this; },
+            async disconnect() { state = 'disconnected'; return status(); },
+            async handoff() { state = 'handed-off'; return status(); },
+            async close() { closed.push(versionItemId); state = 'closed'; return status(); },
+        };
+    } });
+    const a = await sessions.acquire(target('A'), 'prepare-a', { targetItemId: 'A', requestId: 'read-a' });
+    await sessions.release();
+    const b = await sessions.acquire(target('B'), 'prepare-b', { targetItemId: 'B', requestId: 'read-b' });
+    await sessions.release();
+    const handedOff = await sessions.openVersionItem({ ...target('A'), versionItemId: 'qa-a' }, 'qa-session', () => {});
+    assert.equal(handedOff.status().pid, a.status().pid);
+    assert.equal((await handedOff.handoff()).state, 'handed-off');
+    await sessions.closeRetainedVersions(new Map([['A', a], ['B', b]]), () => {});
+    assert.equal(a.status().state, 'handed-off');
+    assert.deepEqual(closed, ['B']);
 });
 
 for (const initialState of ['active', 'idle']) {
-    test('version preparation preserves a running native task when A starts ' + initialState, async t => {
+    test('version preparation retains both windows and guards explicit closure when A starts ' + initialState, async t => {
         const root = await mkdtemp(join(tmpdir(), 'creator-switch-queue-'));
         t.after(() => rm(root, { recursive: true, force: true }));
         const transitions = [];
@@ -147,7 +223,7 @@ for (const initialState of ['active', 'idle']) {
         await Promise.all(Object.values(projects).map(path => mkdir(path)));
         const versionOfA = initialState === 'active' ? '3.8.7' : '2.4.12';
         let queueState = initialState;
-        let a;
+        let a, b;
         const readQueue = () => ({ free: queueState === 'idle', tasks: queueState === 'active'
             ? [{ id: 'native-job', state: 'processing', type: 'build' }] : [] });
         const sessions = new WorkbenchSession({ direct: async options => {
@@ -162,7 +238,7 @@ for (const initialState of ['active', 'idle']) {
                 transitions.push('probe A');
                 return readQueue();
             };
-            const panel = { async evaluate() { return true; }, mainFrame: () => ({ evaluate: probe }) };
+            const panel = { async evaluate() { return 'ready'; }, mainFrame: () => ({ evaluate: probe }) };
             const creator = {
                 status, version, project: projectPath,
                 browser: { contexts: () => [{ pages: () => [panel] }] },
@@ -175,6 +251,7 @@ for (const initialState of ['active', 'idle']) {
                 async close() { transitions.push('close ' + id); state = 'closed'; return status(); },
             };
             if (id === 'A') a = creator;
+            else b = creator;
             return creator;
         } });
         const plugin = createPlugin({ outputDirectory: root }, { sessions, async prepare(session) {
@@ -185,7 +262,7 @@ for (const initialState of ['active', 'idle']) {
                 assert.equal(report.tasks.idle, false);
                 return { ...report, cases: [] };
             }
-            return { status: 'passed', identity, cases: [{ platform, title: 'Web Desktop', steps: [], editableFields: [] }],
+            return { status: 'passed', buildSubmitted: false, identity, cases: [{ platform, title: 'Web Desktop', steps: [], editableFields: [] }],
                 tasks: { idle: true, unchanged: true } };
         } });
         const prepare = (id, requestId) => plugin.prepareCases({ chainId: 'build', targetItemId: id, requestId,
@@ -194,24 +271,30 @@ for (const initialState of ['active', 'idle']) {
         assert.equal(first.status, initialState === 'active' ? 'failed' : 'ready');
         assert.equal(Boolean(first.dispatchHold), initialState === 'active');
         queueState = 'active';
-        const held = await prepare('B', 'request-b');
-        assert.equal(held.status, 'failed');
-        assert.match(held.dispatchHold.reason, /在途任务/);
-        assert.equal(held.actualTarget?.releasedTarget, undefined);
+        const second = await prepare('B', 'request-b');
+        assert.equal(second.status, 'ready');
         assert.equal(a.status().state, 'disconnected');
-        assert.deepEqual(transitions, ['open A', 'probe A']);
-
+        assert.equal(b.status().state, 'disconnected');
+        assert.deepEqual(transitions, ['open A', 'open B']);
         queueState = 'idle';
-        const retried = await prepare('B', 'retry-b');
-        assert.equal(retried.status, 'ready');
-        assert.equal(retried.dispatchHold, undefined);
-        assert.deepEqual(retried.actualTarget.releasedTarget,
-            { targetItemId: 'A', requestId: 'request-a', state: 'closed', processState: 'closed', pid: 42 });
-        assert.deepEqual(transitions, ['open A', 'probe A', 'probe A', 'close A', 'open B']);
+        const back = await prepare('A', 'request-back');
+        assert.equal(back.status, 'ready');
+        assert.equal(back.actualTarget.pid, first.actualTarget.pid);
+        assert.equal(b.status().processState, 'running');
+        queueState = 'active';
+        await assert.rejects(sessions.closeRetainedVersions(new Map([['A', a]]), () => assert.fail('A is still in use')), /在途任务/);
+        assert.equal(a.status().processState, 'running');
+        queueState = 'idle';
+        await sessions.closeRetainedVersions(new Map([['A', a]]), (id, status) => {
+            assert.equal(id, 'A');
+            assert.equal(status.state, 'closed');
+        });
+        assert.equal(b.status().processState, 'running');
+        assert.deepEqual(transitions, ['open A', 'open B', 'probe A', 'probe A', 'close A']);
     });
 }
 
-test('an unreadable Builder queue keeps the previous Creator window and pauses dispatch', async () => {
+test('an unreadable Builder queue keeps the window and pauses explicit recovery', async () => {
     let state = 'connected';
     const creator = {
         version: '3.8.7', status: () => ({ state }),
@@ -227,10 +310,9 @@ test('an unreadable Builder queue keeps the previous Creator window and pauses d
     const target = { version: '3.8.7', projectPath: '/A', launchMode: 'direct' };
     await sessions.acquire(target, 'prepare', { targetItemId: 'A', requestId: 'first' });
     await sessions.release();
-    await assert.rejects(sessions.acquire({ ...target, projectPath: '/B' }, 'prepare', { targetItemId: 'B', requestId: 'second' }),
+    await assert.rejects(sessions.closeRetainedVersions(new Map([['A', creator]]), () => assert.fail('A cannot be recovered yet')),
         { outcome: 'unknown', message: /queue read failed/ });
     assert.equal(state, 'disconnected');
-    assert.equal(sessions.releasedTarget, undefined);
     assert.match(sessions.uncertain, /queue read failed/);
 });
 
@@ -246,7 +328,22 @@ test('Creator 2 first saves an empty project history without changing the task a
     assert.notDeepEqual(creator2Build.readNative(project, 0), original);
 });
 
-for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees']) {
+test('a Creator 2 window without a Builder panel still checks the project history before close', async t => {
+    const project = await mkdtemp(join(tmpdir(), 'creator-no-panel-'));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const page = { async evaluate() { return 'absent'; } };
+    const session = { version: '2.4.12', project, status: () => ({ state: 'connected' }), page,
+        browser: { contexts: () => [{ pages: () => [page] }] } };
+    await assertBuilderIdle(session);
+    await mkdir(join(project, 'local'));
+    const profile = join(project, 'local', 'builder.json');
+    await writeFile(profile, JSON.stringify({ buildHistory: [{ targets: [{ taskId: 'busy', status: 'building' }] }] }));
+    await assert.rejects(assertBuilderIdle(session), { code: 'OBSERVATION_TASK_STATE_UNSAFE' });
+    await writeFile(profile, '{');
+    await assert.rejects(assertBuilderIdle(session), SyntaxError);
+});
+
+for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees', 'API lost task', 'API catches up']) {
     test('Creator 2 reconciles a full native build history: ' + scenario, async t => {
         const project = await realpath(await mkdtemp(join(tmpdir(), 'creator-history-retention-')));
         t.after(() => rm(project, { recursive: true, force: true }));
@@ -264,6 +361,14 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees']
         if (scenario === 'changed retained') retained[0].targets[0].distPath = 'build/changed';
         const after = [newest, ...retained];
         let apiHistory = history;
+        let elapsed = 0;
+        const follow = submission.followSubmittedTask;
+        t.mock.method(submission, 'followSubmittedTask', input => follow({ ...input, now: () => elapsed,
+            confirmationMs: 3000, pause: async ms => {
+                elapsed += ms;
+                if (elapsed > 4000) throw new Error('Settlement deadline was not enforced');
+                if (scenario === 'API catches up') apiHistory = after;
+            } }));
         const saveHistory = (groups, buildRunNextId) => writeFile(profile, JSON.stringify({ buildHistory: groups, buildRunNextId }));
         await saveHistory(history, 51);
         let submissions = 0;
@@ -274,6 +379,7 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees']
                 submissions++;
                 await saveHistory(after, 52);
                 apiHistory = scenario === 'API disagrees' ? [newest, ...history] : after;
+                if (['API lost task', 'API catches up'].includes(scenario)) apiHistory = retained;
                 await writeFile(join(output, 'index.html'), '<title>new build</title>');
             },
         };
@@ -305,7 +411,16 @@ for (const scenario of ['oldest', 'middle', 'changed retained', 'API disagrees']
         });
         const result = report.execution?.cases[0];
         assert.equal(submissions, 1, report.error || result?.reason);
-        if (scenario === 'oldest') {
+        if (scenario === 'API lost task') {
+            assert.equal(elapsed, 3000);
+            assert.equal(result.outcome, 'unknown');
+            assert.equal(result.reason, 'BUILD_TASK_TERMINAL_UNCONFIRMED');
+            assert.equal(result.task.id, 'new-native-task');
+            assert.equal(result.task.nativeState, 'success');
+            assert.equal(result.task.apiState, undefined);
+            assert.equal(result.submission.status, 'submitted');
+            assert.equal(report.execution.status, 'halted');
+        } else if (scenario === 'oldest' || scenario === 'API catches up') {
             assert.equal(report.status, 'passed', result.reason);
             assert.equal(report.tasks.idle, true);
             assert.deepEqual(report.tasks.newNativeIds, ['new-native-task']);

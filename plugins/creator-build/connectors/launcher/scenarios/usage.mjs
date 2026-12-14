@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { lstatSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import vm from 'node:vm';
 import { mock, test } from 'node:test';
+import * as playwright from 'playwright-core';
 import { cdpArgs, LaunchError } from '../common.mjs';
 import * as mac from '../macos.mjs';
 
@@ -22,9 +23,10 @@ mock.module(new URL('../macos.mjs', import.meta.url), {
   },
 });
 mock.module('playwright-core', {
-  namedExports: { chromium: { connectOverCDP: (endpoint, options) => machine.connect(endpoint, options) } },
+  namedExports: { ...playwright, chromium: { connectOverCDP: (endpoint, options) => machine.connect(endpoint, options) } },
 });
 const { startCreator, startDashboard } = await import('../index.mjs');
+const { createPlugin } = await import('../../../plugin/index.mjs');
 
 async function fixture(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'creator-cdp-scenario-'));
@@ -35,6 +37,7 @@ async function fixture(t) {
   const dash = app('dash', 'CocosDashboard', '2.2.2');
   const two = app('2.4.12', 'CocosCreator', '2.4.12');
   const three = app('3.8.7', 'CocosCreator', '3.8.7');
+  await Promise.all([dash, two, three].map(install => mkdir(install.appPath, { recursive: true })));
   async function project(major, p = join(root, 'fixture-' + major), declared) {
     await mkdir(join(p, 'assets'), { recursive: true });
     const file = major === 2 ? 'project.json' : 'package.json';
@@ -146,6 +149,7 @@ async function fixture(t) {
     const location = new URL(url);
     if (location.hostname === 'creator-api.cocos.com') {
       const version = location.searchParams.get('creator_version');
+      if (state.giLookupFails) throw new Error('catalogue offline');
       const item = {
         name: 'GI 游戏模板', uuid: 'template-' + version, project_uuid: 'project-' + version,
         supported_editor: version, download_url: 'https://download-cn.cocos.com/' + version + '.zip',
@@ -200,7 +204,8 @@ async function fixture(t) {
             if (state.uncertainCreate) return cb(new Error('native reply lost'));
             const p = join(options.path, options.name);
             const is3 = options.version === three.version;
-            project(is3 ? 3 : 2, p, is3 ? '3.5.2' : two.version).then(() => {
+            Promise.resolve().then(() => state.beforeNativeCreation?.()).then(() =>
+              project(is3 ? 3 : 2, p, is3 ? '3.5.2' : two.version)).then(() => {
               registeredProjects.set(p, options.version);
               generated.add(p);
               cb(null, { flag: 'success' });
@@ -279,6 +284,90 @@ test('QA supplies one Creator executable and receives its project session', asyn
   assert.equal(session.version, f.two.version);
   await session.disconnect();
   assert.ok(f.processTable.some(p => p.pid === session.pid));
+});
+
+test('the workbench plugin creates once without opening Creator and saves a receipt for first launch', async t => {
+  const f = await fixture(t);
+  const context = { dataDirectory: join(f.root, 'data'), outputDirectory: join(f.root, 'output') };
+  let opened;
+  const plugin = createPlugin(context, { prepare: async session => {
+    opened = session;
+    return { identity: { creatorVersion: session.version }, cases: [], platforms: [], status: 'passed' };
+  } });
+  t.after(async () => {
+    await opened?.close();
+    await plugin.shutdown();
+  });
+  const target = { launchMode: 'dashboard', dashboardPath: f.dash.appPath, creatorPath: f.three.appPath, version: f.three.version };
+  const request = {
+    requestId: 'create-a', targetItemId: 'creator-a', ...target, template: 'gi', parentDirectory: f.root, projectName: 'QA_GI_387',
+  };
+  const act = (actionId, input) => plugin.setupAction({ chainId: 'build', actionId, input });
+  f.state.missingGiFor = f.three.version;
+  assert.equal((await act('listProjectTemplates', target)).items[1].values.status, 'unavailable');
+  f.state.giLookupFails = true;
+  assert.equal((await act('listProjectTemplates', target)).items[1].values.status, 'unknown');
+  f.state.giLookupFails = false;
+  f.state.missingGiFor = null;
+  assert.equal((await act('listProjectTemplates', target)).items[1].values.status, 'available');
+
+  const nativeStarted = Promise.withResolvers(), releaseCreation = Promise.withResolvers();
+  f.state.beforeNativeCreation = () => {
+    nativeStarted.resolve();
+    return releaseCreation.promise;
+  };
+  const creating = act('createProject', request);
+  await nativeStarted.promise;
+  try {
+    const pending = await act('getProjectCreationStatus', { requestId: request.requestId });
+    assert.equal(pending.items[0].values.status, 'creating');
+    assert.deepEqual(await act('createProject', request), pending);
+  } finally { releaseCreation.resolve(); }
+  const response = await creating;
+  const created = response.items[0].values;
+  const projectPath = join(f.root, 'QA_GI_387');
+  assert.deepEqual(created, { requestId: 'create-a', targetItemId: 'creator-a', status: 'created',
+    expectedProjectPath: projectPath, projectPath, version: '3.8.7', creationReceiptId: 'create-a' });
+  assert.equal(JSON.parse(await readFile(join(projectPath, 'package.json'), 'utf8')).creator.version, '3.5.2');
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 0);
+  assert.deepEqual(await act('createProject', request), response);
+  const [conflict] = (await act('createProject', { ...request, projectName: 'Other' })).items;
+  assert.equal(conflict.values.reasonCode, 'request_conflict');
+  const reopened = createPlugin(context);
+  assert.deepEqual(await reopened.setupAction({ chainId: 'build', actionId: 'getProjectCreationStatus',
+    input: { requestId: request.requestId } }), response);
+  const collision = (await act('createProject', { ...request, requestId: 'collision' })).items[0].values;
+  assert.equal(collision.reasonCode, 'destination_exists');
+  assert.equal(Object.hasOwn(collision, 'projectPath'), false);
+  const mismatch = await plugin.prepareCases({ chainId: 'build',
+    target: { ...target, projectPath: f.project3, creationReceiptId: created.creationReceiptId } });
+  assert.match(mismatch.diagnostics[0].reason, /建项回执/);
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 0);
+
+  await plugin.prepareCases({ chainId: 'build', target: { ...target, projectPath, creationReceiptId: created.creationReceiptId } });
+  assert.equal(opened.project, projectPath);
+  assert.equal(opened.version, target.version);
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 1);
+  assert.equal(f.events.filter(e => e[1] === 'lib-project:generateFromProduct').length, 1);
+});
+
+test('an uncertain native creation is recoverable by request ID without another dispatch', async t => {
+  const f = await fixture(t);
+  const context = { dataDirectory: join(f.root, 'data'), outputDirectory: join(f.root, 'output') };
+  const plugin = createPlugin(context);
+  t.after(() => plugin.shutdown());
+  const request = { requestId: 'lost-reply', template: 'gi', parentDirectory: f.root, projectName: 'QA_GI',
+    dashboardPath: f.dash.appPath, creatorPath: f.three.appPath, version: f.three.version };
+  f.state.uncertainCreate = true;
+  const first = await plugin.setupAction({ chainId: 'build', actionId: 'createProject', input: request });
+  assert.equal(first.items[0].values.status, 'unknown');
+  assert.equal(Object.hasOwn(first.items[0].values, 'projectPath'), false);
+  assert.deepEqual(await plugin.setupAction({ chainId: 'build', actionId: 'createProject', input: request }), first);
+  const reopened = createPlugin(context);
+  assert.deepEqual(await reopened.setupAction({ chainId: 'build', actionId: 'getProjectCreationStatus',
+    input: { requestId: request.requestId } }), first);
+  assert.equal(f.events.filter(e => e[1] === 'lib-project:generateFromProduct').length, 1);
+  assert.equal(f.events.filter(e => e[0] === 'dashboard-open').length, 0);
 });
 
 test('QA lists registrations, adds a path, and gets two independent Dashboard sessions', async t => {

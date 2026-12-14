@@ -23,6 +23,7 @@ const creatorTaskStates: Record<string, string> = {
   processing: "构建中",
   running: "构建中",
   success: "成功",
+  passed: "成功",
   failed: "失败",
   stopped: "已停止",
   canceled: "已取消",
@@ -31,7 +32,7 @@ const creatorTaskStates: Record<string, string> = {
 const needsAttention = (status: string) =>
   ["failed", "blocked", "unknown"].includes(status);
 
-function ResultFacts({
+export function ResultFacts({
   checks = [],
   nativeTasks = [],
   evidence = [],

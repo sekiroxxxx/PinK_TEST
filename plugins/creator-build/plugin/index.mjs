@@ -1,19 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
-import { prepareCases as observeCases, configureAndroidTools } from '../executor/index.mjs';
+import { prepareCases as observeCases, configureAndroidTools, prepareVersionBuild } from '../executor/index.mjs';
 import openPaasGame from '../executor/core/configuration/openpaas-game.js';
 import androidApiLevel from '../executor/core/configuration/android-api-level.js';
 import history from '../executor/core/evidence/history-checks.js';
+import dispatch from '../executor/core/execution/dispatch-order.js';
 import { inspectAndroidToolPaths, androidToolsResult } from '../executor/adapters/creator3/android-tools.mjs';
 import { androidToolsAction, chainId, pluginId, definitionFor, describe, normalizeTarget, preparePreview } from './cases.mjs';
-import { activeQueueReason, WorkbenchSession } from './session.mjs';
+import { activeQueueReason, CreatorSessions } from '../executor/session.mjs';
 import { applyProgress, applyReport, archivedDetail, archivedTask, newTask, writeJson } from './results.mjs';
 import { connectChain, connectionPreview } from './connect-definition.mjs';
 import { ConnectionRun, newConnectTask } from './connect-run.mjs';
 import { executeGroups } from './group-execution.mjs';
 import { previewVersions } from './version-preview.mjs';
 import { executeVersions } from './version-execution.mjs';
+import { projectCreationActions } from './project-creation.mjs';
+import { previewAutomaticBuild } from './automatic-build.mjs';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -22,7 +25,7 @@ function actualTarget(sessionStatus) {
     return { actualVersion, projectPath, state, processState, pid };
 }
 
-export function createPlugin(context, { sessions = new WorkbenchSession(), prepare = observeCases } = {}) {
+export function createPlugin(context, { sessions, prepare = observeCases, prepareVersion = prepareVersionBuild } = {}) {
     const previews = new Map(), runs = new Map();
     let busy, shuttingDown = false;
     function claim() {
@@ -30,6 +33,15 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         busy = {};
         return busy;
     }
+    sessions ??= new CreatorSessions({ projectReceipt: (id, target) => projectCreation.receipt(id, target) });
+    const projectCreation = projectCreationActions({
+        dataDirectory: context.dataDirectory, sessions,
+        async exclusive(action) {
+            const owner = claim();
+            owner.done = Promise.resolve().then(action);
+            try { return await owner.done; } finally { busy = undefined; }
+        },
+    });
 
     async function prepareDefinitions({ chainId: chain, target: input, targetItemId, requestId }) {
         if (chain !== chainId) throw new Error('未知的 Creator 链路');
@@ -47,11 +59,14 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                 const platforms = report.platforms || [];
                 const gameDiagnostic = platforms.find(row => row.id === 'openpaas' && row.status === 'read')
                     ?.fieldDiagnostics?.find(field => field.key === openPaasGame.gameKey);
-                const diagnostics = platforms.filter(row => row.status !== 'read').map(row => ({
-                    targetId: row.id, status: row.status === 'unavailable' ? 'not-applicable' : 'blocked', reason: row.reason || row.status,
-                }));
+                const diagnostics = report.preserveWindow
+                    ? [{ status: 'blocked', reason: platforms[0]?.reason || '请先完成当前 Builder 操作' }]
+                    : platforms.filter(row => row.status !== 'read').map(row => ({
+                        targetId: row.id, status: ['platform-not-registered', 'platform-hidden-on-os'].includes(row.reason)
+                            ? 'not-applicable' : 'blocked', reason: row.reason || row.status,
+                    }));
                 if (gameDiagnostic) diagnostics.push({ targetId: openPaasGame.gameKey, status: 'blocked',
-                    reason: 'OpenPaaS 游戏候选未就绪（' + gameDiagnostic.reason.split('\n')[0] + '）' });
+                    reason: openPaasGame.gameDiagnostic(gameDiagnostic.reason) });
                 const apiLevels = platforms.filter(row => row.status === 'read').flatMap(row =>
                     (row.fieldDiagnostics || []).filter(field => androidApiLevel.androidApiLevelControlId(field.key)).map(field => ({
                         targetId: row.id + ' / ' + field.key,
@@ -69,18 +84,14 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                 activeQueue = report.tasks?.error === history.activeQueueCode && !report.tasks.before;
                 const observationIssue = activeQueue ? activeQueueReason : report.error || report.tasks?.error;
                 if (observationIssue) diagnostics.push({ status: activeQueue ? 'blocked' : 'unknown', reason: observationIssue });
-                if (targetItemId && (report.tasks?.error || report.tasks?.idle === false || report.tasks?.unchanged === false
-                    || report.restoration?.status === 'failed')) {
-                    unsafe = activeQueue ? activeQueueReason
-                        : report.tasks?.error || report.restoration?.reason || 'Builder 准备后的任务状态待确认';
-                }
+                unsafe = activeQueue ? activeQueueReason : dispatch.preparationHold(report);
                 if ((!definitions.length || report.status !== 'passed') && !diagnostics.length)
                     diagnostics.push({ status: 'blocked', reason: '未完整取得所选平台的用例定义' });
                 result = { status: definitions.length ? (report.status === 'passed' && !diagnostics.length ? 'ready' : 'partial') : 'failed',
                     actualTarget: { ...report.identity, ...actualTarget(session.status()) }, definitions, diagnostics };
             } catch (error) {
                 session ||= error.session;
-                if (targetItemId && error.outcome === 'unknown') unsafe = error.message;
+                if (error.outcome === 'unknown') unsafe = error.message;
                 result = { status: 'failed', definitions: [], diagnostics: [{ status: error.outcome === 'unknown' ? 'unknown' : 'blocked', reason: error.message }] };
             }
             if (session) {
@@ -91,9 +102,6 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                     result.status = 'failed';
                     result.diagnostics.push({ status: 'unknown', reason: error.message });
                 }
-            }
-            if (targetItemId && sessions.releasedTarget) {
-                result.actualTarget = { ...result.actualTarget, releasedTarget: sessions.releasedTarget };
             }
             const holdReason = sessions.uncertain || unsafe;
             return { ...result, ...(targetItemId && { targetItemId, requestId,
@@ -108,17 +116,21 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         let report, unsafe, session;
         const artifacts = [];
         let writes = Promise.resolve();
-        function checkpoint() {
+        function checkpoint(required = false) {
             const snapshot = structuredClone(task);
-            writes = writes.then(() => writeJson(directory, 'task.json', snapshot)).catch(error => {
+            const write = writes.then(() => writeJson(directory, 'task.json', snapshot));
+            writes = write.catch(error => {
                 const message = '任务进度写入失败：' + error.message;
                 if (!task.errors.includes(message)) task.errors.push(message);
             });
+            if (required) return write;
         }
         try {
-            if (abort.signal.aborted) throw Object.assign(new Error('已停止本轮执行'), { outcome: 'stopped' });
+            if (abort.signal.aborted && !plan.preview.automaticPlan)
+                throw Object.assign(new Error('已停止本轮执行'), { outcome: 'stopped' });
             if (plan.targets) {
-                await executeVersions(state, plan, sessions, artifacts, checkpoint);
+                await executeVersions(state, plan, sessions, artifacts, checkpoint,
+                    plan.preview.automaticPlan && { projectCreation, prepareVersion });
             } else {
                 session = await sessions.acquire(plan.target, task.id);
                 task.actualTarget = actualTarget(session.status());
@@ -132,9 +144,7 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
                         checkpoint();
                     } });
                     task.actualTarget = { ...task.actualTarget, ...report.identity };
-                    applyReport(task, plan, report);
-                    if (report.buildSubmitted === null || report.tasks?.error || report.execution?.cases.some(row => row.outcome === 'unknown'))
-                        unsafe = task.errors[0] || '本次提交或归属状态不明';
+                    unsafe = applyReport(task, plan, report);
                 }
             }
         } catch (error) {
@@ -153,6 +163,7 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
             if (session && status) task.actualTarget = { ...task.actualTarget, ...actualTarget(status) };
         } catch (error) {
             task.lifecycle = 'unknown';
+            task.outcome = 'unknown';
             task.phase = { id: 'cleanup-unknown', label: '会话收尾待确认' };
             task.errors.push(error.message);
         }
@@ -206,6 +217,11 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         },
         prepareCases: prepareDefinitions,
         async setupAction({ chainId: chain, actionId, input }) {
+            if (chain === chainId) {
+                if (actionId === 'listProjectTemplates') return projectCreation.listTemplates(input);
+                if (actionId === 'createProject') return projectCreation.create(input);
+                if (actionId === 'getProjectCreationStatus') return projectCreation.status(input);
+            }
             if (chain === chainId && actionId === androidToolsAction) {
                 const inspected = await inspectAndroidToolPaths(input);
                 if (!inspected.requested.length) return androidToolsResult(inspected.rejected);
@@ -238,6 +254,11 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
             const request = structuredClone(input);
             if (request.chainId === 'connect') {
                 const plan = await connectionPreview(request);
+                if (plan.preview.canStart) previews.set(plan.preview.id, plan);
+                return structuredClone(plan.preview);
+            }
+            if (request.target.buildMode === 'automatic') {
+                const plan = await previewAutomaticBuild(request, projectCreation);
                 if (plan.preview.canStart) previews.set(plan.preview.id, plan);
                 return structuredClone(plan.preview);
             }
@@ -298,7 +319,8 @@ export function createPlugin(context, { sessions = new WorkbenchSession(), prepa
         async detail(id) {
             const state = runs.get(id);
             if (!state) return archivedDetail(context.outputDirectory, id);
-            return structuredClone({ task: state.task, ...(state.record && { record: state.record }), ...(state.queue && { actions: state.queue.actions() }),
+            return structuredClone({ task: state.task, ...(state.record && { record: state.record }),
+                ...(state.queue && !state.record && { actions: state.queue.actions() }),
                 logs: [state.task.phase.label, ...state.task.errors].join('\n') });
         },
         async taskAction(id, request) {

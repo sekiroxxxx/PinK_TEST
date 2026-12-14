@@ -4,6 +4,9 @@ import type { ReactNode } from "react";
 import type { AutomationTask, TaskDetail } from "@qa/automation-contracts";
 import { sameCreatorTarget, type BuildTarget } from "./buildStudioModel";
 import { targetQueueRows } from "./TargetQueueResults";
+import { buildTaskVersions, BuildVersionFacts } from "./BuildVersionTargets";
+import { BuildProgressPanel } from "./BuildProgress";
+import { creatorVersionProgress } from "./automaticBuildProgress";
 
 const sessionStates: Record<string, string> = {
   pending: "排队中",
@@ -311,6 +314,7 @@ function SessionQueue({
 export function DashboardSessionPanel({
   target,
   collectionId,
+  targetItemId,
   preparation,
   visible,
   recent,
@@ -319,11 +323,12 @@ export function DashboardSessionPanel({
 }: {
   target: BuildTarget;
   collectionId: string;
+  targetItemId?: string;
   preparation?: BuildTarget;
   visible: boolean;
   recent?: AutomationTask;
   tasks: AutomationTask[];
-  openTask: (task: AutomationTask) => void;
+  openTask: (task: AutomationTask, versionItemId?: string) => void;
 }) {
   const path = value(target.dashboardPath);
   const candidates =
@@ -331,6 +336,21 @@ export function DashboardSessionPanel({
     !tasks.some((t) => t.id === recent.id && t.pluginId === recent.pluginId)
       ? [recent, ...tasks]
       : tasks;
+  const versionByTask = new Map(
+    candidates.flatMap((task) => {
+      if (
+        task.pluginId !== "creator-build" ||
+        task.chainId !== "build" ||
+        task.collectionId !== collectionId ||
+        !targetItemId
+      )
+        return [];
+      const version = buildTaskVersions(task).find(
+        (row) => row.id === targetItemId,
+      );
+      return version ? [[task, version] as const] : [];
+    }),
+  );
   const active = candidates.filter((t) => {
     if (
       (target.launchMode === "dashboard" && !path) ||
@@ -341,6 +361,7 @@ export function DashboardSessionPanel({
       return false;
     if (recent && t.id === recent.id && t.requestId === recent.requestId)
       return true;
+    if (t.caseTargets) return versionByTask.has(t);
     const targets = t.targetQueue
       ? targetQueueRows(t.requestedTarget, t.targetQueue.itemsKey)
       : [t.requestedTarget];
@@ -352,9 +373,10 @@ export function DashboardSessionPanel({
   });
   const current = active.some(
     (t) =>
-      !t.targetQueue &&
-      t.collectionId === collectionId &&
-      sameCreatorTarget(t.requestedTarget, target),
+      versionByTask.has(t) ||
+      (!t.targetQueue &&
+        t.collectionId === collectionId &&
+        sameCreatorTarget(t.requestedTarget, target)),
   );
   return (
     <section
@@ -386,18 +408,34 @@ export function DashboardSessionPanel({
           </ol>
         </>
       )}
-      {active.map((t) => (
-        <section key={t.id}>
-          <button className="text-button" onClick={() => openTask(t)}>
-            {t.targetQueue ? "接入队列" : "构建任务"} · {t.title} →
-          </button>
-          {t.targetQueue ? (
-            <SessionQueue task={t} visible={visible} />
-          ) : (
-            <CreatorTaskTargets task={t} />
-          )}
-        </section>
-      ))}
+      {active.map((t) => {
+        const version = versionByTask.get(t);
+        return (
+          <section key={t.id}>
+            <button
+              className="text-button"
+              onClick={() => openTask(t, version?.id)}
+            >
+              {t.targetQueue ? "接入队列" : "构建任务"} · {t.title} →
+            </button>
+            {version ? (
+              <>
+                <BuildVersionFacts
+                  planned={version.target}
+                  actual={version.actual}
+                />
+                <BuildProgressPanel
+                  progress={creatorVersionProgress({ task: t }, version, "")}
+                />
+              </>
+            ) : t.targetQueue ? (
+              <SessionQueue task={t} visible={visible} />
+            ) : (
+              <CreatorTaskTargets task={t} />
+            )}
+          </section>
+        );
+      })}
     </section>
   );
 }

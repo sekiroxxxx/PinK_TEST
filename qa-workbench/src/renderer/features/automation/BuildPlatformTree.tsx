@@ -80,38 +80,52 @@ export function BuildPlatformTree({
   function platformRow(row: PlatformRow) {
     const folded = !!foldedPlatforms?.includes(row.id);
     const expanded = !!term || !folded;
+    const groupsId = treeId + "-platform-" + encodeURIComponent(row.id);
     return (
       <div key={row.id}>
         <div className="studio-platform" data-current={row.id === current}>
+          {row.groups.length > 0 ? (
+            <button
+              type="button"
+              className="studio-platform-chevron"
+              aria-label={row.title + "的组合"}
+              aria-expanded={expanded}
+              aria-controls={groupsId}
+              disabled={reviewing || !!term}
+              onClick={() => setPlatformFolded(row.id, expanded)}
+            >
+              <span aria-hidden="true">{expanded ? "⌄" : "›"}</span>
+            </button>
+          ) : (
+            <span className="studio-platform-chevron" aria-hidden="true" />
+          )}
           <button
             type="button"
-            aria-expanded={row.groups.length ? expanded : undefined}
+            className="studio-platform-open"
+            aria-current={row.id === current ? true : undefined}
             disabled={reviewing}
-            onClick={() => {
-              if (!term && row.groups.length)
-                setPlatformFolded(row.id, row.id === current && !folded);
-              choosePlatform(row.id);
-            }}
+            onClick={() => choosePlatform(row.id)}
           >
-            <span aria-hidden="true" className="studio-platform-chevron">
-              {row.groups.length ? (expanded ? "⌄" : "›") : ""}
-            </span>
             <StudioIcon
               name={/android|mobile|ios/i.test(row.id) ? "phone" : "device"}
             />
             <span className="studio-platform-name">{row.title}</span>
             <small>{row.groups.length} 组</small>
           </button>
-          <input
-            aria-label={"选入" + row.title}
-            type="checkbox"
-            disabled={reviewing}
-            checked={row.selected}
-            onChange={(event) => includePlatform(row.id, event.target.checked)}
-          />
+          <label className="studio-platform-check">
+            <input
+              aria-label={"选入" + row.title}
+              type="checkbox"
+              disabled={reviewing}
+              checked={row.selected}
+              onChange={(event) =>
+                includePlatform(row.id, event.target.checked)
+              }
+            />
+          </label>
         </div>
-        {expanded && row.groups.length > 0 && (
-          <div className="studio-tree-groups">
+        {row.groups.length > 0 && (
+          <div id={groupsId} className="studio-tree-groups" hidden={!expanded}>
             {row.groups.map((group) => (
               <button
                 key={group.id}

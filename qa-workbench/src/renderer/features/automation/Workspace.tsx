@@ -19,9 +19,17 @@ import { lastChain } from "../workspace/navigationMemory";
 import { ChainPicker } from "./ChainPicker";
 import { BuildStudio } from "./BuildStudio";
 import {
+  creatorRoundBeforeRetry,
+  dashboardBuildDraft,
+  readBuildRound,
+} from "./automaticBuildDraft";
+import {
   buildDraftSchema,
+  buildRoundStorageKey,
+  creatorRetryPrefix,
   freshMaterialTarget,
   isBuildStudio,
+  isCreatorBuild,
   loadBuildSelection,
   newTestChains,
   roundKey,
@@ -43,6 +51,7 @@ export function AutomationWorkspace({
   openTask,
   follow,
   reference,
+  initialVersionId,
   recordsOnly = false,
   visible = true,
   saved,
@@ -51,12 +60,13 @@ export function AutomationWorkspace({
   navigate,
 }: {
   back: () => void;
-  openTask: (ref: TaskRef) => void;
+  openTask: (ref: TaskRef, versionItemId?: string) => void;
   follow: (
     record: AutomationRecord,
     item: AutomationTask["items"][number],
   ) => void;
   reference?: TaskRef;
+  initialVersionId?: string;
   recordsOnly?: boolean;
   visible?: boolean;
   saved: SavedCollection[];
@@ -111,13 +121,34 @@ export function AutomationWorkspace({
       available.find(
         ({ p, c }) => p.id === "creator-build" && c.id === "build",
       ) ?? available[0];
-    if (first) enterChain(first.p.id, first.c.id);
-  }, [visible, loaded, plugins, recordsOnly, reference, location]);
+    if (first && (!isCreatorBuild(first.p.id, first.c.id) || !tasksLoading))
+      enterChain(first.p.id, first.c.id);
+  }, [
+    visible,
+    loaded,
+    plugins,
+    recordsOnly,
+    reference,
+    location,
+    tasksLoading,
+  ]);
+  const retryChain = plugins
+    .find(
+      (plugin) =>
+        plugin.id === reference?.pluginId && plugin.id === "creator-build",
+    )
+    ?.chains.find(
+      (chain) =>
+        chain.id === "build" &&
+        chain.supportsAutomaticBuild &&
+        chain.caseTargets,
+    );
   if (reference)
     return (
       <TaskView
         key={reference.pluginId + ":" + reference.taskId}
         reference={reference}
+        initialVersionId={initialVersionId}
         visible={visible}
         studioNavigate={
           plugins.some((p) => p.id === reference.pluginId)
@@ -133,6 +164,41 @@ export function AutomationWorkspace({
                         studioPage,
                       },
                 )
+            : undefined
+        }
+        retryAutomatic={
+          navigate && retryChain
+            ? (row) => {
+                const previous = readBuildRound(reference.pluginId, retryChain);
+                const retry = dashboardBuildDraft(
+                  retryChain,
+                  [row],
+                  {
+                    projectRoot: previous?.creatorSettings?.projectRoot ?? "",
+                    defaultTemplate:
+                      previous?.creatorSettings?.defaultTemplate ??
+                      "hello-world",
+                    retry: true,
+                  },
+                  creatorRetryPrefix + crypto.randomUUID(),
+                );
+                const error = replaceStoredDraft(
+                  buildRoundStorageKey(
+                    reference.pluginId,
+                    "build",
+                    retry.collection.id,
+                  ),
+                  retry,
+                );
+                if (error) throw new Error(error);
+                navigate({
+                  view: "round",
+                  pluginId: reference.pluginId,
+                  chainId: "build",
+                  collectionId: retry.collection.id,
+                  studioPage: "work",
+                });
+              }
             : undefined
         }
         back={back}
@@ -162,15 +228,13 @@ export function AutomationWorkspace({
   );
   function prepare(value: SavedCollection) {
     if (isBuildStudio(value.collection.pluginId, value.collection.chainId)) {
-      const queued = buildDraftSchema.safeParse(
-        readDraft(
-          roundKey(value.collection.pluginId, value.collection.chainId),
-        ),
-      );
+      const def = plugins
+        .find((p) => p.id === value.collection.pluginId)
+        ?.chains.find((ch) => ch.id === value.collection.chainId);
+      const queued = def && readBuildRound(value.collection.pluginId, def);
       if (
-        queued.success &&
-        (queued.data.collection.groups?.length ||
-          queued.data.collection.cases.length)
+        queued &&
+        (queued.collection.groups?.length || queued.collection.cases.length)
       ) {
         setLoadChoice(value);
         return;
@@ -192,10 +256,10 @@ export function AutomationWorkspace({
         raw = readDraft(key);
       const currentRound = raw
         ? buildDraftSchema.parse(raw)
-        : {
+        : (readBuildRound(c.pluginId, def) ?? {
             target: freshMaterialTarget(value.target),
             collection: { ...c, cases: [], groups: undefined },
-          };
+          });
       const next = loadBuildSelection(
         currentRound,
         value,
@@ -218,7 +282,13 @@ export function AutomationWorkspace({
   }
   const failure =
     current.view === "round"
-      ? draftFailure(roundKey(current.pluginId, current.chainId))
+      ? draftFailure(
+          buildRoundStorageKey(
+            current.pluginId,
+            current.chainId,
+            current.collectionId,
+          ),
+        )
       : current.view === "editor" &&
         draftFailure(
           chain?.targetQueue
@@ -245,9 +315,27 @@ export function AutomationWorkspace({
     go({ view: "editor", pluginId, chainId, collectionId });
   }
   function enterChain(pluginId: string, chainId: string) {
+    if (isCreatorBuild(pluginId, chainId)) {
+      const active = tasks.find(
+        (task) =>
+          task.pluginId === pluginId &&
+          task.chainId === chainId &&
+          ["preparing", "running", "stopping"].includes(task.lifecycle),
+      );
+      if (active) {
+        openTask({ pluginId, taskId: active.id });
+        return;
+      }
+    }
     const savedLocation = lastChain(pluginId, chainId);
     if (savedLocation) {
-      go(savedLocation);
+      go(
+        isCreatorBuild(pluginId, chainId) &&
+          savedLocation.view === "round" &&
+          savedLocation.studioPage === "library"
+          ? { ...savedLocation, studioPage: "work" }
+          : savedLocation,
+      );
       return;
     }
     if (isBuildStudio(pluginId, chainId))
@@ -385,8 +473,8 @@ export function AutomationWorkspace({
                 )
                   return [];
                 const key = roundKey(p.id, c.id);
-                const round = buildDraftSchema.safeParse(readDraft(key));
-                if (!round.success) return [];
+                const round = readBuildRound(p.id, c);
+                if (!round) return [];
                 return [
                   <button
                     key={key}
@@ -397,12 +485,12 @@ export function AutomationWorkspace({
                         view: "round",
                         pluginId: p.id,
                         chainId: c.id,
-                        collectionId: round.data.collection.id,
+                        collectionId: round.collection.id,
                         studioPage: "work",
                       })
                     }
                   >
-                    <strong>{round.data.collection.title}</strong>
+                    <strong>{round.collection.title}</strong>
                     <span>{p.name} · 继续本轮</span>
                   </button>,
                 ];
@@ -468,7 +556,7 @@ export function AutomationWorkspace({
             />
           ) : isBuildStudio(plugin.id, chain.id) ? (
             <BuildStudio
-                visible={visible}
+              visible={visible}
               plugins={plugins}
               switchChain={enterChain}
               key={[
@@ -484,6 +572,32 @@ export function AutomationWorkspace({
               saved={saved}
               save={save}
               openTask={openTask}
+              returnToRound={() => {
+                const savedRound = readBuildRound(plugin.id, chain);
+                const original = savedRound?.creatorSettings?.retry
+                  ? creatorRoundBeforeRetry(
+                      chain,
+                      String(savedRound.target.dashboardPath ?? ""),
+                    )
+                  : savedRound;
+                if (savedRound?.creatorSettings?.retry && original) {
+                  const problem = replaceStoredDraft(
+                    roundKey(plugin.id, chain.id),
+                    original,
+                  );
+                  if (problem) {
+                    setError(problem);
+                    return;
+                  }
+                }
+                go({
+                  view: "round",
+                  pluginId: plugin.id,
+                  chainId: chain.id,
+                  collectionId: original?.collection.id ?? crypto.randomUUID(),
+                  studioPage: "work",
+                });
+              }}
               page={current.studioPage ?? "work"}
               historyId={current.historyId}
               tasks={tasks}

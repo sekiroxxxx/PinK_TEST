@@ -14,6 +14,17 @@ import {
   type TargetCaseDraft,
 } from "../../../domain/automation/targetDrafts";
 import { editorDraftSchema } from "./collectionDrafts";
+import {
+  creatorSettingsSchema,
+  freshMaterialTarget,
+  clearAgcApprovals,
+  updateAutomaticMaterials,
+} from "../../../domain/automation/automaticBuild";
+export {
+  defaultCreatorSettings,
+  freshMaterialTarget,
+  type CreatorSettings,
+} from "../../../domain/automation/automaticBuild";
 
 export type BuildChain = PluginDescriptor["chains"][number];
 export type BuildTarget = Record<string, unknown>;
@@ -25,14 +36,31 @@ export const sameCreatorTarget = (a: BuildTarget, b: BuildTarget) =>
     "creatorPath",
     "projectPath",
   ].every((key) => a[key] === b[key]);
+export const isCreatorBuild = (pluginId: string, chainId: string) =>
+  pluginId === "creator-build" && chainId === "build";
 export const isBuildStudio = (pluginId: string, chainId: string) =>
   chainId === "build" && ["creator-build", "pink-build"].includes(pluginId);
 export const newTestChains = (plugin: PluginDescriptor) =>
   plugin.chains.filter(
     (chain) => !(plugin.id === "creator-build" && chain.id === "connect"),
   );
-export const roundKey = (pluginId: string, chainId: string) =>
+export const legacyRoundKey = (pluginId: string, chainId: string) =>
   "build-round:" + pluginId + ":" + chainId;
+export const roundKey = (pluginId: string, chainId: string) =>
+  legacyRoundKey(pluginId, chainId) +
+  (isCreatorBuild(pluginId, chainId) ? ":v2" : "");
+export const creatorRetryPrefix = "creator-retry-";
+export function buildRoundStorageKey(
+  pluginId: string,
+  chainId: string,
+  roundId: string,
+) {
+  const key = roundKey(pluginId, chainId);
+  return isCreatorBuild(pluginId, chainId) &&
+    roundId.startsWith(creatorRetryPrefix)
+    ? key + ":" + roundId
+    : key;
+}
 const originSchema = z.object({
   label: z.string(),
   parameters: z.record(z.string(), z.unknown()),
@@ -40,6 +68,7 @@ const originSchema = z.object({
 export const buildDraftSchema = editorDraftSchema.extend({
   origins: z.record(z.string(), originSchema).optional(),
   excluded: z.array(z.string()).optional(),
+  creatorSettings: creatorSettingsSchema.optional(),
 });
 export type BuildDraft = z.infer<typeof buildDraftSchema>;
 export type BuildOrigins = NonNullable<BuildDraft["origins"]>;
@@ -113,16 +142,6 @@ export function collectionOrigins(
       { label, parameters: m.parameters },
     ]),
   );
-}
-export function freshMaterialTarget(target: BuildTarget) {
-  const result = { ...target };
-  delete result.replaceAgcServiceConfig;
-  if (Array.isArray(result.versionItems)) {
-    result.versionItems = result.versionItems.map((row) =>
-      row && typeof row === "object" ? freshMaterialTarget(row) : row,
-    );
-  }
-  return result;
 }
 // An appended saved collection keeps its own target rows and catalogs; colliding
 // local identities get new IDs without changing where the definitions came from.
@@ -262,11 +281,14 @@ export function loadBuildSelection(
         draft.caseTargets.itemIdKey !== descriptor.itemIdKey)
     )
       throw new Error("集合的目标描述不同，无法追加");
-    return appendTargetSelections(draft, saved, descriptor);
+    const next = appendTargetSelections(draft, saved, descriptor);
+    return isCreatorBuild(base.pluginId, base.chainId)
+      ? updateAutomaticMaterials(draft, next)
+      : next;
   }
   if (!append && saved.caseTargets)
     return {
-      ...draft,
+      ...clearAgcApprovals(draft),
       target: freshMaterialTarget(structuredClone(saved.target)),
       caseTargets: saved.caseTargets,
       targetDrafts: structuredClone(saved.targetDrafts ?? []),
@@ -342,6 +364,7 @@ export function loadBuildSelection(
     ...draft,
     ...(draft.caseTargets &&
       !append && {
+        creatorSettings: clearAgcApprovals(draft).creatorSettings,
         caseTargets: undefined,
         targetDrafts: undefined,
         target: freshMaterialTarget(structuredClone(saved.target)),

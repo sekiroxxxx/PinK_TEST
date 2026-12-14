@@ -17,6 +17,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import type {
   AutomationRecord,
   AutomationTask,
+  TaskRef,
 } from "@qa/automation-contracts";
 import { initializeDraftStore } from "../draftStore";
 import { PersistenceError } from "../localDatabase";
@@ -66,6 +67,8 @@ function pageKey(page: Page) {
     return "automation:" + JSON.stringify(page.automation ?? { view: "new" });
   if (page.kind === "automation-run")
     return "task:" + page.pluginId + ":" + page.id;
+  if (page.kind === "automation-report")
+    return "automation-report:" + page.pluginId + ":" + page.id;
   if (page.kind === "records")
     return "records:" + page.sourceId + ":" + page.mode;
   if ("location" in page)
@@ -152,7 +155,11 @@ export function Workbench() {
   }
   function switchModule(module: WorkModule) {
     if (moduleOf(page) === module) {
-      if (module === "automatic" && page.kind === "automation-run")
+      if (
+        module === "automatic" &&
+        page.kind === "automation-run" &&
+        page.pluginId !== "creator-build"
+      )
         navigate(
           page.back.kind === "automation-entry"
             ? page.back
@@ -163,6 +170,14 @@ export function Workbench() {
       return;
     }
     navigate(positions[module]);
+  }
+  function openAutomationReport(ref: TaskRef, back: Page = page) {
+    navigate({
+      kind: "automation-report",
+      id: ref.taskId,
+      pluginId: ref.pluginId,
+      back,
+    });
   }
   useEffect(() => {
     window.document.documentElement.dataset.theme = theme;
@@ -469,6 +484,8 @@ export function Workbench() {
     : "测试记录";
   const backPage: Page = "back" in page ? page.back : { kind: "manual-entry" };
   const autoPage = positions.automatic;
+  const autoLocation =
+    autoPage.kind === "automation-entry" ? autoPage.automation : undefined;
   function navigateAuto(next: Page) {
     if (moduleOf(visiblePage.current) === "automatic") navigate(next);
     else {
@@ -559,11 +576,7 @@ export function Workbench() {
                 <AutomationWorkspace
                   visible={autoVisible}
                   key={catalogRevision}
-                  location={
-                    autoPage.kind === "automation-entry"
-                      ? autoPage.automation
-                      : undefined
-                  }
+                  location={autoLocation}
                   navigate={(automation) =>
                     navigateAuto({ kind: "automation-entry", automation })
                   }
@@ -579,18 +592,33 @@ export function Workbench() {
                       ? { pluginId: autoPage.pluginId, taskId: autoPage.id }
                       : undefined
                   }
+                  initialVersionId={
+                    autoPage.kind === "automation-run"
+                      ? autoPage.versionItemId
+                      : undefined
+                  }
                   saved={state.automationCollections}
                   save={(automationCollections) =>
                     commit({ ...state, automationCollections })
                   }
-                  openTask={(ref) =>
-                    navigateAuto({
-                      kind: "automation-run",
-                      id: ref.taskId,
-                      pluginId: ref.pluginId,
-                      back: autoPage,
-                    })
-                  }
+                  openTask={(ref, versionItemId) => {
+                    if (
+                      autoLocation?.view === "history" ||
+                      (autoLocation &&
+                        "studioPage" in autoLocation &&
+                        autoLocation.studioPage === "history")
+                    ) {
+                      openAutomationReport(ref, autoPage);
+                    } else {
+                      navigateAuto({
+                        kind: "automation-run",
+                        id: ref.taskId,
+                        pluginId: ref.pluginId,
+                        back: autoPage,
+                        versionItemId,
+                      });
+                    }
+                  }}
                   follow={(record, item) => void followRecord(record, item)}
                 />
               </Suspense>
@@ -630,17 +658,25 @@ export function Workbench() {
                   save={(automationCollections) =>
                     commit({ ...state, automationCollections })
                   }
-                  openTask={(ref) =>
-                    navigate({
-                      kind: "automation-run",
-                      id: ref.taskId,
-                      pluginId: ref.pluginId,
-                      back: page,
-                    })
-                  }
+                  openTask={(ref) => openAutomationReport(ref)}
                   follow={(record, item) => void followRecord(record, item)}
                 />
               }
+            />
+          )}
+          {page.kind === "automation-report" && (
+            <AutomationWorkspace
+              reference={{ pluginId: page.pluginId, taskId: page.id }}
+              back={() => navigate(page.back)}
+              navigate={(automation) =>
+                navigate({ kind: "automation-entry", automation })
+              }
+              saved={state.automationCollections}
+              save={(automationCollections) =>
+                commit({ ...state, automationCollections })
+              }
+              openTask={(ref) => openAutomationReport(ref, page.back)}
+              follow={(record, item) => void followRecord(record, item)}
             />
           )}
           {run && (
@@ -870,9 +906,18 @@ export function Workbench() {
         <div className="dock-spacer" />
         <button
           aria-label="测试记录"
-          aria-current={page.kind === "records" ? "page" : undefined}
+          aria-current={
+            page.kind === "records" || page.kind === "automation-report"
+              ? "page"
+              : undefined
+          }
           onClick={() => {
-            if (page.kind !== "records")
+            if (
+              page.kind === "automation-report" &&
+              page.back.kind === "records"
+            )
+              navigate(page.back);
+            else if (page.kind !== "records")
               showRecords(
                 "",
                 positions.active === "manual" ? "manual" : "automation",

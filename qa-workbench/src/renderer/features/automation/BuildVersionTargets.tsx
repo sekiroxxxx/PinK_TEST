@@ -37,7 +37,10 @@ export function versionWindowStatus(target?: BuildTarget) {
     return "窗口已关闭";
   if (state === "handed-off") return "窗口已交给 QA";
   if (state === "connected") return "已连接";
-  if (state === "disconnected") return "工作台已断开连接";
+  if (state === "disconnected")
+    return target?.processState === "running"
+      ? "已断开连接，窗口保留"
+      : "工作台已断开连接";
   return "";
 }
 
@@ -105,6 +108,8 @@ export function BuildTaskVersions({
   choose,
   invoke,
   busy,
+  summarize,
+  showReportedActions = false,
 }: {
   detail: TaskDetail;
   rows: BuildTaskVersion[];
@@ -112,6 +117,8 @@ export function BuildTaskVersions({
   choose: (id: string) => void;
   invoke: (action: NonNullable<TaskDetail["actions"]>[number]) => void;
   busy: boolean;
+  summarize?: (row: BuildTaskVersion) => { status: string; project?: string };
+  showReportedActions?: boolean;
 }) {
   const lifecycle = detail.task.lifecycle;
   const active = lifecycle === "preparing" || lifecycle === "running";
@@ -120,7 +127,11 @@ export function BuildTaskVersions({
       <h2>版本执行</h2>
       <ol>
         {rows.map((row, index) => {
-          const project = versionProject(row.target);
+          const summary = summarize?.(row) ?? {
+            project: versionProject(row.target),
+            status: versionTaskStatus(row, lifecycle),
+          };
+          const project = summary.project;
           return (
             <li key={row.id}>
               <button
@@ -129,14 +140,20 @@ export function BuildTaskVersions({
                 onClick={() => choose(row.id)}
               >
                 <strong>{versionLabel(row, index)}</strong>
-                <small>{versionTaskStatus(row, lifecycle)}</small>
+                <small
+                  data-result-status={versionValue(
+                    row.actual?.outcome ?? row.actual?.status,
+                  )}
+                >
+                  {summary.status}
+                </small>
                 {project && (
                   <small title={project}>
                     {project.split(/[\\/]/).filter(Boolean).at(-1)}
                   </small>
                 )}
               </button>
-              {row.id === selected && active && (
+              {row.id === selected && (active || showReportedActions) && (
                 <div className="build-version-actions">
                   {detail.actions
                     ?.filter((action) => action.targetId === row.id)
@@ -171,7 +188,7 @@ export function BuildVersionFacts({
 }) {
   const version = versionValue(actual?.actualVersion ?? actual?.creatorVersion);
   const project =
-    version || actual?.verified === true
+    version || actual?.verified === true || actual?.creationReceiptId
       ? versionValue(actual?.projectPath)
       : "";
   return (

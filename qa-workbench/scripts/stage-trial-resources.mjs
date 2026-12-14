@@ -1,10 +1,7 @@
 import { cp, mkdir, readFile, writeFile, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
-const root = resolve(import.meta.dirname, "..");
-
-export async function stageTrialResources(resources) {
-  const app = join(resources, "app");
+export async function stageTrialApplication(root, app, productName, build) {
   await mkdir(join(app, "node_modules"), { recursive: true });
   for (const dir of ["dist", "dist-electron"])
     await cp(join(root, dir), join(app, dir), {
@@ -19,7 +16,11 @@ export async function stageTrialResources(resources) {
   );
   await writeFile(
     join(app, "package.json"),
-    JSON.stringify({ name, version, type, main }, null, 2),
+    JSON.stringify({ name, productName, version, type, main }, null, 2),
+  );
+  await writeFile(
+    join(app, "build-info.json"),
+    JSON.stringify(build, null, 2) + "\n",
   );
 
   const contract = await realpath(
@@ -31,6 +32,4 @@ export async function stageTrialResources(resources) {
   await cp(join(contract, "dist"), join(destination, "dist"), {
     recursive: true,
   });
-  // Executor packages are installed separately. Workbench packaging never builds or copies one.
-  await mkdir(join(resources, "plugins"), { recursive: true });
 }

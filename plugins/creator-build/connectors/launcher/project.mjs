@@ -2,6 +2,11 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { LaunchError, remaining } from './common.mjs';
 
+export function assertProjectCreationAllowed(signal) {
+  if (signal?.aborted)
+    throw Object.assign(new LaunchError('project-create', '已停止，尚未发起工程创建'), { outcome: 'stopped' });
+}
+
 export async function readProject(input, version, { justCreated = false } = {}) {
   if (typeof input !== 'string' || !isAbsolute(input)) throw new LaunchError('project', '请选择绝对工程路径');
   const project = await realpath(input);
@@ -30,7 +35,9 @@ export async function creationDestination(input) {
     if (error.code !== 'ENOENT') throw error;
     return null;
   });
-  if (existing) throw new LaunchError('project-create', '工程目标路径已存在，请明确选择已有工程');
+  if (existing) throw Object.assign(new LaunchError('project-create', '工程目标路径已存在，请明确选择已有工程'), {
+    reasonCode: 'destination_exists',
+  });
   return { directory, name, project };
 }
 
@@ -51,7 +58,9 @@ export async function lookupGiTemplate(version, until) {
     throw new LaunchError('project-template', '读取 Cocos GI 模板目录失败：' + error.message);
   }
   const matches = data.filter(item => item?.name === 'GI 游戏模板');
-  if (!matches.length) throw new LaunchError('project-template', '所选 Creator 版本没有可用的 GI 模板');
+  if (!matches.length) throw Object.assign(new LaunchError('project-template', '所选 Creator 版本没有可用的 GI 模板'), {
+    reasonCode: 'template_unavailable',
+  });
   if (matches.length !== 1) throw new LaunchError('project-template', '所选 Creator 版本的 GI 模板记录不唯一');
   const item = matches[0];
   const url = URL.canParse(item.download_url) ? new URL(item.download_url) : null;

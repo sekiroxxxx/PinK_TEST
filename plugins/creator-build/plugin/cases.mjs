@@ -15,6 +15,23 @@ export const androidToolsAction = 'configureAndroidTools';
 const text = title => ({ type: 'string', title, minLength: 1 });
 const platformIdPattern = /^[a-z\d][a-z\d_.-]*$/i;
 const caseId = platform => [pluginId, platform.categoryId, platform.platformId].join('.');
+const projectInstallation = {
+    dashboardPath: text('Dashboard 安装路径'), creatorPath: text('Creator 安装路径'), version: text('Creator 版本'),
+};
+const projectRequest = { requestId: text('建项请求编号') };
+const projectAction = (id, title, properties, required = Object.keys(properties)) => ({
+    id, title, inputSchema: { type: 'object', additionalProperties: false, properties, required },
+});
+const projectActions = [
+    projectAction('listProjectTemplates', '查询 Creator 工程模板', projectInstallation),
+    projectAction('createProject', '创建 Creator 工程', {
+        ...projectInstallation, ...projectRequest, targetItemId: text('版本项编号'),
+        parentDirectory: { ...text('父目录'), format: 'directory' }, projectName: text('工程名称'),
+        template: { type: 'string', title: '工程模板', enum: ['hello-world', 'gi'],
+            enumLabels: { 'hello-world': 'Hello World', gi: 'GI' } },
+    }, [...Object.keys(projectInstallation), 'requestId', 'parentDirectory', 'projectName', 'template']),
+    projectAction('getProjectCreationStatus', '查询建项结果', projectRequest),
+];
 
 export function describe(version) {
     const targetSchema = { type: 'object', additionalProperties: false,
@@ -24,6 +41,7 @@ export function describe(version) {
                 enumLabels: { dashboard: 'Dashboard', direct: 'Creator 直启' } },
             dashboardPath: text('Dashboard 安装路径'), creatorPath: text('Creator 安装路径'),
             version: text('Creator 版本'), projectPath: text('工程路径'),
+            creationReceiptId: text('工程创建回执'),
             platformIds: { type: 'array', title: '平台 ID（留空获取全部）', items: text('平台 ID') },
             agcServiceConfigPath: { ...text('华为 AGC 服务配置文件'), format: 'file',
                 description: '华为 AGC 缺少有效配置时使用本轮提供的 JSON 文件。' },
@@ -34,12 +52,28 @@ export function describe(version) {
         required: ['versionItemId', 'launchMode', 'creatorPath', 'version', 'projectPath'],
         properties: { versionItemId: text('版本项编号'), ...targetSchema.properties },
     } };
+    const automaticTemplate = projectActions[1].inputSchema.properties.template;
+    const automaticVersions = { ...versionItems, minItems: 1, items: {
+        ...versionItems.items,
+        required: ['versionItemId', 'launchMode', 'creatorPath', 'version', 'dashboardPath'],
+        properties: { ...versionItems.items.properties,
+            launchMode: { type: 'string', enum: ['dashboard'] }, template: automaticTemplate },
+    } };
+    const buildMode = { type: 'string', title: '构建方式', enum: ['automatic'] };
     const buildTargetSchema = { type: 'object', additionalProperties: false,
-        properties: { ...targetSchema.properties, versionItems },
-        oneOf: [{ required: targetSchema.required }, { required: ['versionItems'] }] };
+        properties: { ...targetSchema.properties, buildMode, defaultTemplate: automaticTemplate,
+            projectRoot: { ...text('新建工程根目录'), format: 'directory' }, versionItems: { ...versionItems, items: {
+                ...versionItems.items, required: ['versionItemId', 'launchMode', 'creatorPath', 'version'],
+                properties: { ...versionItems.items.properties, template: automaticTemplate },
+            } } },
+        oneOf: [
+            { required: targetSchema.required, not: { required: ['buildMode'] } },
+            { required: ['versionItems'], properties: { versionItems }, not: { required: ['buildMode'] } },
+            { required: ['buildMode', 'versionItems'], properties: { versionItems: automaticVersions } },
+        ] };
     return { kind: 'qa-automation-plugin', protocolVersion: 1, id: pluginId, name: 'Creator 构建测试', version,
         chains: [{ id: chainId, title: 'Builder 平台构建', description: '获取实际 Builder 字段，编辑用例后构建所选平台。',
-            revision: chainRevision, selectionMode: 'cases', supportsPrepareCases: true, supportsExecutionGroups: true,
+            revision: chainRevision, selectionMode: 'cases', supportsPrepareCases: true, supportsExecutionGroups: true, supportsAutomaticBuild: true,
             targetSchema: buildTargetSchema, caseTargets,
             setupActions: [{ id: androidToolsAction, title: '配置 Android SDK / NDK', inputSchema: {
                 ...targetSchema, description: '应用后会更新 Creator 的工具路径偏好。',
@@ -47,7 +81,7 @@ export function describe(version) {
                     sdkPath: { ...text('Android SDK 目录'), format: 'directory' },
                     ndkPath: { ...text('Android NDK 目录'), format: 'directory' },
                 },
-            } }],
+            } }, ...projectActions],
             targetDefaults: { launchMode: 'dashboard', dashboardPath: '/Applications/CocosDashboard.app',
                 creatorPath: '/Applications/Cocos/Creator/3.8.7/CocosCreator.app', version: '3.8.7',
                 projectPath: '', platformIds: [] }, cases: [], presets: [],
@@ -67,6 +101,7 @@ export async function normalizeTarget(target) {
     return { launchMode: target.launchMode, version: target.version, creatorPath: await realpath(target.creatorPath),
         projectPath: await realpath(target.projectPath), platformIds: [...platformIds],
         ...(target.launchMode === 'dashboard' && { dashboardPath: await realpath(target.dashboardPath) }),
+        ...(target.creationReceiptId !== undefined && { creationReceiptId: target.creationReceiptId }),
         ...(target.agcServiceConfigPath !== undefined && { agcServiceConfigPath: target.agcServiceConfigPath }),
         ...(target.replaceAgcServiceConfig !== undefined && { replaceAgcServiceConfig: target.replaceAgcServiceConfig }) };
 }

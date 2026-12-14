@@ -255,6 +255,43 @@ test('a still-owned build session is reverified before its facts are associated 
     await sessions.shutdown();
 });
 
+for (const reuse of [true, false]) test('connect refuses to close a busy ' + (reuse ? 'retained' : 'new') + ' Creator', async () => {
+    const { WorkbenchSession } = await import('../plugin/session.mjs');
+    const { activeQueueError } = await import('../executor/core/evidence/history-checks.js');
+    const { newConnectTask, ConnectionRun } = await import('../plugin/connect-run.mjs');
+    const calls = [];
+    const sessions = new WorkbenchSession({
+        async direct(input) {
+            calls.push('open');
+            let state = 'connected';
+            const status = () => ({ taskId: input.taskId, versionItemId: input.versionItemId, actualVersion: input.version,
+                projectPath: input.projectPath, state, processState: 'running', pid: 123 });
+            return {
+                status, async connect() { state = 'connected'; return this; },
+                async disconnect() { state = 'disconnected'; return status(); },
+                async close() { calls.push('close'); state = 'closed'; return status(); },
+            };
+        },
+        async assertIdle(owned) {
+            calls.push('probe');
+            assert.equal(owned.status().state, 'connected');
+            throw activeQueueError();
+        },
+    });
+    const target = { launchMode: 'direct', creatorPath: '/creator', version: '3.8.7', projectPath: '/qa' };
+    if (reuse) {
+        await sessions.acquire(target, 'prep', { targetItemId: 'previous', requestId: 'read' });
+        await sessions.release();
+    }
+    const queue = ['A', 'B'].map(versionItemId => ({ ...target, versionItemId, cleanup: 'close' }));
+    const task = newConnectTask({ request: { collection: {} }, queue }, '1');
+    await new ConnectionRun(task, queue, sessions, () => {}).run();
+    assert.deepEqual(calls, ['open', 'probe']);
+    assert.equal(task.outcome, 'unknown');
+    assert.match(task.actualTarget.versionItems[0].reason, /在途任务/);
+    assert.equal(task.actualTarget.versionItems[1].state, 'skipped');
+});
+
 test('preview rejects duplicate version items and existing template destinations without launching', async t => {
     const f = await fixture(t, { hold:true });
     await f.starting.promise;

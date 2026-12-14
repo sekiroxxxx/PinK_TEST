@@ -1,0 +1,166 @@
+.automatic-build-main {
+  max-width: 840px;
+}
+
+.automatic-build-main h2,
+.automatic-build-main h3 {
+  margin: 0;
+}
+
+.automatic-build-main .section-heading h2 {
+  font-size: 22px;
+}
+
+.studio-task:has(.automatic-result) .build-progress-panel dt {
+  flex-basis: 5.25em;
+}
+
+.automatic-build-main .fullpath,
+.automatic-result .fullpath {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.automatic-build-settings {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) minmax(0, 2fr);
+  align-items: start;
+  gap: 8px 18px;
+  padding-block: 12px;
+}
+
+.automatic-build-settings .field {
+  margin: 0;
+}
+
+.automatic-root-field > small {
+  display: block;
+  margin-top: 5px;
+}
+
+.automatic-agc-default {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.automatic-agc-default > small {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.agc-summary {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.dialog-body .agc-summary {
+  margin-block: 12px;
+}
+
+.creator-environment-line {
+  gap: 8px 12px;
+  margin-block: 0 14px;
+}
+
+.automatic-build-main .automatic-current-version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin-block: 24px;
+}
+
+.automatic-current-version > div:first-child {
+  flex: 1 1 250px;
+  min-width: 0;
+}
+
+.automatic-project-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.creator-case-preparation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-block: 24px;
+}
+
+.creator-case-preparation p {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
+.automatic-plan-list {
+  display: grid;
+  gap: 12px;
+  padding-inline-start: 24px;
+}
+
+.automatic-plan-list li {
+  margin: 0;
+  padding-inline: 0;
+}
+
+.automatic-plan-list li[data-current="true"] > h3 {
+  color: var(--focus);
+}
+
+.automatic-plan-list :is(h3, p),
+.automatic-current-version p {
+  margin-block: 0 5px;
+}
+
+.automatic-platform-list {
+  display: grid;
+}
+
+.automatic-platform {
+  margin: 0;
+}
+
+.automatic-platform > summary {
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.automatic-platform .review-state {
+  margin-inline-start: 8px;
+}
+
+.automatic-platform h4 {
+  margin: 8px 0 4px;
+}
+
+.automatic-version-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 16px;
+}
+
+.automatic-version-heading h2 {
+  margin: 0;
+}
+
+.automatic-result-actions {
+  margin-block: 8px;
+}
+
+@media (max-width: 740px) {
+  .automatic-build-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

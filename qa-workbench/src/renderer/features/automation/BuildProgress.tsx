@@ -27,12 +27,13 @@ const stageStates = {
   blocked: "受阻",
   unknown: "待确认",
   stopped: "已停止",
+  skipped: "未执行",
   unreported: "暂无单独回报",
 };
 type Stage = keyof typeof stages;
 type Tone = keyof typeof stageStates;
 type Milestone = { state: Tone; detail?: string };
-type Progress = {
+export type Progress = {
   stage: Stage;
   tone: Tone;
   current: string;
@@ -40,6 +41,7 @@ type Progress = {
   next: string;
   fraction?: number;
   milestones?: Partial<Record<Stage, Milestone>>;
+  labels?: Partial<Record<Stage, string>>;
 };
 export type BuildOperation = "prepare" | "preview" | "start";
 
@@ -374,9 +376,8 @@ export function buildTaskProgress(
   };
 }
 
-function stageStatus(progress: Progress, stage: Stage): Tone {
+function stageStatus(progress: Progress, stage: Stage, order: Stage[]): Tone {
   if (stage === progress.stage) return progress.tone;
-  const order = Object.keys(stages);
   return (
     progress.milestones?.[stage]?.state ??
     (order.indexOf(stage) < order.indexOf(progress.stage)
@@ -387,33 +388,44 @@ function stageStatus(progress: Progress, stage: Stage): Tone {
 
 export function BuildProgressHeader({ progress }: { progress: Progress }) {
   const [detail, setDetail] = useState<Stage>();
-  const list = Object.keys(stages) as Stage[];
+  const labels = progress.labels ?? stages;
+  const list = Object.keys(labels) as Stage[];
   return (
-    <section className="build-progress-header" aria-label="单版本自动构建进度">
+    <section
+      className="build-progress-header"
+      aria-label={progress.labels ? "自动构建阶段" : "单版本自动构建进度"}
+    >
       <ol>
         {list.map((stage, index) => {
-          const tone = stageStatus(progress, stage);
+          const tone = stageStatus(progress, stage, list);
           return (
             <li key={stage}>
               <button
                 data-tone={tone}
-                aria-label={stages[stage] + " · " + stageStates[tone]}
-                aria-current={stage === progress.stage ? "step" : undefined}
+                aria-label={labels[stage] + " · " + stageStates[tone]}
+                aria-current={
+                  stage === progress.stage &&
+                  tone !== "skipped" &&
+                  tone !== "pending"
+                    ? "step"
+                    : undefined
+                }
                 aria-haspopup="dialog"
                 onClick={() => setDetail(stage)}
               >
                 <span aria-hidden="true">
                   {tone === "done" ? "✓" : index + 1}
                 </span>
-                {stages[stage]}
+                {labels[stage]}
               </button>
             </li>
           );
         })}
       </ol>
       <strong className="build-progress-compact">
-        {stages[progress.stage]} · {list.indexOf(progress.stage) + 1} /{" "}
-        {list.length}
+        {progress.tone === "pending" || progress.tone === "skipped"
+          ? progress.current
+          : labels[progress.stage] + " · " + stageStates[progress.tone]}
       </strong>
       <button
         className="text-button"
@@ -428,7 +440,8 @@ export function BuildProgressHeader({ progress }: { progress: Progress }) {
             {list.map((stage) => (
               <details key={stage} open={stage === detail}>
                 <summary>
-                  {stages[stage]} · {stageStates[stageStatus(progress, stage)]}
+                  {labels[stage]} ·{" "}
+                  {stageStates[stageStatus(progress, stage, list)]}
                 </summary>
                 {stage === progress.stage ? (
                   <p>
@@ -467,7 +480,9 @@ export function BuildProgressPanel({
     >
       <div role="status" aria-atomic="true">
         <header>
-          <strong>{stages[progress.stage]}</strong>
+          <strong>
+            {progress.labels?.[progress.stage] ?? stages[progress.stage]}
+          </strong>
           <small>{stageStates[progress.tone]}</small>
         </header>
         <h3>
@@ -491,7 +506,7 @@ export function BuildProgressPanel({
           )}
           {progress.milestones?.readiness?.detail && (
             <div>
-              <dt>就绪检查</dt>
+              <dt>{progress.labels?.readiness ?? "就绪检查"}</dt>
               <dd>{progress.milestones.readiness.detail}</dd>
             </div>
           )}

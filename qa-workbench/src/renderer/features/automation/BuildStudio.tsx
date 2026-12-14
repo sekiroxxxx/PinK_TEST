@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   collectionMembers,
   type CaseDefinition,
+  type CaseTargets,
   type Collection,
   type CollectionMember,
   type PluginDescriptor,
@@ -18,22 +19,29 @@ import {
 import { Dialog, PathInput } from "../../components/Dialog";
 import {
   adoptTargetPreparation,
-  beginTargetPreparation,
-  receiveTargetPreparation,
   targetDefinitionsForPreview,
   targetFingerprint,
   updateCaseTargets,
 } from "../../../domain/automation/targetDrafts";
-import { DraftNotice, useDraft, useViewState } from "../../components/useDraft";
+import {
+  DraftNotice,
+  readDraft,
+  useDraft,
+  useViewState,
+} from "../../components/useDraft";
 import { chooseFile } from "../../browserBridge";
 import { collectionDraftKey } from "./collectionDrafts";
 import {
   asGroups,
   buildDraftSchema,
+  buildRoundStorageKey,
   collectionOrigins,
+  creatorRetryPrefix,
+  defaultCreatorSettings,
   freshMaterialTarget,
+  isCreatorBuild,
+  legacyRoundKey,
   loadBuildSelection,
-  roundKey,
   scopeOf,
   sameCreatorTarget,
   selectedCollection,
@@ -42,6 +50,7 @@ import {
   type BuildDraft,
   type BuildTarget,
   type BuildUnit,
+  type CreatorSettings,
 } from "./buildStudioModel";
 import {
   BuildEnvironment,
@@ -52,7 +61,33 @@ import {
   withEnvironment,
 } from "./BuildEnvironment";
 import { ChainPicker } from "./ChainPicker";
-import { BuildMaterials } from "./BuildMaterials";
+import { AutomaticAgcDialog, BuildMaterials } from "./BuildMaterials";
+import {
+  AutomaticBuildPreview,
+  AutomaticBuildSettings,
+  AutomaticProjectEditor,
+} from "./AutomaticBuildStudio";
+import {
+  automaticBuildTarget,
+  automaticPreviewMatches,
+  automaticTemplateLabel,
+  automaticVersions,
+  clearAgcApprovals,
+  creatorRoundBeforeRetry,
+  migrateCreatorRound,
+  setAgcMaterial,
+  updateAutomaticMaterials,
+} from "./automaticBuildDraft";
+import { automaticBuildStages } from "./automaticBuildProgress";
+import { BuildProjectCreation } from "./BuildProjectCreation";
+import {
+  creationNeedsReview,
+  matchesCreationTarget,
+  projectInstallation,
+  useProjectCreationJournal,
+  type CreatedProject,
+  type ProjectCreationAttempt,
+} from "./projectCreation";
 import {
   BuildPlatformTree,
   creatorPlatformCategory,
@@ -76,6 +111,7 @@ import {
   BuildProgressPanel,
   buildDraftProgress,
   type BuildOperation,
+  type Progress,
 } from "./BuildProgress";
 import { TargetQueuePanel } from "./TargetQueuePanel";
 import { DashboardSessionPanel } from "./CreatorSessionPanel";
@@ -86,6 +122,10 @@ import { copyGroup } from "./ExecutionGroups";
 import { newMember } from "./ExecutionMembers";
 import { memberValues, SelectedValues } from "./CollectionSnapshot";
 import { requestCollectionPreview } from "./previewCollection";
+import {
+  pendingVersionPreparations,
+  prepareBuildVersion,
+} from "./prepareBuildVersion";
 import { message, statusLabels } from "./presentation";
 import {
   BuildComparison,
@@ -95,6 +135,7 @@ import {
   TargetFields,
 } from "./BuildStudioPanels";
 import "./buildStudio.css";
+import "./creatorWorkspace.css";
 
 type Props = {
   visible: boolean;
@@ -106,7 +147,8 @@ type Props = {
   round: boolean;
   saved: SavedCollection[];
   save: (rows: SavedCollection[]) => Promise<boolean>;
-  openTask: (ref: TaskRef) => void;
+  openTask: (ref: TaskRef, versionItemId?: string) => void;
+  returnToRound?: () => void;
   page: "work" | "library" | "history";
   historyId?: string;
   tasks: AutomationTask[];
@@ -126,9 +168,13 @@ type Modal =
   | "environmentDashboard"
   | "buildVersion"
   | "buildVersions"
+  | "automaticProject"
+  | "roundAgc"
+  | "versionAgc"
   | "newBuildVersion"
   | "removeBuildVersion"
   | "project"
+  | "createProject"
   | "materials"
   | "load"
   | "save"
@@ -155,6 +201,20 @@ function pathName(value: unknown) {
     ? (value.split(/[\\/]/).filter(Boolean).at(-1) ?? value)
     : "";
 }
+function originalProjectTarget(
+  draft: BuildDraft,
+  descriptor: CaseTargets | undefined,
+  attempt: ProjectCreationAttempt,
+) {
+  if (draft.collection.id !== attempt.roundId) return undefined;
+  const rows = descriptor ? buildVersionRows(draft.target, descriptor) : [];
+  return attempt.input.targetItemId
+    ? rows.find((row) => row.id === attempt.input.targetItemId)?.target
+    : rows.length
+      ? undefined
+      : draft.target;
+}
+
 function metaFor(d: CaseDefinition) {
   const ctx = d.source?.context;
   return ctx
@@ -178,6 +238,7 @@ export function BuildStudio({
   saved,
   save,
   openTask,
+  returnToRound,
   page,
   switchPage,
   openSaved,
@@ -189,12 +250,22 @@ export function BuildStudio({
   exit,
 }: Props) {
   const creator = !!chain.supportsPrepareCases;
+  const creatorBuild = isCreatorBuild(plugin.id, chain.id);
   const records = tasks.filter(
     (t) =>
       t.pluginId === plugin.id &&
       t.chainId === chain.id &&
       (!historyId || t.collectionId === historyId),
   );
+  const activeTask =
+    creatorBuild && round
+      ? tasks.find(
+          (task) =>
+            task.pluginId === plugin.id &&
+            task.chainId === chain.id &&
+            ["preparing", "running", "stopping"].includes(task.lifecycle),
+        )
+      : undefined;
   const base = round
     ? undefined
     : saved.find(
@@ -203,7 +274,14 @@ export function BuildStudio({
           s.collection.chainId === chain.id &&
           s.collection.id === collectionId,
       );
-  const initial: BuildDraft = {
+  const isolatedRetry =
+    creatorBuild && round && collectionId.startsWith(creatorRetryPrefix);
+  const [migrated] = useState(() =>
+    round && creatorBuild && !isolatedRetry
+      ? migrateCreatorRound(chain)
+      : undefined,
+  );
+  const initial: BuildDraft = migrated ?? {
     target: base
       ? freshMaterialTarget(base.target)
       : startupTarget(creator, chain.targetDefaults),
@@ -226,23 +304,58 @@ export function BuildStudio({
   };
   const [storage] = useState(() =>
     round
-      ? roundKey(plugin.id, chain.id)
+      ? buildRoundStorageKey(plugin.id, chain.id, collectionId)
       : collectionDraftKey(initial.collection),
   );
-  const draft = useDraft<BuildDraft>(storage, initial, buildDraftSchema);
+  const draft = useDraft<BuildDraft>(
+    storage,
+    initial,
+    buildDraftSchema,
+    undefined,
+    {
+      followStoredValue: creator && !!chain.caseTargets,
+    },
+  );
+  const automaticAvailable =
+    round &&
+    creatorBuild &&
+    !!chain.caseTargets &&
+    chain.supportsAutomaticBuild === true;
+  const projectCreations = useProjectCreationJournal(
+    round && creatorBuild ? legacyRoundKey(plugin.id, chain.id) : storage,
+  );
+  const [creationRecovery, setCreationRecovery] =
+    useState<ProjectCreationAttempt>();
   const roundDraft = draft.draft;
   const caseTargets = chain.caseTargets;
   const versionRows = caseTargets
     ? buildVersionRows(roundDraft.target, caseTargets)
     : [];
+  const targetDrafts = roundDraft.targetDrafts ?? [];
+  const creatorSettings = roundDraft.creatorSettings ?? defaultCreatorSettings;
+  const automaticRows = automaticAvailable
+    ? automaticVersions(versionRows.map((row) => row.target))
+    : undefined;
+  const dashboardQueue = !!(
+    automaticRows?.length &&
+    automaticRows.every(
+      (row) => row.dashboardPath === automaticRows[0].dashboardPath,
+    )
+  );
+  const previewScope = creatorSettings.previewScope ?? "all-platforms";
+  const previewAllPlatforms =
+    dashboardQueue && previewScope === "all-platforms";
+  const needsProjectRoot =
+    dashboardQueue && automaticRows!.some((row) => !row.projectPath);
   const versionFocus = useViewState("build-version:" + storage, "", z.string());
   const version =
     versionRows.find((row) => row.id === versionFocus.draft) ?? versionRows[0];
-  const targetDrafts = roundDraft.targetDrafts ?? [];
+  const dashboardVersion = dashboardQueue
+    ? automaticRows!.find((row) => row.versionItemId === version?.id)
+    : undefined;
   const bucket =
     version && targetDrafts.find((item) => item.targetItemId === version.id);
-  const [acquiring, setAcquiring] = useState<Record<string, string>>({});
-  const requests = useRef(new Map<string, string>());
+  const acquiring = pendingVersionPreparations(targetDrafts);
   const data = version ? versionEditorDraft(roundDraft, version) : roundDraft;
   const c = data.collection;
   const defs = creator ? (data.definitions ?? chain.cases) : chain.cases;
@@ -251,9 +364,10 @@ export function BuildStudio({
     collection: Collection;
     target: BuildTarget;
     versioned?: VersionPreview;
+    automatic?: true;
   }>();
   const target =
-    (preview?.versioned ? undefined : preview?.target) ??
+    (preview?.versioned || preview?.automatic ? undefined : preview?.target) ??
     (creator && !version ? { ...data.target, platformIds: [] } : data.target);
   const units = studioUnits(c, defs),
     scoped = selectedCollection(data),
@@ -351,7 +465,7 @@ export function BuildStudio({
     task: AutomationTask;
     path: string;
   }>();
-  const [editQueue, setEditQueue] = useState(true);
+  const [editQueue, setEditQueue] = useState(false);
   const connect = plugin.chains.find(
     (c) => c.id === "connect" && c.targetQueue,
   );
@@ -400,6 +514,13 @@ export function BuildStudio({
       mounted.current = false;
     };
   }, []);
+  useEffect(() => {
+    projectCreations.supersede((attempt) => {
+      if (attempt.applied) return false;
+      const original = originalProjectTarget(roundDraft, caseTargets, attempt);
+      return !original || !matchesCreationTarget(attempt, original);
+    });
+  }, [roundDraft, caseTargets, projectCreations.attempts]);
   const envPath = String(
     creator
       ? target.launchMode === "dashboard"
@@ -451,13 +572,29 @@ export function BuildStudio({
     setError("");
     setNotice("");
   }
+  function changeCreatorSettings(
+    update: (settings: CreatorSettings) => CreatorSettings,
+  ) {
+    resetPreview();
+    draft.setDraft((previous) =>
+      updateAutomaticMaterials(previous, {
+        ...previous,
+        creatorSettings: update(
+          previous.creatorSettings ?? defaultCreatorSettings,
+        ),
+      }),
+    );
+  }
   function change(next: BuildDraft) {
     resetPreview();
     if (caseTargets && version) {
       const { id } = version;
-      draft.setDraft((previous) =>
-        applyVersionEdits(previous, caseTargets, id, next),
-      );
+      draft.setDraft((previous) => {
+        const edited = applyVersionEdits(previous, caseTargets, id, next);
+        return automaticAvailable && data.target !== next.target
+          ? updateAutomaticMaterials(previous, edited)
+          : edited;
+      });
     } else draft.setDraft(next);
   }
   function selectVersion(id: string) {
@@ -474,7 +611,10 @@ export function BuildStudio({
   function addVersions(targets: BuildTarget[]) {
     if (!caseTargets || !targets.length) return;
     resetPreview();
-    const next = addBuildVersions(roundDraft, caseTargets, targets);
+    const next = updateAutomaticMaterials(
+      roundDraft,
+      addBuildVersions(roundDraft, caseTargets, targets),
+    );
     const rows = buildVersionRows(next.target, caseTargets);
     draft.setDraft(next);
     if (!version && rows.length) selectVersion(rows[0].id);
@@ -496,15 +636,99 @@ export function BuildStudio({
     );
   }
   function changeTarget(next: BuildTarget) {
+    if (creatorBuild && next.projectPath && next.template) {
+      next = { ...next };
+      delete next.template;
+    }
+    if (!sameCreatorTarget(data.target, next)) {
+      next = freshMaterialTarget(next);
+      delete next.creationReceiptId;
+      projectCreations.supersede(
+        (attempt) =>
+          attempt.roundId === c.id &&
+          attempt.input.targetItemId === version?.id,
+      );
+    }
     if (
       next.launchMode !== target.launchMode ||
       next.dashboardPath !== target.dashboardPath
     ) {
       setScene(false);
-      setEditQueue(true);
+      setEditQueue(false);
     }
     setPrep(undefined);
     change({ ...data, target: next });
+  }
+  function useCreatedProject(
+    attempt: ProjectCreationAttempt,
+    result: CreatedProject,
+  ) {
+    if (attempt.superseded || !mounted.current) return false;
+    let applied = false;
+    draft.setDraft((previous) => {
+      const original = originalProjectTarget(previous, caseTargets, attempt);
+      if (!original || !matchesCreationTarget(attempt, original))
+        return previous;
+      const target = freshMaterialTarget({
+        ...original,
+        projectPath: result.projectPath,
+        creationReceiptId: result.creationReceiptId,
+      });
+      delete target.template;
+      applied = true;
+      const next =
+        attempt.input.targetItemId && caseTargets
+          ? updateCaseTargets(
+              previous,
+              caseTargets,
+              buildVersionRows(previous.target, caseTargets).map((row) =>
+                row.id === attempt.input.targetItemId ? target : row.target,
+              ),
+            )
+          : { ...previous, target };
+      return updateAutomaticMaterials(previous, next);
+    });
+    if (applied) {
+      resetPreview();
+      setPrep(undefined);
+      setNotice(
+        "Creator " +
+          result.version +
+          " 已使用新建工程 " +
+          pathName(result.projectPath) +
+          "。",
+      );
+    }
+    return applied;
+  }
+
+  function changeEnvironment(environment: BuildTarget) {
+    if (
+      dashboardQueue &&
+      caseTargets &&
+      environment.launchMode === "dashboard" &&
+      typeof environment.dashboardPath === "string" &&
+      environment.dashboardPath
+    ) {
+      const path = environment.dashboardPath;
+      if (envPath === path) return;
+      projectCreations.supersede((attempt) => attempt.roundId === c.id);
+      resetPreview();
+      draft.setDraft((previous) => {
+        const next = updateCaseTargets(
+          previous,
+          caseTargets,
+          buildVersionRows(previous.target, caseTargets).map((row) => {
+            const target: BuildTarget = { ...row.target, dashboardPath: path };
+            delete target.creationReceiptId;
+            return target;
+          }),
+        );
+        return updateAutomaticMaterials(previous, next);
+      });
+      return;
+    }
+    changeTarget(withEnvironment(target, environment));
   }
   function open(m: Modal, title = "") {
     if (m === "project" && version)
@@ -512,6 +736,10 @@ export function BuildStudio({
     setName(title);
     setError("");
     setModal(m);
+  }
+  function openProjectCreation(recovery?: ProjectCreationAttempt) {
+    setCreationRecovery(recovery);
+    open("createProject");
   }
   function openCreatorScene() {
     setScene(true);
@@ -757,84 +985,76 @@ export function BuildStudio({
       }
     });
   }
+  function reviewAutomatic() {
+    if (
+      !dashboardQueue ||
+      !automaticRows ||
+      (needsProjectRoot && !creatorSettings.projectRoot.trim())
+    )
+      return;
+    const collection = {
+      ...roundDraft.collection,
+      title: "Dashboard 自动构建",
+      cases: [],
+    };
+    delete collection.groups;
+    const target = automaticBuildTarget(creatorSettings, automaticRows);
+    void perform("preview", async () => {
+      const plan = await window.qa.previewTask(plugin.id, {
+        requestId: crypto.randomUUID(),
+        chainId: chain.id,
+        title: collection.title,
+        target,
+        collection,
+      });
+      if (mounted.current && verifyAutomaticPreview(target)) {
+        setPreview({ plan, collection, target, automatic: true });
+        setTab("edit");
+      }
+    });
+  }
+  function verifyAutomaticPreview(previewTarget: BuildTarget) {
+    const latest = buildDraftSchema.safeParse(
+      readDraft(storage) ?? initial,
+    ).data;
+    if (
+      latest &&
+      latest.collection.id === c.id &&
+      automaticPreviewMatches(previewTarget, latest)
+    )
+      return true;
+    resetPreview();
+    setError("本轮目标或材料已更改，请重新预览整轮。");
+    return false;
+  }
   function start() {
     if (!preview?.plan.canStart) return;
+    if (
+      preview.automatic &&
+      (!preview.plan.automaticPlan || !verifyAutomaticPreview(preview.target))
+    )
+      return;
     const id = preview.plan.id;
     void perform("start", async () => {
       setPreview(undefined);
+      if (creatorBuild) draft.setDraft(clearAgcApprovals);
       const task = await window.qa.startTask(plugin.id, id);
       if (mounted.current) {
-        if (preview.versioned) {
-          const descriptor = preview.versioned.descriptor;
-          draft.setDraft((previous) =>
-            updateCaseTargets(
-              previous,
-              descriptor,
-              buildVersionRows(previous.target, descriptor).map((row) =>
-                freshMaterialTarget(row.target),
-              ),
-            ),
-          );
-        } else if (target.replaceAgcServiceConfig === true)
-          draft.setDraft((previous) => ({
-            ...previous,
-            target: freshMaterialTarget(previous.target),
-          }));
         openTask({ pluginId: task.pluginId, taskId: task.id });
       }
     });
   }
-  async function fetchVersion(
-    descriptor: NonNullable<BuildChain["caseTargets"]>,
-    id: string,
-    row: BuildTarget,
-  ) {
-    if (requests.current.has(id)) return;
-    const requestId = crypto.randomUUID();
-    requests.current.set(id, requestId);
-    setAcquiring((previous) => ({ ...previous, [id]: requestId }));
-    resetPreview();
-    try {
-      draft.setDraft((previous) =>
-        beginTargetPreparation(previous, descriptor, id, requestId),
-      );
-      const input = { ...row };
-      delete input[descriptor.itemIdKey];
-      const result = await window.qa.prepareCases(plugin.id, {
-        chainId: chain.id,
-        targetItemId: id,
-        requestId,
-        target: input,
-      });
-      if (
-        mounted.current &&
-        result.targetItemId === id &&
-        result.requestId === requestId
-      )
-        draft.setDraft((previous) =>
-          receiveTargetPreparation(previous, descriptor, result),
-        );
-    } catch (error) {
-      if (mounted.current)
-        draft.setDraft((previous) =>
-          receiveTargetPreparation(previous, descriptor, {
-            targetItemId: id,
-            requestId,
-            status: "failed",
-            definitions: [],
-            diagnostics: [{ status: "unknown", reason: message(error) }],
-          }),
-        );
-    } finally {
-      if (requests.current.get(id) === requestId) {
-        requests.current.delete(id);
-        if (mounted.current) setAcquiring(Object.fromEntries(requests.current));
-      }
-    }
-  }
   function fetchCases() {
     if (version && caseTargets) {
-      void fetchVersion(caseTargets, version.id, version.target);
+      resetPreview();
+      void prepareBuildVersion(
+        storage,
+        roundDraft,
+        caseTargets,
+        version.id,
+      ).catch((error) => {
+        if (mounted.current) setError(message(error));
+      });
       return;
     }
     void perform("prepare", async () => {
@@ -855,6 +1075,19 @@ export function BuildStudio({
       setPrep({ result, replace, target });
       setTab("edit");
     });
+  }
+  function prepareCurrentVersion() {
+    if (!versionValue(target.projectPath).trim()) {
+      if (
+        canUseProjectCreation &&
+        installation &&
+        (currentCreation || !projectCreations.error)
+      )
+        openProjectCreation(currentCreation);
+      else open("automaticProject");
+      return;
+    }
+    fetchCases();
   }
   function load(value: SavedCollection, append: boolean) {
     try {
@@ -1009,6 +1242,8 @@ export function BuildStudio({
     ...data.origins,
   };
   const showComparison = creator && comparing && page === "work" && !preview;
+  const showInspector =
+    !showComparison && (!creatorBuild || (page === "work" && !!envPath));
   const picker = (
     <ChainPicker
       plugins={plugins}
@@ -1021,7 +1256,7 @@ export function BuildStudio({
     <div className="studio-narrow-tabs">
       {picker}
       {(["directory", "edit", "scope"] as const)
-        .filter((k) => !showComparison || k !== "scope")
+        .filter((k) => showInspector || k !== "scope")
         .map((k, i) => (
           <button aria-pressed={tab === k} key={k} onClick={() => setTab(k)}>
             {
@@ -1058,30 +1293,110 @@ export function BuildStudio({
         : !target.projectPath
           ? "project"
           : undefined;
+  const installation = projectInstallation(data.target);
+  const canUseProjectCreation =
+    plugin.id === "creator-build" &&
+    chain.id === "build" &&
+    ["listProjectTemplates", "createProject", "getProjectCreationStatus"].every(
+      (id) => chain.setupActions?.some((action) => action.id === id),
+    );
+  const reviewable = projectCreations.attempts.filter((attempt) => {
+    if (creationNeedsReview(attempt)) return true;
+    if (
+      !attempt.applied ||
+      attempt.superseded ||
+      attempt.result.status !== "created"
+    )
+      return false;
+    // If the renderer closed before the target draft was saved, let QA recover
+    // the receipt against the original target.
+    const original = originalProjectTarget(roundDraft, caseTargets, attempt);
+    return !!original && matchesCreationTarget(attempt, original);
+  });
+  const currentCreation = reviewable.findLast(
+    (attempt) =>
+      !attempt.superseded &&
+      attempt.roundId === c.id &&
+      attempt.input.targetItemId === version?.id &&
+      matchesCreationTarget(attempt, data.target),
+  );
+  const reviewCreation = currentCreation ?? reviewable.at(-1);
+  const projectCreationActions = canUseProjectCreation &&
+    !preview &&
+    page === "work" && (
+      <>
+        {installation && !currentCreation && (
+          <button
+            type="button"
+            disabled={preparingVersion || !!projectCreations.error}
+            onClick={() => openProjectCreation()}
+          >
+            新建工程
+          </button>
+        )}
+        {reviewCreation && (
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => openProjectCreation(reviewCreation)}
+          >
+            核对建项结果
+          </button>
+        )}
+        {projectCreations.error && (
+          <small className="error-text" role="alert">
+            {projectCreations.error}
+          </small>
+        )}
+      </>
+    );
   const fetchLabel = version ? "获取此版本用例" : "接入并获取用例";
-  const progress =
-    plugin.id === "creator-build" && round && page === "work"
+  const caseProgress =
+    creatorBuild && round && page === "work"
       ? buildDraftProgress({
           target,
           setup,
           fetchLabel,
           selectMultipleVersions: !!caseTargets && !version,
-          hasDefinitions: defs.length > 0,
+          hasDefinitions:
+            defs.length > 0 &&
+            (!dashboardVersion ||
+              bucket?.preparedFingerprint ===
+                targetFingerprint(target, plugin.id)),
           operation: preparingVersion
             ? "prepare"
-            : operation === "other"
+            : dashboardVersion || operation === "other"
               ? undefined
               : operation,
-          failure: progressFailure,
+          failure: dashboardVersion ? undefined : progressFailure,
           preparation: prep?.result,
           needsAdoption: !!prep?.replace && prep.result.status !== "failed",
-          preview: preview?.plan,
+          preview: dashboardVersion ? undefined : preview?.plan,
           scope:
             version && (operation === "preview" || preview?.versioned)
               ? (selectedCollection(roundDraft).groups?.length ?? 0)
               : selected.length,
         })
       : undefined;
+  const progress: Progress | undefined =
+    dashboardVersion && page === "work"
+      ? {
+          labels: automaticBuildStages,
+          stage: "plan",
+          tone: operation
+            ? "active"
+            : preview?.plan.canStart === false
+              ? "blocked"
+              : "wait",
+          current:
+            operation === "preview"
+              ? "执行器正在确认整轮计划"
+              : preview
+                ? "核对本轮版本和工程"
+                : "选择版本和工程后预览整轮",
+          next: preview ? "确认后开始构建" : "预览整轮",
+        }
+      : caseProgress;
   const fetchButton = creator && (!defs.length || !!version) && (
     <button
       className={defs.length ? undefined : "primary"}
@@ -1142,26 +1457,163 @@ export function BuildStudio({
       );
     if (setup === "project")
       prepareAction = (
-        <button className="primary" onClick={() => open("project")}>
-          选择工程
-        </button>
+        <>
+          <button className="primary" onClick={() => open("project")}>
+            选择工程
+          </button>
+          {projectCreationActions}
+        </>
       );
   }
+  const automaticAgc =
+    previewAllPlatforms &&
+    !!chain.targetSchema.properties?.agcServiceConfigPath;
   const materialAvailable = !!(
-    properties.agcServiceConfigPath ||
-    properties.materialsPath ||
+    (!automaticAgc &&
+      (properties.agcServiceConfigPath || properties.materialsPath)) ||
     chain.setupActions?.some((a) => a.id === "configureAndroidTools")
+  );
+  const showVersionCombinations = !dashboardVersion || defs.length > 0;
+  const manageCollections =
+    creatorBuild && round && !preview && relevant.length > 0;
+  const showProgressHeader =
+    !!progress &&
+    (!creatorBuild || (!!envPath && setup !== "dashboard-version"));
+  function reviewRound() {
+    if (previewAllPlatforms) {
+      reviewAutomatic();
+      return;
+    }
+    switchPage("work");
+    const whole = selectedCollection(roundDraft);
+    review(
+      version
+        ? {
+            ...whole,
+            groups: versionRows.flatMap(
+              (row) =>
+                whole.groups?.filter(
+                  (group) => group.targetItemId === row.id,
+                ) ?? [],
+            ),
+          }
+        : scoped,
+    );
+  }
+  const actions = (
+    <div
+      className="studio-foot"
+      role="group"
+      aria-label="本轮操作"
+      ref={setActionHost}
+    >
+      {showingScene && (
+        <button
+          onClick={() => {
+            setScene(false);
+            if (dashboardVersion || firstRead) setTab("edit");
+          }}
+        >
+          返回本轮
+        </button>
+      )}
+      {preview?.automatic && (
+        <>
+          <button onClick={() => setPreview(undefined)}>返回设置</button>
+          <button
+            className="primary"
+            disabled={!preview.plan.canStart || !preview.plan.automaticPlan}
+            onClick={start}
+          >
+            开始构建
+          </button>
+        </>
+      )}
+      {!preview && !showingScene && (dashboardQueue || !firstRead) && (
+        <>
+          {version && !previewAllPlatforms && (
+            <small className="studio-action-scope">
+              整轮 {versionRows.length} 个版本 ·{" "}
+              {selectedCollection(roundDraft).groups?.length ?? 0} 组
+            </small>
+          )}
+          {!firstRead && (
+            <button
+              onClick={() => open("save", base?.collection.title ?? c.title)}
+            >
+              {round ? "另存为集合" : "保存个人集合"}
+            </button>
+          )}
+          {!round && (
+            <button
+              className="text-button"
+              onClick={() =>
+                useDraftInRound({
+                  pluginName: plugin.name,
+                  collection: {
+                    ...(version ? selectedCollection(roundDraft) : scoped),
+                    title: c.title + " · 草稿",
+                  },
+                  target: version
+                    ? roundDraft.target
+                    : freshMaterialTarget(target),
+                  definitions: version ? [] : defs,
+                  ...(version && { caseTargets, targetDrafts }),
+                })
+              }
+            >
+              追加草稿到本轮
+            </button>
+          )}
+          {dashboardQueue && (
+            <label className="studio-preview-scope">
+              执行范围
+              <select
+                value={previewScope}
+                onChange={(event) => {
+                  const scope = event.target.value as typeof previewScope;
+                  changeCreatorSettings((previous) => ({
+                    ...previous,
+                    previewScope: scope,
+                  }));
+                }}
+              >
+                <option value="all-platforms">全部 Builder 平台</option>
+                <option value="selected-groups">已选用例组合</option>
+              </select>
+            </label>
+          )}
+          <button
+            className="primary"
+            disabled={
+              previewAllPlatforms
+                ? needsProjectRoot && !creatorSettings.projectRoot.trim()
+                : !!staleMessage
+            }
+            onClick={reviewRound}
+          >
+            {automaticAvailable ? "预览整轮" : "预览执行计划"}
+          </button>
+        </>
+      )}
+    </div>
   );
   return (
     <section
       ref={region}
-      className={"build-studio tab-" + tab}
+      className={
+        "build-studio tab-" + tab + (creatorBuild ? " creator-studio" : "")
+      }
       data-page="build-studio"
+      data-dashboard-build={dashboardQueue || undefined}
       data-compare={showComparison}
-      data-stage-progress={!!progress}
+      data-stage-progress={showProgressHeader}
+      data-inspector={showInspector}
     >
       {narrowTabs}
-      {progress && <BuildProgressHeader progress={progress} />}
+      {showProgressHeader && progress && (
+        <BuildProgressHeader progress={progress} />
+      )}
       <fieldset
         className="studio-layout plain-fieldset"
         disabled={busy}
@@ -1180,7 +1632,7 @@ export function BuildStudio({
                 }}
               >
                 <StudioIcon name="work" />
-                {round ? "本轮工作" : "集合编辑"}
+                {round ? (creatorBuild ? "本轮配置" : "本轮工作") : "集合编辑"}
               </button>
               {round && (
                 <button
@@ -1189,91 +1641,157 @@ export function BuildStudio({
                   title="新一轮测试"
                   onClick={() => open("newRound")}
                 >
-                  ＋
+                  {creatorBuild ? "新一轮" : "＋"}
                 </button>
               )}
             </div>
-            <button
-              aria-current={page === "library" ? "page" : undefined}
-              onClick={() => {
-                setComparing(false);
-                switchPage("library");
-                setTab("edit");
-              }}
-            >
-              <StudioIcon name="library" />
-              集合与草稿
-            </button>
+            {activeTask && (
+              <button
+                onClick={() =>
+                  openTask({
+                    pluginId: activeTask.pluginId,
+                    taskId: activeTask.id,
+                  })
+                }
+              >
+                回到任务
+              </button>
+            )}
+            {creatorSettings.retry && (
+              <button
+                onClick={() => {
+                  if (isolatedRetry && returnToRound) {
+                    returnToRound();
+                    return;
+                  }
+                  const previous = creatorRoundBeforeRetry(chain, envPath);
+                  if (!previous) {
+                    setError("没有找到原队列，可在这里重新选择版本。");
+                    return;
+                  }
+                  resetPreview();
+                  draft.setDraft(previous);
+                }}
+              >
+                返回完整队列
+              </button>
+            )}
+            {(!creatorBuild || !round) && (
+              <button
+                aria-current={page === "library" ? "page" : undefined}
+                onClick={() => {
+                  setComparing(false);
+                  switchPage("library");
+                  setTab("edit");
+                }}
+              >
+                <StudioIcon name="library" />
+                集合与草稿
+              </button>
+            )}
           </nav>
           {page === "work" && (
             <>
-              {caseTargets && (
-                <BuildVersionEditorRail
-                  rows={versionRows}
-                  drafts={targetDrafts}
-                  selected={version?.id ?? ""}
-                  acquiring={acquiring}
-                  pluginId={plugin.id}
-                  folded={!!rail.draft.versionsFolded}
-                  toggleFold={() =>
-                    rail.setDraft((previous) => ({
+              {caseTargets &&
+                (!creatorBuild || envPath || versionRows.length > 0) && (
+                  <BuildVersionEditorRail
+                    rows={versionRows}
+                    drafts={targetDrafts}
+                    selected={version?.id ?? ""}
+                    acquiring={acquiring}
+                    pluginId={plugin.id}
+                    folded={!!rail.draft.versionsFolded}
+                    toggleFold={() =>
+                      rail.setDraft((previous) => ({
+                        ...previous,
+                        versionsFolded: !previous.versionsFolded,
+                      }))
+                    }
+                    readOnly={!!preview}
+                    minimumRows={dashboardQueue ? 0 : 1}
+                    projectLabel={
+                      dashboardQueue
+                        ? ({ target: row }) =>
+                            row.projectPath
+                              ? pathName(row.projectPath)
+                              : "构建时新建 · " +
+                                automaticTemplateLabel(
+                                  String(
+                                    row.template ??
+                                      creatorSettings.defaultTemplate,
+                                  ),
+                                )
+                        : undefined
+                    }
+                    choose={(id) => {
+                      if (!preview) {
+                        selectVersion(id);
+                        return;
+                      }
+                      versionFocus.setDraft(id);
+                      setTab("edit");
+                      requestAnimationFrame(() =>
+                        editor.current
+                          ?.querySelector(
+                            '[data-preview-target="' + CSS.escape(id) + '"]',
+                          )
+                          ?.scrollIntoView({ block: "nearest" }),
+                      );
+                    }}
+                    add={openAddVersion}
+                    move={moveVersion}
+                    remove={() => open("removeBuildVersion")}
+                  />
+                )}
+              {(!creatorBuild || (platformRows.length > 0 && !preview)) && (
+                <BuildPlatformTree
+                  rows={platformRows}
+                  query={query}
+                  onQuery={setQuery}
+                  current={platform?.id}
+                  currentGroup={active?.id}
+                  grouped={plugin.id === "creator-build"}
+                  preparing={operation === "prepare" || preparingVersion}
+                  reviewing={!!preview}
+                  foldedCategories={platformFold.categories}
+                  foldedPlatforms={platformFold.platforms}
+                  setCategoryFolded={(id, folded) =>
+                    setPlatformFold((previous) => ({
                       ...previous,
-                      versionsFolded: !previous.versionsFolded,
+                      categories: { ...previous.categories, [id]: folded },
                     }))
                   }
-                  choose={selectVersion}
-                  add={openAddVersion}
-                  move={moveVersion}
-                  remove={() => open("removeBuildVersion")}
+                  setPlatformFolded={(id, folded) =>
+                    setPlatformFold((previous) => ({
+                      ...previous,
+                      platforms: folded
+                        ? [
+                            ...(previous.platforms ?? []).filter(
+                              (item) => item !== id,
+                            ),
+                            id,
+                          ]
+                        : previous.platforms?.filter((item) => item !== id),
+                    }))
+                  }
+                  choosePlatform={(id) => {
+                    view.setDraft(id);
+                    setTab("edit");
+                  }}
+                  includePlatform={(id, included) => setPlatform(id, !included)}
+                  chooseGroup={(unit, id) => {
+                    selectUnit(unit);
+                    view.setDraft(id);
+                  }}
+                  chooseField={(key, id) => {
+                    setComparing(false);
+                    view.setDraft(id);
+                    setOnly(false);
+                    setFieldFocus(key);
+                    setTab("edit");
+                  }}
                 />
               )}
-              <BuildPlatformTree
-                rows={platformRows}
-                query={query}
-                onQuery={setQuery}
-                current={platform?.id}
-                currentGroup={active?.id}
-                grouped={plugin.id === "creator-build"}
-                preparing={operation === "prepare" || preparingVersion}
-                reviewing={!!preview}
-                foldedCategories={platformFold.categories}
-                foldedPlatforms={platformFold.platforms}
-                setCategoryFolded={(id, folded) =>
-                  setPlatformFold((previous) => ({
-                    ...previous,
-                    categories: { ...previous.categories, [id]: folded },
-                  }))
-                }
-                setPlatformFolded={(id, folded) =>
-                  setPlatformFold((previous) => ({
-                    ...previous,
-                    platforms: folded
-                      ? [
-                          ...(previous.platforms ?? []).filter(
-                            (item) => item !== id,
-                          ),
-                          id,
-                        ]
-                      : previous.platforms?.filter((item) => item !== id),
-                  }))
-                }
-                choosePlatform={(id) => {
-                  view.setDraft(id);
-                  setTab("edit");
-                }}
-                includePlatform={(id, included) => setPlatform(id, !included)}
-                chooseGroup={(unit, id) => {
-                  selectUnit(unit);
-                  view.setDraft(id);
-                }}
-                chooseField={(key, id) => {
-                  setComparing(false);
-                  view.setDraft(id);
-                  setOnly(false);
-                  setFieldFocus(key);
-                  setTab("edit");
-                }}
-              />
             </>
           )}
         </aside>
@@ -1292,7 +1810,7 @@ export function BuildStudio({
                 setTab("edit");
               }}
             >
-              继续{round ? "本轮" : "编辑"}
+              继续{round ? (creatorBuild ? "配置" : "本轮") : "编辑"}
             </button>
             <CollectionLibrary
               saved={saved}
@@ -1342,81 +1860,83 @@ export function BuildStudio({
             ref={editor}
             hidden={showComparison}
           >
-            <div className="section-heading">
-              <div className="studio-platform-heading">
-                <span className="studio-device">
-                  <StudioIcon name="device" />
-                </span>
-                <div>
-                  <h2>
-                    {preview ? "执行计划" : (platform?.title ?? "准备构建用例")}
-                  </h2>
-                  <small>
-                    {round
-                      ? (platform?.id ?? chain.title)
-                      : "个人集合 · " + c.title}
-                    {platform && (creator ? " · Builder 配置" : " · 静态用例")}
-                  </small>
+            {(!creatorBuild || !preview) && (
+              <div className="section-heading">
+                <div className="studio-platform-heading">
+                  <span className="studio-device">
+                    <StudioIcon name="device" />
+                  </span>
+                  <div>
+                    <h2>
+                      {preview
+                        ? "执行计划"
+                        : (!dashboardVersion && platform?.title) ||
+                          (creatorBuild ? "Creator 构建" : "准备构建用例")}
+                    </h2>
+                    <small>
+                      {round
+                        ? (!dashboardVersion && platform?.id) || chain.title
+                        : "个人集合 · " + c.title}
+                      {platform &&
+                        !dashboardVersion &&
+                        (creator ? " · Builder 配置" : " · 静态用例")}
+                    </small>
+                  </div>
                 </div>
-              </div>
-              {platform && !preview && (
-                <div className="toolbar">
-                  <button
-                    disabled={creator && !localUnits.length}
-                    onClick={() => setPlatform(platform.id, false, true)}
-                  >
-                    {creator
-                      ? version
-                        ? "本版本只测此平台"
-                        : "本轮只测此平台"
-                      : "只取此平台"}
-                  </button>
-                  {creator && units.length >= 2 && (
+                {platform && !preview && (
+                  <div className="toolbar">
                     <button
-                      ref={compareEntry}
-                      onClick={() => {
-                        editorScroll.current = editor.current?.scrollTop ?? 0;
-                        setScene(false);
-                        setComparing(true);
-                        setTab("edit");
-                      }}
+                      disabled={creator && !localUnits.length}
+                      onClick={() => setPlatform(platform.id, false, true)}
                     >
-                      组合对照
+                      {dashboardVersion
+                        ? "仅保留此平台的组合"
+                        : creator
+                          ? version
+                            ? "本版本只测此平台"
+                            : "本轮只测此平台"
+                          : "只取此平台"}
                     </button>
-                  )}
-                </div>
-              )}
-            </div>
-            {version && (
+                    {creator && units.length >= 2 && (
+                      <button
+                        ref={compareEntry}
+                        onClick={() => {
+                          editorScroll.current = editor.current?.scrollTop ?? 0;
+                          setScene(false);
+                          setComparing(true);
+                          setTab("edit");
+                        }}
+                      >
+                        组合对照
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            {version && !dashboardVersion && (!creatorBuild || !preview) && (
               <p className="hint">正在查看 {versionTitle(version.target)}</p>
             )}
-            {progress && (
-              <BuildProgressPanel
-                progress={progress}
-                actions={
-                  prepareAction ? (
-                    <>
-                      {!setup && (
-                        <small>
-                          读取实际 Builder 的平台与字段，准备阶段提交 0 次构建。
-                        </small>
-                      )}
-                      {prepareAction}
-                      {firstRead &&
-                        dashboard &&
-                        envPath &&
-                        !showingScene &&
-                        setup !== "dashboard-version" &&
-                        connect?.targetQueue && (
-                          <button onClick={openCreatorScene}>
-                            编排接入队列
-                          </button>
+            {caseProgress &&
+              !dashboardVersion &&
+              (!creatorBuild || !preview) && (
+                <BuildProgressPanel
+                  progress={caseProgress}
+                  actions={
+                    prepareAction ? (
+                      <>
+                        {!setup && (
+                          <small>
+                            读取实际 Builder 的平台与字段，准备阶段提交 0
+                            次构建。
+                          </small>
                         )}
-                    </>
-                  ) : undefined
-                }
-              />
-            )}
+                        {prepareAction}
+                      </>
+                    ) : undefined
+                  }
+                />
+              )}
             {error && (
               <p role="alert" className="error-text">
                 {error}
@@ -1430,7 +1950,7 @@ export function BuildStudio({
             {draft.storageError && (
               <div>
                 <DraftNotice {...draft} discard={() => draft.clearDraft()} />
-                <button onClick={() => draft.setDraft(data)}>
+                <button onClick={() => draft.setDraft((previous) => previous)}>
                   重试保存草稿
                 </button>
               </div>
@@ -1443,7 +1963,57 @@ export function BuildStudio({
                 {String(target.projectPath ?? "")}，执行器将在现场复核。
               </div>
             )}
-            {preview ? (
+            {dashboardVersion && !preview && (
+              <>
+                <div className="toolbar creator-environment-line">
+                  <small title={envPath}>
+                    通过 Dashboard · {pathName(envPath)}
+                  </small>
+                  <button
+                    className="text-button"
+                    onClick={() => open("environment")}
+                  >
+                    更改环境
+                  </button>
+                  <button className="text-button" onClick={openCreatorScene}>
+                    查看本版接入
+                  </button>
+                </div>
+                <AutomaticBuildSettings
+                  settings={creatorSettings}
+                  current={dashboardVersion}
+                  hasNewProjects={needsProjectRoot}
+                  change={changeCreatorSettings}
+                  editProject={() => open("automaticProject")}
+                  editAgc={automaticAgc ? open : undefined}
+                  projectActions={projectCreationActions}
+                  prepareCases={prepareCurrentVersion}
+                  preparing={preparingVersion}
+                />
+                {caseProgress && (preparingVersion || prep) && (
+                  <BuildProgressPanel progress={caseProgress} />
+                )}
+              </>
+            )}
+            {preview?.automatic && automaticRows ? (
+              <AutomaticBuildPreview
+                preview={preview.plan}
+                versionItems={automaticRows}
+                settings={creatorSettings}
+                selected={version?.id}
+                canStart={preview.plan.canStart && !!preview.plan.automaticPlan}
+                adjust={(id) => {
+                  selectVersion(id);
+                  requestAnimationFrame(() =>
+                    editor.current
+                      ?.querySelector<HTMLButtonElement>(
+                        "[data-version-project]",
+                      )
+                      ?.focus(),
+                  );
+                }}
+              />
+            ) : preview ? (
               <ExecutionPreview
                 plan={preview.plan}
                 collection={preview.collection}
@@ -1473,6 +2043,7 @@ export function BuildStudio({
                 }}
                 previewReady={review}
                 start={start}
+                startLabel={automaticAvailable ? "开始构建" : undefined}
               />
             ) : (
               <>
@@ -1486,7 +2057,7 @@ export function BuildStudio({
                     )}
                   </p>
                 )}
-                {!progress && prepareAction && (
+                {!progress && !dashboardVersion && prepareAction && (
                   <div className="studio-first-read">
                     <p>
                       从所选 Creator 和工程获取全部 Builder
@@ -1562,6 +2133,7 @@ export function BuildStudio({
                     </div>
                   )}
                 {only &&
+                  platform &&
                   (!active ||
                     !active.members.some(
                       (m) => Object.keys(m.parameters).length,
@@ -1805,31 +2377,33 @@ export function BuildStudio({
             )}
           </section>
         )}
-        <aside className="studio-inspector" hidden={showComparison}>
+        <aside className="studio-inspector" hidden={!showInspector}>
           <div className="studio-inspector-scroll">
-            <header className="studio-round-heading">
-              <h2>
-                {preview
-                  ? "本轮计划"
-                  : showingScene
-                    ? dashboard
-                      ? "Dashboard 现场"
-                      : "Creator 直启"
-                    : "本轮"}
-              </h2>
-              <small>
-                {preview
-                  ? "已预览"
-                  : showingScene
-                    ? "启动环境"
-                    : firstRead
-                      ? operation === "prepare"
-                        ? "获取用例中"
-                        : "准备中"
-                      : "编辑中"}
-              </small>
-            </header>
-            {!showingScene && !preview?.versioned && (
+            {(!dashboardVersion || showingScene || preview?.versioned) && (
+              <header className="studio-round-heading">
+                <h2>
+                  {preview
+                    ? "本轮计划"
+                    : showingScene
+                      ? dashboard
+                        ? "Dashboard 现场"
+                        : "Creator 直启"
+                      : "本轮"}
+                </h2>
+                <small>
+                  {preview
+                    ? "已预览"
+                    : showingScene
+                      ? "启动环境"
+                      : firstRead
+                        ? operation === "prepare"
+                          ? "获取用例中"
+                          : "准备中"
+                        : "编辑中"}
+                </small>
+              </header>
+            )}
+            {!showingScene && !dashboardVersion && !preview?.versioned && (
               <section className="studio-target-summary">
                 <div className="section-heading">
                   <h3>{preview ? "计划目标" : "启动与工程"}</h3>
@@ -1905,6 +2479,10 @@ export function BuildStudio({
                     </dd>
                   </div>
                 </dl>
+                {!((firstRead || version) && setup === "project") &&
+                  projectCreationActions && (
+                    <div className="toolbar">{projectCreationActions}</div>
+                  )}
                 {creator && envPath && !preview && (
                   <button
                     className="studio-scene-link"
@@ -1925,6 +2503,7 @@ export function BuildStudio({
                   visible={visible}
                   target={target}
                   collectionId={c.id}
+                  targetItemId={version?.id}
                   recent={
                     startedQueue?.path === envPath
                       ? startedQueue.task
@@ -1936,11 +2515,15 @@ export function BuildStudio({
                       : undefined
                   }
                   tasks={tasks}
-                  openTask={(t) =>
-                    openTask({ pluginId: t.pluginId, taskId: t.id })
+                  openTask={(t, versionItemId) =>
+                    openTask(
+                      { pluginId: t.pluginId, taskId: t.id },
+                      versionItemId,
+                    )
                   }
                 />
                 {dashboard &&
+                  (!dashboardQueue || !activeTask) &&
                   connect?.targetQueue &&
                   (editQueue ? (
                     <TargetQueuePanel
@@ -1960,7 +2543,7 @@ export function BuildStudio({
                     />
                   ) : (
                     <button onClick={() => setEditQueue(true)}>
-                      编辑接入队列
+                      编排接入队列
                     </button>
                   ))}
                 {dashboard && startedQueue?.path === envPath && (
@@ -1995,193 +2578,156 @@ export function BuildStudio({
                     : "预计构建 " + preview.plan.plannedSubmissions + " 次"}
                 </p>
               </section>
-            ) : (
+            ) : !preview?.automatic ? (
               <>
-                {materialAvailable && !preview && (
-                  <button
-                    className="studio-material-entry studio-strip"
-                    onClick={() => open("materials")}
-                  >
-                    <StudioIcon name="materials" />
-                    材料与工具
-                    <small>
-                      {target.agcServiceConfigPath || target.materialsPath
-                        ? "已选文件"
-                        : "按需配置"}{" "}
-                      ›
-                    </small>
-                  </button>
-                )}
-                <div className="studio-scope-head">
-                  <h3>
-                    {version ? "此版本清单" : round ? "本轮清单" : "集合草稿"}
-                  </h3>
-                  <div>
-                    <small>
-                      {selected.length} / {units.length} 组
-                    </small>
-                    {!preview &&
-                      page === "work" &&
-                      (defs.length > 0 || !creator) && (
+                {materialAvailable &&
+                  !preview &&
+                  (!dashboardVersion || !!target.projectPath) && (
+                    <button
+                      className="studio-material-entry studio-strip"
+                      onClick={() => open("materials")}
+                    >
+                      <StudioIcon name="materials" />
+                      {automaticAgc ? "Android 工具路径" : "材料与工具"}
+                      {!automaticAgc && (
+                        <small>
+                          {target.agcServiceConfigPath || target.materialsPath
+                            ? "已选文件"
+                            : "按需配置"}{" "}
+                          ›
+                        </small>
+                      )}
+                    </button>
+                  )}
+                {(showVersionCombinations || manageCollections) && (
+                  <div className="studio-scope-head">
+                    {showVersionCombinations && (
+                      <h3>
+                        {dashboardVersion
+                          ? "此版本组合"
+                          : version
+                            ? "此版本清单"
+                            : round
+                              ? "本轮清单"
+                              : "集合草稿"}
+                      </h3>
+                    )}
+                    <div>
+                      {showVersionCombinations && (
+                        <small>
+                          {selected.length} / {units.length} 组
+                        </small>
+                      )}
+                      {!preview &&
+                        page === "work" &&
+                        (defs.length > 0 || !creator) && (
+                          <button
+                            className="text-button"
+                            title="载入已有集合"
+                            aria-label="载入已有集合"
+                            onClick={() => open("load")}
+                          >
+                            ＋
+                          </button>
+                        )}
+                      {manageCollections && (
                         <button
                           className="text-button"
-                          title="载入已有集合"
-                          aria-label="载入已有集合"
-                          onClick={() => open("load")}
+                          onClick={() => switchPage("library")}
                         >
-                          ＋
+                          管理个人集合
                         </button>
                       )}
+                    </div>
                   </div>
-                </div>
+                )}
                 {!creator && (
                   <p className="hint">
                     所选组将在 {chosenPlatforms.length}{" "}
                     个所选平台展开，次数以执行器预览为准。
                   </p>
                 )}
-                <BuildUnitList
-                  units={
-                    preview ? studioUnits(preview.collection, defs) : units
-                  }
-                  defs={defs}
-                  origins={origins}
-                  excluded={excluded}
-                  preview={!!preview}
-                  select={(u) => {
-                    setPreview(undefined);
-                    switchPage("work");
-                    selectUnit(u);
-                  }}
-                  exclude={exclude}
-                  move={move}
-                  remove={
-                    !round && !preview
-                      ? (unit) => {
-                          const removedMembers = new Set(
-                            unit.members.map((m) => m.instanceId),
-                          );
-                          change({
-                            ...data,
-                            collection: c.groups
-                              ? {
-                                  ...c,
-                                  groups: c.groups.filter(
-                                    (g) => g.groupId !== unit.id,
-                                  ),
-                                }
-                              : {
-                                  ...c,
-                                  cases: c.cases.filter(
-                                    (m) => !removedMembers.has(m.instanceId),
-                                  ),
-                                },
-                            excluded: data.excluded?.filter(
-                              (id) => id !== unit.id,
-                            ),
-                            origins: Object.fromEntries(
-                              Object.entries(origins).filter(
-                                ([id]) => !removedMembers.has(id),
-                              ),
-                            ),
-                          });
-                        }
-                      : undefined
-                  }
-                />
-                {!units.length && <p className="hint">从目录选入本轮组合。</p>}
-              </>
-            )}
-          </div>
-          <div className="studio-foot" ref={setActionHost}>
-            {showingScene && (
-              <button
-                onClick={() => {
-                  setScene(false);
-                  if (firstRead) setTab("edit");
-                }}
-              >
-                返回本轮
-              </button>
-            )}
-            {!preview && !showingScene && !firstRead && (
-              <>
-                <button
-                  onClick={() =>
-                    open("save", base?.collection.title ?? c.title)
-                  }
-                >
-                  {round ? "另存为集合" : "保存个人集合"}
-                </button>
-                <button
-                  className="primary"
-                  disabled={!!staleMessage}
-                  onClick={() => {
-                    switchPage("work");
-                    const whole = selectedCollection(roundDraft);
-                    review(
-                      version
-                        ? {
-                            ...whole,
-                            groups: versionRows.flatMap(
-                              (row) =>
-                                whole.groups?.filter(
-                                  (group) => group.targetItemId === row.id,
-                                ) ?? [],
-                            ),
-                          }
-                        : scoped,
-                    );
-                  }}
-                >
-                  预览执行计划
-                </button>
-                {version && (
-                  <small>
-                    整轮 {versionRows.length} 个版本 ·{" "}
-                    {selectedCollection(roundDraft).groups?.length ?? 0} 组
-                  </small>
-                )}
-                {!round && (
-                  <button
-                    className="text-button"
-                    onClick={() =>
-                      useDraftInRound({
-                        pluginName: plugin.name,
-                        collection: {
-                          ...(version
-                            ? selectedCollection(roundDraft)
-                            : scoped),
-                          title: c.title + " · 草稿",
-                        },
-                        target: version
-                          ? roundDraft.target
-                          : freshMaterialTarget(target),
-                        definitions: version ? [] : defs,
-                        ...(version && { caseTargets, targetDrafts }),
-                      })
+                {showVersionCombinations && (
+                  <BuildUnitList
+                    units={
+                      preview ? studioUnits(preview.collection, defs) : units
                     }
-                  >
-                    追加草稿到本轮
-                  </button>
+                    defs={defs}
+                    origins={origins}
+                    excluded={excluded}
+                    preview={!!preview}
+                    select={(u) => {
+                      setPreview(undefined);
+                      switchPage("work");
+                      selectUnit(u);
+                    }}
+                    exclude={exclude}
+                    move={move}
+                    remove={
+                      !round && !preview
+                        ? (unit) => {
+                            const removedMembers = new Set(
+                              unit.members.map((m) => m.instanceId),
+                            );
+                            change({
+                              ...data,
+                              collection: c.groups
+                                ? {
+                                    ...c,
+                                    groups: c.groups.filter(
+                                      (g) => g.groupId !== unit.id,
+                                    ),
+                                  }
+                                : {
+                                    ...c,
+                                    cases: c.cases.filter(
+                                      (m) => !removedMembers.has(m.instanceId),
+                                    ),
+                                  },
+                              excluded: data.excluded?.filter(
+                                (id) => id !== unit.id,
+                              ),
+                              origins: Object.fromEntries(
+                                Object.entries(origins).filter(
+                                  ([id]) => !removedMembers.has(id),
+                                ),
+                              ),
+                            });
+                          }
+                        : undefined
+                    }
+                  />
+                )}
+                {showVersionCombinations && !units.length && (
+                  <p className="hint">从目录选入本轮组合。</p>
                 )}
               </>
-            )}
+            ) : null}
           </div>
+          {!creatorBuild && actions}
         </aside>
+        {creatorBuild &&
+          page === "work" &&
+          (showingScene ||
+            preview ||
+            (dashboardQueue && !showComparison) ||
+            (!firstRead && !showComparison)) &&
+          actions}
       </fieldset>
-      <footer className="studio-status">
-        <small>
-          {draft.storageError
-            ? "草稿保存异常"
-            : draft.hasDraft
-              ? "本机草稿"
-              : "当前工作区"}
-        </small>
-        <small>
-          {plugin.name} · {plugin.version}
-        </small>
-      </footer>
+      {!creatorBuild && (
+        <footer className="studio-status">
+          <small>
+            {draft.storageError
+              ? "草稿保存异常"
+              : draft.hasDraft
+                ? "本机草稿"
+                : "当前工作区"}
+          </small>
+          <small>
+            {plugin.name} · {plugin.version}
+          </small>
+        </footer>
+      )}
       {modal === "buildVersions" && dashboard && (
         <DashboardVersionPicker
           plugin={plugin}
@@ -2203,10 +2749,28 @@ export function BuildStudio({
           apply={(item) => addVersions([freshVersionTarget(item, false)])}
         />
       )}
+      {modal === "automaticProject" && dashboardVersion && (
+        <AutomaticProjectEditor
+          row={dashboardVersion}
+          defaultTemplate={creatorSettings.defaultTemplate}
+          close={() => setModal(null)}
+          save={(row) => {
+            const next = { ...data.target };
+            delete next.projectPath;
+            delete next.template;
+            changeTarget({
+              ...next,
+              ...(row.projectPath && { projectPath: row.projectPath }),
+              ...(row.template && { template: row.template }),
+            });
+            setModal(null);
+          }}
+        />
+      )}
       {modal === "removeBuildVersion" &&
         version &&
         caseTargets &&
-        versionRows.length > 1 && (
+        versionRows.length > (dashboardQueue ? 0 : 1) && (
           <Dialog
             title="移出本轮版本"
             onClose={() => setModal(null)}
@@ -2221,12 +2785,20 @@ export function BuildStudio({
                     resetPreview();
                     draft.setDraft((previous) =>
                       updateCaseTargets(
-                        previous,
+                        remaining.length
+                          ? previous
+                          : {
+                              ...previous,
+                              target: {
+                                launchMode: "dashboard",
+                                dashboardPath: envPath,
+                              },
+                            },
                         caseTargets,
                         remaining.map((row) => row.target),
                       ),
                     );
-                    selectVersion(remaining[0].id);
+                    selectVersion(remaining[0]?.id ?? "");
                     setModal(null);
                   }}
                 >
@@ -2262,7 +2834,7 @@ export function BuildStudio({
                   : undefined
             }
             close={() => setModal(null)}
-            apply={(v) => changeTarget(withEnvironment(target, v))}
+            apply={changeEnvironment}
           />
         ) : (
           <TargetFields
@@ -2274,6 +2846,24 @@ export function BuildStudio({
             apply={changeTarget}
           />
         ))}
+      {modal === "createProject" && (installation || creationRecovery) && (
+        <BuildProjectCreation
+          installation={installation}
+          roundId={c.id}
+          targetItemId={version?.id}
+          originalProjectPath={versionValue(data.target.projectPath)}
+          defaultTemplate={
+            target.template === "gi" || target.template === "hello-world"
+              ? target.template
+              : creatorSettings.defaultTemplate
+          }
+          defaultParentDirectory={creatorSettings.projectRoot}
+          recovery={creationRecovery}
+          record={projectCreations.record}
+          useProject={useCreatedProject}
+          close={() => setModal(null)}
+        />
+      )}
       {modal === "project" && version && (
         <Dialog
           title="本轮目标"
@@ -2320,6 +2910,7 @@ export function BuildStudio({
                 "platforms",
                 "agcServiceConfigPath",
                 "replaceAgcServiceConfig",
+                "creationReceiptId",
                 "materialsPath",
               ].includes(k),
           )}
@@ -2333,12 +2924,45 @@ export function BuildStudio({
           }
         />
       )}
+      {(modal === "roundAgc" || modal === "versionAgc") &&
+        automaticAgc &&
+        dashboardVersion && (
+          <AutomaticAgcDialog
+            settings={creatorSettings}
+            row={modal === "versionAgc" ? dashboardVersion : undefined}
+            close={() => setModal(null)}
+            save={(material) => {
+              const itemId =
+                modal === "versionAgc"
+                  ? dashboardVersion.versionItemId
+                  : undefined;
+              resetPreview();
+              draft.setDraft((previous) =>
+                setAgcMaterial(previous, itemId, material),
+              );
+              setModal(null);
+            }}
+          />
+        )}
       {modal === "materials" && (
         <BuildMaterials
           pluginId={plugin.id}
           chain={chain}
           target={target}
-          change={changeTarget}
+          toolsOnly={automaticAgc}
+          change={(next) => {
+            if (!dashboardVersion) {
+              changeTarget(next);
+              return;
+            }
+            resetPreview();
+            draft.setDraft((previous) =>
+              setAgcMaterial(previous, dashboardVersion.versionItemId, {
+                agcServiceConfigPath: versionValue(next.agcServiceConfigPath),
+                replaceAgcServiceConfig: next.replaceAgcServiceConfig === true,
+              }),
+            );
+          }}
           close={() => setModal(null)}
           applying={() => setPreview(undefined)}
           applied={(resultMessage) => {
@@ -2497,8 +3121,10 @@ export function BuildStudio({
               const nextTarget = defaults
                 ? withEnvironment(baseTarget, environmentValues(defaults))
                 : baseTarget;
+              if (!sameCreatorTarget(baseTarget, nextTarget))
+                delete nextTarget.creationReceiptId;
               setScene(false);
-              setEditQueue(true);
+              setEditQueue(false);
               resetPreview();
               draft.setDraft({
                 target: freshMaterialTarget(nextTarget),

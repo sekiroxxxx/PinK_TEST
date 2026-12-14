@@ -37,6 +37,8 @@ import {
   type ScopeReceipt,
 } from "./result-accounting.js";
 
+import { discoveryFileIssues } from "./automatic-accounting.js";
+
 export class PluginHost {
   private plugins = new Map<string, AutomationPlugin>();
   private descriptors: PluginDescriptor[] = [];
@@ -188,13 +190,31 @@ export class PluginHost {
   private async reconcile(
     task: AutomationTask,
     record?: AutomationRecord,
+    directory = this.directory({ pluginId: task.pluginId, taskId: task.id }),
   ): Promise<AutomationTask> {
     if (!hasFinalReport(task)) {
       const receipt = this.receipts.get(task.pluginId + ":" + task.id);
-      return accountResults(task, receipt?.scope);
+      const issues = receipt?.scope.automaticPlan
+        ? await discoveryFileIssues(directory, task, receipt.scope, true, false)
+        : [];
+      return accountResults(
+        task,
+        receipt?.scope,
+        issues.join("；") || undefined,
+      );
     }
-    const project = (scope?: ConfirmedScope, issue?: string) => {
+    const project = async (scope?: ConfirmedScope, issue?: string) => {
       const issues = issue ? [issue] : [];
+      if (scope?.automaticPlan) {
+        const local = this.receipts.has(task.pluginId + ":" + task.id);
+        issues.push(
+          ...(await discoveryFileIssues(directory, task, scope, local, true)),
+        );
+        if (record && !record.preview.canStart)
+          issues.push("归档中的自动预览未确认可开始");
+      } else if (task.requestedTarget.buildMode === "automatic" && !scope) {
+        issues.push("自动构建缺少已确认的全平台计划");
+      }
       const attached = record?.task;
       if (attached && !isDeepStrictEqual(task, attached)) {
         if (
@@ -207,6 +227,11 @@ export class PluginHost {
         else if (!hasFinalReport(attached))
           issues.push("随附归档尚未报告本轮终态");
         else {
+          if (
+            scope?.automaticPlan &&
+            !isDeepStrictEqual(task.discoveries, attached.discoveries)
+          )
+            issues.push("随附归档的平台发现清单与本轮结果不一致");
           const audited = accountResults(attached, scope);
           if (audited !== attached)
             issues.push(
@@ -293,6 +318,7 @@ export class PluginHost {
       const cached = this.finishedSummaries.get(directory);
       if (
         cached?.stamp === stamp &&
+        cached.task.requestedTarget.buildMode !== "automatic" &&
         cached.receipt ===
           this.receipts.get(cached.task.pluginId + ":" + cached.task.id)
       )
@@ -300,7 +326,7 @@ export class PluginHost {
       const record = recordSchema.parse(await readJson(recordFile));
       recordTask = record.task;
       if (hasFinalReport(recordTask)) {
-        const task = await this.reconcile(recordTask, record);
+        const task = await this.reconcile(recordTask, record, directory);
         this.finishedSummaries.set(directory, {
           stamp,
           receipt: this.receipts.get(task.pluginId + ":" + task.id),
@@ -319,7 +345,7 @@ export class PluginHost {
       if (recordTask) this.verify(recordTask, task.pluginId, task.id);
       if (archiveError)
         task.errors.push("归档读取失败：" + String(archiveError));
-      return this.reconcile(task);
+      return this.reconcile(task, undefined, directory);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") {
         if (archiveError) throw archiveError;
@@ -405,11 +431,15 @@ export class PluginHost {
       )
     )
       throw new Error("动态成员缺少用例修订及对应定义快照");
+    const automatic = request.target.buildMode === "automatic";
+    if (automatic && (!chain?.supportsAutomaticBuild || !chain.caseTargets))
+      throw new Error("当前链路未声明自动全平台构建");
     if (request.targetDefinitions && !chain?.caseTargets)
       throw new Error("当前链路未声明多目标用例能力");
     if (
       chain?.caseTargets &&
       Object.hasOwn(request.target, chain.caseTargets.itemsKey) &&
+      !automatic &&
       !request.targetDefinitions
     )
       throw new Error("多目标请求缺少按项定义");

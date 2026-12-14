@@ -11,7 +11,8 @@ const { bindCaseSteps } = require('../executor/core/planning/case-generation');
 const { applyObservedCase } = require('../executor/core/configuration/apply-observed-case');
 const { readFieldValue } = require('../executor/core/configuration/case-fields');
 const { createBuildSession } = require('../executor/adapters/creator3/frozen-build');
-const { checkWebEntryPoint } = require('../executor/core/evidence/build-output-path');
+const { createBuildSession: createCreator2BuildSession } = require('../executor/adapters/creator2/frozen-build');
+const { checkBuildArtifact, checkWebEntryPoint } = require('../executor/core/evidence/build-output-path');
 const { buildPlan } = require('../executor/core/execution/builder-ui');
 const { observeBuilder } = require('../executor/core/execution/builder-observation');
 const frozenRunner = require('../executor/core/execution/run-frozen-plan');
@@ -219,6 +220,45 @@ test('successful Web tasks check their recorded output for a nonempty entry file
         assert.equal(checkWebEntryPoint(project, { ...task, state: 'failed' }), undefined);
         assert.equal(checkWebEntryPoint(project, { ...task, builderPlatform: 'ios' }), undefined);
     }
+});
+
+test('AGC receipts require the matching Creator layout even if the other layout exists', t => {
+    const project = realpathSync(mkdtempSync(join(tmpdir(), 'creator-agc-artifact-')));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    const platformId = 'huawei-agc';
+    const outputPath = join(project, 'build', 'agc');
+    const expected = { platformId, outputPath, expected: {} };
+    const native = { id: 'agc-task', platform: platformId, state: 'success', stage: 'build' };
+    const api = { state: 'success' };
+    const v2 = createCreator2BuildSession(project, {}).receipt({ ...native, distPath: outputPath }, api, expected);
+    const v3 = createBuildSession(project, {}).receipt({ ...native, type: 'build',
+        options: { platform: platformId, buildPath: 'project://build', outputName: 'agc' } }, api, expected);
+    const legacy = 'frameworks/runtime-src/proj.android-studio';
+    mkdirSync(join(outputPath, legacy), { recursive: true });
+    mkdirSync(join(outputPath, 'proj'));
+    writeFileSync(join(outputPath, 'proj/settings.gradle'), 'Creator 3 artifact');
+    assert.equal(checkBuildArtifact(project, v2).status, 'failed');
+    assert.equal(checkBuildArtifact(project, v3).file, 'proj/settings.gradle');
+    assert.equal(checkBuildArtifact(project, v3).status, 'passed');
+    writeFileSync(join(outputPath, legacy, 'settings.gradle'), 'Creator 2 artifact');
+    rmSync(join(outputPath, 'proj/settings.gradle'));
+    assert.equal(checkBuildArtifact(project, v2).file, legacy + '/settings.gradle');
+    assert.equal(checkBuildArtifact(project, v2).status, 'passed');
+    assert.equal(checkBuildArtifact(project, v3).status, 'failed');
+});
+
+test('a missing supplemental Creator 2 artifact is visible without failing the native receipt', t => {
+    const project = realpathSync(mkdtempSync(join(tmpdir(), 'creator-native-artifact-')));
+    t.after(() => rmSync(project, { recursive: true, force: true }));
+    const outputPath = join(project, 'build', 'jsb-link');
+    const platformId = 'android';
+    const build = createCreator2BuildSession(project, {});
+    const task = build.receipt({ id: 'android-task', platform: platformId, distPath: outputPath,
+        state: 'success', stage: 'build' }, { state: 'success' }, { platformId, expected: {}, outputPath });
+    const evidence = checkBuildArtifact(project, task);
+    assert.equal(task.state, 'success');
+    assert.equal(evidence.status, 'unknown');
+    assert.equal(evidence.file, 'main.js');
 });
 
 test('only generating cases updates the SUD preference, once for the whole preparation', async () => {

@@ -5,12 +5,12 @@ const safePath = path => typeof path === 'string'
     && path.split('.').every(key => segment.test(key) && !['__proto__', 'constructor', 'prototype'].includes(key));
 const scalarTypes = { text: 'string', boolean: 'boolean', number: 'number' };
 
-function projectField(properties, path, field, id) {
+function projectField(properties, path, field, id, modelBinding = false) {
     const [key, ...rest] = path;
     if (!Object.hasOwn(properties, key)) properties[key] = rest.length ? { type: 'object' } : {};
     const property = properties[key];
     if (rest.length) {
-        if (property.type === 'object') projectField(property.properties ||= {}, rest, field, id);
+        if (property.type === 'object') projectField(property.properties ||= {}, rest, field, id, modelBinding);
         return;
     }
     if (id) property.builderControlId = 'field-' + id;
@@ -23,8 +23,10 @@ function projectField(properties, path, field, id) {
         property.properties ||= {};
         for (const [child, model] of Object.entries(field.properties)) {
             if (safePath(child) && !child.includes('.')) {
-                projectField(property.properties, [child], field.readonly || field.unsupported ? { ...model, readonly: true } : model,
-                    id && id + '-' + child);
+                projectField(property.properties, [child], {
+                    ...model,
+                    readonly: field.readonly || field.unsupported || model.readonly,
+                }, id && id + '-' + child, modelBinding);
             }
         }
         return;
@@ -40,7 +42,13 @@ function projectField(properties, path, field, id) {
         property.enum = choices.map(choice => choice.value);
         property.enumDescriptions = choices.map(choice => choice.label);
         property.builderMenu = true;
+        if (id && modelBinding) {
+            property.builderFieldKind = 'select';
+            property.builderUnavailableChoices = choices.filter(choice => choice.disabled || choice.missing).map(choice => choice.value);
+            if (choices.some(choice => choice.value === field.selectedChoice)) property.builderSelectedChoice = field.selectedChoice;
+        }
     } else if (Object.hasOwn(scalarTypes, field.kind)) {
+        if (id && modelBinding) property.builderFieldKind = field.kind;
         property.type = field.kind === 'number' && property.type === 'integer' ? 'integer' : scalarTypes[field.kind];
         if (field.minimum !== undefined) property.minimum = field.minimum;
         if (field.maximum !== undefined) property.maximum = field.maximum;
@@ -51,6 +59,8 @@ function projectField(properties, path, field, id) {
 
 function projectBuilderForm(schema, fields) {
     const plugins = schema.platformOptions?.plugins || [];
+    // A custom renderer can hide or replace controls independently of field.hidden.
+    const customViews = new Set(fields.flatMap(field => field.view?.pluginId ? [field.view.pluginId] : []));
     for (const field of fields) {
         const binding = field.binding;
         const localKey = binding ? binding.key : field.id;
@@ -58,7 +68,7 @@ function projectBuilderForm(schema, fields) {
         const matches = binding ? plugins.filter(plugin => plugin.pluginId === binding.pluginId
             && plugin.optionsKey === 'packages.' + binding.pluginId) : [];
         const properties = binding ? matches.length === 1 && matches[0].properties : schema.common?.properties;
-        if (properties) projectField(properties, localKey.split('.'), field, field.id);
+        if (properties) projectField(properties, localKey.split('.'), field, field.id, !customViews.has(binding?.pluginId));
     }
     return schema;
 }

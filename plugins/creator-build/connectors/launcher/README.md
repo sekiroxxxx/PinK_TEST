@@ -9,6 +9,9 @@ Creator 执行器内部的 macOS 启动与会话模块。在 [Creator 插件目�
 - `startCreator(options)` 直接启动所选安装和已有工程。`creatorPath` 可指向应用包或主程序。
 - 两个入口都接受 `creatorPath`、`projectPath`、可选的预期 `version` 和 `timeoutMs`。联调时传入 `taskId` 与 `versionItemId`，所有 `onStatus` 快照均随版本项返回。
 - 新建时传 QA 确认的完整 `projectPath`。父目录须存在，目标须为空缺路径。Dashboard 支持 `template: 'hello-world'` 和 `template: 'gi'`。GI 按具体版本查 Cocos 目录，由 Dashboard 下载、创建和登记。
+- `dashboard.listProjectTemplates({ creatorPath, version })` 返回所选安装的模板状态。`dashboard.createProjectFromTemplate(options)` 创建并核对登记后返回目标 Dashboard、Creator 安装、版本、实际工程路径和模板身份。建项本身结束于返回回执。
+- 工作台通过构建链的 `listProjectTemplates`、`createProject`、`getProjectCreationStatus` 三个准备动作调用接入器。插件在创建前保存请求号及预期路径，成功后保存回执。同一个请求号可核对已保存的结果。`projectPath` 表示已核验的实际工程路径，`expectedProjectPath` 表示本轮预期的地址。
+- 需要首次打开新建工程时，插件按 `creationReceiptId` 读取自己的建项回执，校验目标并调用 `dashboard.openCreatedProject(options, receipt)`。该入口继续检查 Dashboard 的登记版本，并允许模板清单在目标编辑器首次启动前保留来源版本。
 - 会话提供实际版本、工程、PID、Playwright 的 `browser` / `page`、`status()`、`connect()`、`disconnect()`、`close()` 和 `handoff()`。Playwright 句柄留在执行器内。
 
 ```js

@@ -30,14 +30,15 @@
 .studio-tree-title h3 {
   margin: 0;
 }
-.studio-platform button {
+.studio-platform-open {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
 }
-.studio-platform button small {
+.studio-platform-open small {
   font-weight: 400;
+  margin-inline-start: auto;
+  white-space: nowrap;
 }
 [data-page="build-studio"] .studio-editor {
   padding: 24px clamp(17px, 2.5vw, 40px);
@@ -362,32 +363,30 @@
   background: transparent;
 }
 [data-page="build-studio"] .studio-platform {
-  position: relative;
+  gap: 2px;
   padding: 0;
 }
-[data-page="build-studio"] .studio-platform button {
+.studio-platform > .studio-platform-open {
   min-width: 0;
-  justify-content: flex-start;
-  gap: 6px;
-  padding: 8px 7px;
+  min-height: 34px;
+  padding: 6px 2px;
 }
-[data-page="build-studio"] .studio-platform button small {
-  margin-left: auto;
-  padding-right: 2px;
+.studio-platform-open .studio-icon {
+  flex: none;
 }
-[data-page="build-studio"] .studio-platform input {
-  position: absolute;
-  right: 3px;
-  opacity: 0;
+.studio-platform > .studio-platform-chevron,
+.studio-platform-check {
+  flex: 0 0 26px;
+  display: grid;
+  place-items: center;
+  min-height: 34px;
+  padding: 0;
 }
-[data-page="build-studio"] .studio-platform:is(:hover, :focus-within) input {
-  opacity: 1;
+.studio-platform-check input {
+  margin: 0;
 }
-[data-page="build-studio"]
-  .studio-platform:is(:hover, :focus-within)
-  button
-  small {
-  visibility: hidden;
+.studio-tree-groups[hidden] {
+  display: none;
 }
 .studio-tree-groups button {
   display: flex;
@@ -417,14 +416,6 @@
   [data-page="build-studio"] {
     grid-template-areas: "directory editor inspector" "status status status";
     grid-template-rows: minmax(0, 1fr) auto;
-  }
-}
-@media (hover: none) {
-  [data-page="build-studio"] .studio-platform input {
-    opacity: 1;
-  }
-  [data-page="build-studio"] .studio-platform button small {
-    margin-right: 19px;
   }
 }
 [data-page="build-studio"] {
@@ -723,16 +714,9 @@
 .studio-platform-category > div {
   margin: 3px 0 6px;
 }
-.studio-platform-chevron {
-  flex: none;
-  width: 10px;
-}
 .studio-platform-name {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-.studio-platform button small {
-  white-space: nowrap;
 }
 .build-version-disclosure {
   display: flex;
@@ -752,15 +736,4 @@
   gap: 3px;
   padding: 5px 7px;
   overflow-wrap: anywhere;
-}
-[data-page="build-studio"] .studio-platform-category .studio-platform input {
-  opacity: 1;
-}
-[data-page="build-studio"]
-  .studio-platform-category
-  .studio-platform
-  button
-  small {
-  margin-inline-end: 19px;
-  visibility: visible;
 }

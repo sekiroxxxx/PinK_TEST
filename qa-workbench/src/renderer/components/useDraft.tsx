@@ -58,7 +58,7 @@ export function useDraft<T>(
   initial: T,
   schema: z.ZodType<T>,
   content: (value: T) => unknown = (value) => value,
-  options: { critical?: boolean } = {},
+  options: { critical?: boolean; followStoredValue?: boolean } = {},
 ) {
   useDraftRevision();
   use(draftsReady);
@@ -66,11 +66,10 @@ export function useDraft<T>(
   const baseline = useRef(initial);
   const same = (value: T) =>
     sameValue(content(value), content(baseline.current));
-  const [entry, setEntry] = useState(() => {
+  function loadEntry(candidate: unknown) {
     try {
-      const candidate = readDraft(key);
       if (candidate === null || candidate === undefined)
-        return { value: initial, present: false, error: "" };
+        return { value: baseline.current, present: false, error: "" };
       const parsed = schema.safeParse(candidate);
       if (parsed.success)
         return {
@@ -79,46 +78,68 @@ export function useDraft<T>(
           error: "",
         };
       return {
-        value: initial,
+        value: baseline.current,
         present: false,
         error: "旧草稿格式不可读取，未作为正式记录。可主动丢弃后重新填写。",
       };
     } catch {
       return {
-        value: initial,
+        value: baseline.current,
         present: false,
         error: "本机草稿存储暂不可用，当前窗口内仍会保留输入。",
       };
     }
-  });
+  }
+  const [localEntry, setEntry] = useState(() => loadEntry(readDraft(key)));
+  const storedEntry = useRef<{ raw: unknown; entry: typeof localEntry }>(
+    undefined,
+  );
+  function latestEntry() {
+    const raw = readDraft(key);
+    if (!storedEntry.current || storedEntry.current.raw !== raw)
+      storedEntry.current = { raw, entry: loadEntry(raw) };
+    return storedEntry.current.entry;
+  }
+  const entry = options.followStoredValue ? latestEntry() : localEntry;
   const current = useRef(entry.value);
+  function latestValue() {
+    return options.followStoredValue ? latestEntry().value : current.current;
+  }
+  function publish(next: typeof entry) {
+    current.current = next.value;
+    if (options.followStoredValue)
+      storedEntry.current = { raw: readDraft(key), entry: next };
+    setEntry(next);
+  }
   function removeStored() {
     return writeStoredDraft(key, null, critical);
   }
   const setDraft = (next: SetStateAction<T>) => {
     const value =
       typeof next === "function"
-        ? (next as (previous: T) => T)(current.current)
+        ? (next as (previous: T) => T)(latestValue())
         : next;
-    current.current = value;
     if (same(value)) {
       const error = removeStored();
-      setEntry({ value, present: false, error });
+      publish({ value, present: false, error });
       return;
     }
     const error = writeStoredDraft(key, value, critical);
-    setEntry({ value, present: true, error });
+    publish({ value, present: true, error });
   };
   const clearDraft = (reset = true, expected = entry.value) => {
     if (!reset) baseline.current = expected;
-    if (!sameValue(content(current.current), content(expected))) {
-      setEntry({ value: current.current, present: true, error: "" });
+    const latest = latestValue();
+    if (!sameValue(content(latest), content(expected))) {
+      publish({ value: latest, present: true, error: "" });
       return;
     }
     const error = removeStored();
-    const value = reset ? baseline.current : current.current;
-    current.current = value;
-    setEntry({ value, present: false, error });
+    publish({
+      value: reset ? baseline.current : latest,
+      present: false,
+      error,
+    });
   };
   const failure = draftFailure(key);
   return {

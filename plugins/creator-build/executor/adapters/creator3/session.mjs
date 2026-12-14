@@ -4,6 +4,8 @@ import { errors } from 'playwright-core';
 import { deadline, withDeadline } from '../../../connectors/launcher/common.mjs';
 import builderUi from '../../core/execution/builder-ui.js';
 import openPaasForm from '../../core/configuration/openpaas-form.js';
+import openPaasGame from '../../core/configuration/openpaas-game.js';
+import runtimeChoices from '../../core/configuration/runtime-choices.js';
 import formModel from './form-model.js';
 import history from '../../core/evidence/history-checks.js';
 import taskEvidence from './task-evidence.js';
@@ -13,8 +15,13 @@ const { isTerminalState } = history;
 const { persistedTasks } = taskEvidence;
 const surface = '.builder-application-back,.platform-card,.home-scroll,.home-scenario-coming-soon,.home-empty-platforms,.history-list-scroll';
 
-async function waitForBuilder(check, reason) {
-    try { return await withDeadline(() => waitFor(check, 15000), deadline(16000), reason); }
+async function waitForBuilder(check, reason, signal) {
+    try {
+        return await withDeadline(() => waitFor(() => {
+            if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
+            return check();
+        }, 15000), deadline(16000), reason);
+    }
     catch (error) {
         if (error.message !== 'OBSERVATION_VIEW_NOT_READY') throw error;
         throw new Error(reason, { cause: error });
@@ -56,21 +63,42 @@ export async function readCreator3Queue(editorPage) {
     return { tasks, free: result.free };
 }
 
-export async function openBuilder(session) {
+export function readCreator3QueueWhenReady(editorPage) {
+    return waitForBuilder(async () => {
+        try { return await readCreator3Queue(editorPage); }
+        catch (error) {
+            if (!error.message.includes('Message does not exist: builder - query-tasks-info')) throw error;
+        }
+    }, 'BUILDER_QUEUE_NOT_READY');
+}
+
+export async function openBuilder(session, { signal } = {}) {
     if (!session.version?.startsWith('3.') || session.status().state !== 'connected' || !session.page || !session.browser) {
         throw new Error('CREATOR3_SESSION_REQUIRED');
     }
     const { page: editorPage, browser } = session;
-    const web = await waitForBuilder(() => editorPage.evaluate(async () => {
-        try {
-            return await Editor.Message.request('builder-ui', 'query-builder-web');
-        } catch (error) {
-            if (error.message !== 'Message does not exist: builder-ui - query-builder-web') throw error;
-        }
-    }), 'BUILDER_EXTENSION_NOT_READY');
+    const web = await waitForBuilder(async () => {
+        const available = await editorPage.evaluate(async () => {
+            try {
+                return await Editor.Message.request('builder-ui', 'query-builder-web');
+            } catch (error) {
+                if (error.message !== 'Message does not exist: builder-ui - query-builder-web') throw error;
+            }
+        });
+        if (available?.url && available.version) return available;
+    }, 'BUILDER_EXTENSION_NOT_READY', signal);
 
     let view = await withDeadline(() => findBuilder(browser, editorPage), deadline(8000), 'builder-window');
     if (!view) {
+        await waitForBuilder(() => editorPage.evaluate(async () => {
+            try {
+                return await Editor.Message.request('asset-db', 'query-ready') === true;
+            } catch (error) {
+                if (error.message !== 'Message does not exist: asset-db - query-ready') throw error;
+                return false;
+            }
+        }), 'CREATOR_PROJECT_NOT_READY', signal);
+        if (signal?.aborted) throw new Error('RUN_STOP_REQUESTED');
         let openError;
         // Some editor versions resolve Panel.open only after the native
         // window is ready. Use the render target as the readiness evidence.
@@ -78,7 +106,7 @@ export async function openBuilder(session) {
         view = await waitForBuilder(async () => {
             if (openError) throw openError;
             return findBuilder(browser, editorPage);
-        }, 'BUILDER_SURFACE_NOT_READY');
+        }, 'BUILDER_SURFACE_NOT_READY', signal);
     }
     const renderer = await waitForBuilder(() => view.root.evaluate(() => {
         const packages = Editor.Package.getPackages({ name: 'builder-ui', enable: true });
@@ -90,7 +118,7 @@ export async function openBuilder(session) {
         const modulePath = require.resolve(require('path').join(paths[0], 'dist/builder-api/creator.js'));
         if (!require.cache[modulePath]?.exports.acquireCreatorBuilderApi) return;
         return { modulePath, creatorVersion: Editor.App.version, builderUiVersion: versions[0] };
-    }), 'BUILDER_PRODUCT_MODEL_NOT_READY');
+    }), 'BUILDER_PRODUCT_MODEL_NOT_READY', signal);
     if (renderer.creatorVersion !== session.version || !web.version) throw new Error('BUILDER_IDENTITY_UNVERIFIED');
 
     // Use the model already loaded by the real panel for queries and the test project's SUD preference.
@@ -108,8 +136,9 @@ export async function openBuilder(session) {
                 const translate = require.cache[path.join(base, 'share/i18n.js')]?.exports.t;
                 if (!manager || !home?.categorizePlatform || !home.isHiddenByOS) return [];
                 return Object.entries(manager.getSupportPlatformInfoMap()).flatMap(([id, record]) => {
+                    if (home.isHiddenByOS(id)) return [{ id, hiddenOnHost: true }];
                     const title = record?.label?.startsWith?.('i18n:') ? translate?.(record.label) : record?.label;
-                    if (typeof title !== 'string' || !title.trim() || home.isHiddenByOS(id)) return [];
+                    if (typeof title !== 'string' || !title.trim()) return [];
                     return [{ id, categoryId: home.categorizePlatform(id, true), title, nativeEntry: true }];
                 });
             }
@@ -161,8 +190,8 @@ export async function openBuilder(session) {
         }
     }, { modulePath: renderer.modulePath, kind, platform }), deadline(8000), 'builder-model');
 
-    async function readFormModel(platform) {
-        return await waitForBuilder(() => view.root.evaluate(({ modulePath, platform }) => {
+    function readFormState(platform, mode, contextId) {
+        return view.root.evaluate(({ modulePath, platform, mode, contextId }) => {
             const path = require('path');
             const root = path.dirname(path.dirname(modulePath));
             const toggleDebug = require.cache[path.join(root, 'host/index.js')]?.exports.methods?.['change-debug-mode'];
@@ -175,31 +204,87 @@ export async function openBuilder(session) {
             let panel;
             try { panel = window.__builderVm; }
             finally { if (restoreDebug) toggleDebug(); }
-            const controller = panel?._sharedUi?.controller;
+            const { controller, port } = panel?._sharedUi || {};
+            const hasActionLock = () => port?.locked === true || port?.interaction === true || port?.patching === true
+                || panel?.sharedSubmitting === true || panel?.settingsType === 'check';
+            const readOpenPaasChoices = () => {
+                const state = port?.openpaas;
+                if (!state?.view || state.context !== panel.sharedContextId || panel.task?.options !== state.options) {
+                    return { state: 'unconfirmed' };
+                }
+                if (panel.sharedOpenPaasLoading === true) return { state: 'loading' };
+                if (state.view.error) {
+                    // Transport only the error category. Provider messages may contain credentials.
+                    const message = String(state.view.error);
+                    const status = Number(/\bHTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*([45]\d\d)\b/i.exec(message)?.[1]);
+                    if (/\bmissing\b.{0,70}\b(?:token|access_token)\b|\b(?:token|access_token)\b.{0,40}\b(?:missing|empty)\b/i.test(message))
+                        return { state: 'failed', failure: 'missingCredential' };
+                    if (status === 401 || /unauthorized|登录过期|请先登录|未登录|login required/i.test(message))
+                        return { state: 'failed', failure: 'auth' };
+                    if (status === 403 || /forbidden|无权限|权限不足/i.test(message))
+                        return { state: 'failed', failure: 'forbidden' };
+                    if (status) return { state: 'failed', failure: 'service' };
+                    if (/network|fetch failed|failed to fetch|timed?\s*out|ECONN|EAI_AGAIN|ENOTFOUND|网络|超时/i.test(message))
+                        return { state: 'failed', failure: 'network' };
+                    return { state: 'failed' };
+                }
+                if (panel.sharedOpenPaasLoading !== false || !Array.isArray(state.view.games)) return { state: 'unconfirmed' };
+                if (!state.view.games.length) return { state: 'empty' };
+                if (!state.view.games.every(game => typeof game?.id === 'string' && /^\d+$/.test(game.id))) return { state: 'failed' };
+                return { state: 'ready', choices: state.view.games.map(({ id, label }) => ({ value: id, label })) };
+            };
+            if (mode === 'choices') {
+                if (panel?.sharedContextId !== contextId || panel.task?.options?.platform !== platform
+                    || panel.showSettings === false) return { state: 'changed' };
+                if (hasActionLock() || panel.isDBReady === false || port?.schemaError || port?.projectionFailure)
+                    return { state: 'blocked' };
+                return { ...readOpenPaasChoices(), presentationLocked: port?.initialPackageValidationRequest !== undefined };
+            }
             if (typeof controller?.getSnapshot !== 'function') return null;
             const snapshot = controller.getSnapshot();
-            if (snapshot?.platform !== platform || snapshot.lockedReason || !snapshot.fields?.length) return null;
+            if (snapshot?.platform !== platform || !snapshot.fields?.length) return null;
+            const game = mode === 'prepare' && platform === 'openpaas'
+                && snapshot.fields.find(field => field.binding?.pluginId === 'openpaas' && field.binding.key === 'appid'
+                    && field.binding.builtin === true && !field.hidden && !field.unsupportedReason
+                    && (!field.readonly || panel.sharedOpenPaasLoading === true));
+            const gameChoices = game && readOpenPaasChoices();
+            // Creator 3 holds initialPackageValidationRequest through the cold SUD refresh.
+            // Its current model metadata is readable while the native controls are locked.
+            const candidateLock = Boolean(snapshot.lockedReason && gameChoices?.state === 'loading'
+                && snapshot.contextId && port.schemaContext === snapshot.contextId && panel.sharedContextId === snapshot.contextId
+                && port.schemaPlatform === platform && panel.task?.options?.platform === platform
+                && panel.configurationState?.optionsReady === true && panel.isDBReady === true
+                && Number.isInteger(port.initialPackageValidationRequest)
+                && port.locked === false && port.interaction === false && panel.sharedSubmitting === false
+                && !hasActionLock() && !port.schemaError && !port.projectionFailure);
+            if (snapshot.lockedReason && !candidateLock) return null;
             function descriptor(field) {
                 return {
                     kind: field.kind, label: field.label, readonly: field.readonly !== undefined && field.readonly !== false,
                     required: field.required === true, minimum: field.minimum, maximum: field.maximum,
-                    ...(Array.isArray(field.choices) && { choices: field.choices.map(({ value, label }) => ({ value, label })) }),
+                    ...(Array.isArray(field.choices) && {
+                        choices: field.choices.map(({ value, label, disabled, missing }) => ({ value, label, disabled, missing })),
+                    }),
                     ...(field.properties && { properties: Object.fromEntries(Object.entries(field.properties)
                         .map(([key, child]) => [key, descriptor(child)])) }),
                 };
             }
-            return { supported: true, fields: snapshot.fields.map(field => ({
-                ...descriptor({ ...field.schema, ...field }),
-                id: field.id, hidden: field.hidden === true, unsupported: Boolean(field.unsupportedReason),
-                ...(field.binding && { binding: { pluginId: field.binding.pluginId, key: field.binding.key } }),
-            })) };
-        }, { modulePath: renderer.modulePath, platform }), 'BUILDER_FORM_MODEL_NOT_READY');
+            return { supported: true, ...(game && { contextId: snapshot.contextId, gameChoices, candidateLock }),
+                fields: snapshot.fields.map(field => ({
+                    ...descriptor({ ...field.schema, ...field }),
+                    id: field.id, hidden: field.hidden === true, unsupported: Boolean(field.unsupportedReason),
+                    ...(field.binding && { binding: { pluginId: field.binding.pluginId, key: field.binding.key } }),
+                    ...(field.kind === 'custom' && !field.hidden && field.view?.pluginId && { view: { pluginId: field.view.pluginId } }),
+                    ...(!field.binding && field.id === 'mainBundleCompressionType' && { selectedChoice: field.value }),
+                })) };
+        }, { modulePath: renderer.modulePath, platform, mode, contextId });
     }
 
     let scenes;
-    async function readSchema(platform) {
+    async function readSchema(platform, forPreparation = false) {
         const { schema, openPaasView } = await callBuilderModel('schema', platform);
-        const model = await readFormModel(platform);
+        const model = await waitForBuilder(() => readFormState(platform, forPreparation ? 'prepare' : 'schema'),
+            'BUILDER_FORM_MODEL_NOT_READY', forPreparation ? signal : undefined);
         if (model.supported) formModel.projectBuilderForm(schema, model.fields);
         else openPaasForm.projectOpenPaasForm(schema, openPaasView);
         const common = schema?.common?.properties;
@@ -223,11 +308,26 @@ export async function openBuilder(session) {
             });
             else common.startScene.inventoryReason = assets ? 'SCENE_CATALOG_EMPTY' : 'SCENE_CATALOG_UNAVAILABLE';
         }
-        return schema;
+        if (!forPreparation) return schema;
+        const observation = { schema, hasModel: model.supported };
+        if (!model.gameChoices) return observation;
+        const resolved = await runtimeChoices.waitForRuntimeChoices(async () => {
+            const state = await withDeadline(() => readFormState(platform, 'choices', model.contextId),
+                deadline(2500), 'builder-runtime-choices').catch(() => ({ state: 'failed', presentationLocked: true }));
+            if (state?.state === 'changed')
+                throw Object.assign(new Error('OBSERVATION_FORM_CHANGED'), { stopObservation: true });
+            if (state?.state === 'blocked')
+                throw Object.assign(new Error('BUILDER_FORM_STATE_UNSAFE'), { stopObservation: true });
+            return state?.state ? state : { state: 'unconfirmed' };
+        }, model.gameChoices, { signal });
+        const { presentationLocked, ...choices } = resolved;
+        const modelOnly = model.candidateLock && (presentationLocked || ['timeout', 'unconfirmed'].includes(choices.state));
+        return { ...observation, modelOnly, runtimeChoices: { [openPaasGame.gameKey]: choices } };
     }
     const builder = {
         getSupportedPlatforms: () => callBuilderModel('platforms'),
         getPlatformBuildSchema: readSchema,
+        getPlatformFormObservation: platform => readSchema(platform, true),
         readAgcConfig: platform => callBuilderModel('agc-config-state', platform),
         preferences: {
             get: platform => callBuilderModel('preferences', platform),
@@ -251,12 +351,11 @@ export async function openBuilder(session) {
                 if (!response.ok) throw new Error('OBSERVATION_CATALOG_UNAVAILABLE');
                 return response.json();
             }, url);
-            if (Array.isArray(catalog?.platforms)) {
-                const registered = await callBuilderModel('registered-platform-display');
-                const known = new Set(catalog.platforms.map(platform => platform.id));
-                catalog.platforms.push(...registered.filter(platform => !known.has(platform.id)));
-            }
-            return { catalog };
+            if (!Array.isArray(catalog?.platforms)) return { catalog };
+            const registered = await callBuilderModel('registered-platform-display');
+            const known = new Set(catalog.platforms.map(platform => platform.id));
+            catalog.platforms.push(...registered.filter(platform => !platform.hiddenOnHost && !known.has(platform.id)));
+            return { catalog, hiddenOnHost: registered.filter(platform => platform.hiddenOnHost).map(platform => platform.id) };
         },
         openCategory(category) {
             return editorPage.evaluate(category => Editor.Message.request('builder-ui', 'open-category', category), category);

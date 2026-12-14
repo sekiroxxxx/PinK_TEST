@@ -5,7 +5,10 @@ import { mock, test } from 'node:test';
 const require = createRequire(import.meta.url);
 const observation = require('../executor/core/execution/builder-observation.js');
 mock.module(new URL('../executor/adapters/creator3/session.mjs', import.meta.url), {
-    exports: { openBuilder: async () => ({}) },
+    exports: {
+        openBuilder: async () => ({}),
+        readCreator3QueueWhenReady: async () => assert.fail('No live queue is needed for the mocked observation'),
+    },
 });
 test('preparation preserves platform order and available choices without a default step', async t => {
     const desktop = { id: 'web-desktop', categoryId: 'native', cardLabel: 'Web 桌面端', status: 'read',

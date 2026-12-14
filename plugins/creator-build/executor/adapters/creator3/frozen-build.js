@@ -9,6 +9,8 @@ const { isTerminalState } = require('../../core/evidence/history-checks');
 const { assertProjectOutput, assertTaskOutput } = require('../../core/evidence/build-output-path');
 const { runtimePlatformId, matchesBuildPlatform, taskProgress, taskFailureDetail } = require('../../core/execution/build-receipts');
 
+const agcEntry = { file: 'proj/settings.gradle', title: 'AGC Gradle 工程配置' };
+
 function actualParameter(options, key) {
     const value = readFieldValue(options, key);
     return key === 'sourceMaps' && typeof value === 'boolean' ? String(value) : value;
@@ -96,6 +98,7 @@ function createBuildSession(projectPath, builder) {
                 nativePlatform: options.platform, nativeState: native.state, apiState: apiTask?.state,
                 state, stage: native.stage, progress: taskProgress(apiTask?.progress ?? native.progress), parameters, ...failure,
                 parametersMatch: linked ? undefined : mismatch ? false : pending ? undefined : true, outputPath,
+                ...(state === 'success' && prepared.platformId === 'huawei-agc' && { artifactEntry: { ...agcEntry } }),
                 reference: 'creator3.persisted-task.options' };
         },
     };
