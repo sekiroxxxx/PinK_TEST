@@ -10,6 +10,7 @@ export async function stageTrialApplication(root, app, productName, build) {
     });
   await cp(join(root, "node_modules/zod"), join(app, "node_modules/zod"), {
     recursive: true,
+    dereference: true,
   });
   const { name, version, type, main } = JSON.parse(
     await readFile(join(root, "package.json"), "utf8"),

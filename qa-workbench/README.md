@@ -50,7 +50,14 @@ npm run package:trial
 npm run test:packaged -- path/to/workbench.zip
 ```
 
-打包会在独立暂存目录按锁文件重新编译公共契约和工作台，使用锁定版本的 Electron 组装应用。`release/` 中每份 ZIP 有独立构建号，包含工作台、运行依赖、使用说明和 `build-info.json`。清单记录源码基线提交、实际构建输入摘要、平台、架构及签名状态。成品测试从该 ZIP 解压启动，并通过设置接入外部测试插件。
+如需产出自带 `creator-build` 执行器和当前宿主 Node 运行时的 Windows/macOS 体验包，可使用：
+
+```sh
+npm run package:trial:bundled
+npm run test:packaged -- path/to/workbench-with-creator-build.zip
+```
+
+打包会在独立暂存目录按锁文件重新编译公共契约和工作台（内置模式下同时按锁文件干净安装指定执行器，不拷贝开发目录软链接），使用锁定版本的 Electron 组装应用；可设置 `QA_ELECTRON_ZIP_DIR` 复用离线 Electron 缓存。`release/` 中每份 ZIP 与 `.sha256` 均有独立构建号，包含工作台、运行依赖、使用说明和 `build-info.json`。清单记录源码基线提交、实际构建输入摘要、平台、架构、签名状态及内置插件/Node 信息。成品测试从该 ZIP 解压启动，校验无符号链接并完成真实 Electron 冒烟。
 
 macOS 默认生成带临时签名的本机验收包。使用团队的 Developer ID 和 `notarytool` 钥匙串配置时，设置 `QA_WORKBENCH_MAC_SIGN_IDENTITY` 和 `QA_WORKBENCH_MAC_NOTARY_PROFILE`，再显式执行 `npm run package:trial -- --notarize`。Windows 输出便携包，在 Windows 实机执行同一条成品测试命令。
 

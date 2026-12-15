@@ -15,6 +15,7 @@
     "dev:web": "vite",
     "dev:web:live": "node scripts/build.mjs --host-only && node scripts/dev-web-live.mjs",
     "package:trial": "node scripts/package-trial.mjs",
+    "package:trial:bundled": "node scripts/package-trial.mjs --bundle-plugins creator-build --bundle-node",
     "test": "node --test dist-electron/main/plugin-host/*.test.js dist-electron/domain/*/*.test.js",
     "test:smoke": "node tests/smoke.mjs",
     "test:packaged": "node tests/packaged-smoke.mjs",

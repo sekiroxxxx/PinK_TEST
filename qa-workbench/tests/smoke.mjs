@@ -15,6 +15,12 @@ import assert from "node:assert/strict";
 
 const workbench = resolve(import.meta.dirname, "..");
 const packaged = process.env.QA_SMOKE_EXECUTABLE;
+const expectedPackagedPlugins = (process.env.QA_SMOKE_EXPECTED_PLUGINS || "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean)
+  .sort();
+const expectBundledNode = process.env.QA_SMOKE_EXPECT_BUNDLED_NODE === "1";
 const root = await mkdtemp(join(tmpdir(), "qa-workbench-smoke-"));
 const plugins = join(root, "plugins");
 const evidence = join(root, "evidence.txt");
@@ -76,7 +82,14 @@ async function launch(withDevelopmentFlags = false) {
           settings.pluginsDirectory,
           join(runtime.resources, "plugins"),
         );
-        assert.equal(settings.nodePath, "");
+        const expectedNode = expectBundledNode
+          ? join(
+              runtime.resources,
+              "runtime",
+              process.platform === "win32" ? "node.exe" : "node",
+            )
+          : "";
+        assert.equal(settings.nodePath, expectedNode);
       }
     }
     return { app, page };
@@ -90,7 +103,10 @@ try {
   ({ app, page } = await launch());
   if (packaged) {
     const catalog = await page.evaluate(() => window.qa.plugins());
-    assert.deepEqual(catalog.plugins, []);
+    assert.deepEqual(
+      catalog.plugins.map(({ id }) => id).sort(),
+      expectedPackagedPlugins,
+    );
     assert.deepEqual(catalog.errors, []);
   }
   await page.evaluate(async () => {

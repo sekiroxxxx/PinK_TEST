@@ -7,22 +7,74 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { stageTrialApplication } from "./stage-trial-resources.mjs";
 
 const root = resolve(import.meta.dirname, "..");
+const repoRoot = resolve(root, "..");
 const contractRoot = resolve(root, "../contracts/automation");
+const pluginsRoot = resolve(root, "../plugins");
 const { platform, arch } = process;
 const productName = "QA Workbench";
 const executableName = "QA-Workbench";
 const bundleId = "com.pinktest.qa-workbench";
 const args = process.argv.slice(2);
-const notarize = args.length === 1 && args[0] === "--notarize";
-if (args.length && !notarize) throw new Error("可用参数为 --notarize。");
+
+let notarize = false;
+let bundleNode;
+const requestedPlugins = [];
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--notarize") {
+    notarize = true;
+  } else if (arg === "--bundle-plugins") {
+    const value = args[++i];
+    if (!value || value.startsWith("--"))
+      throw new Error("--bundle-plugins 需要指定插件名。");
+    requestedPlugins.push(
+      ...value
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean),
+    );
+  } else if (arg.startsWith("--bundle-plugins=")) {
+    requestedPlugins.push(
+      ...arg
+        .slice("--bundle-plugins=".length)
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean),
+    );
+  } else if (arg === "--bundle-node") {
+    const next = args[i + 1];
+    if (next && !next.startsWith("--")) {
+      bundleNode = resolve(next);
+      i++;
+    } else {
+      bundleNode = process.execPath;
+    }
+  } else if (arg.startsWith("--bundle-node=")) {
+    const value = arg.slice("--bundle-node=".length).trim();
+    bundleNode = value ? resolve(value) : process.execPath;
+  } else {
+    throw new Error(
+      "可用参数为 --notarize、--bundle-plugins <name[,name]>、--bundle-node [path]。",
+    );
+  }
+}
+
+const bundlePlugins = [...new Set(requestedPlugins)];
+for (const plugin of bundlePlugins) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(plugin))
+    throw new Error(`--bundle-plugins 包含无效插件名：${plugin}`);
+}
 if (platform !== "win32" && platform !== "darwin")
   throw new Error("请在 macOS 或 Windows 上构建对应平台的体验包。");
 if (notarize && platform !== "darwin")
@@ -34,6 +86,41 @@ const notaryProfile = process.env.QA_WORKBENCH_MAC_NOTARY_PROFILE?.trim();
 if (notarize && (!signIdentity || signIdentity === "-" || !notaryProfile))
   throw new Error("请配置 Developer ID 签名身份和公证钥匙串配置。");
 
+const explicitElectronZipDir = process.env.QA_ELECTRON_ZIP_DIR?.trim()
+  ? resolve(process.env.QA_ELECTRON_ZIP_DIR.trim())
+  : undefined;
+
+async function findCachedElectronZipDir(electronVersion) {
+  if (explicitElectronZipDir) return explicitElectronZipDir;
+  const filename = `electron-v${electronVersion}-${platform}-${arch}.zip`;
+  const roots = [
+    process.env.electron_config_cache?.trim(),
+    platform === "win32" && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, "electron", "Cache")
+      : undefined,
+    platform === "darwin"
+      ? join(homedir(), "Library", "Caches", "electron")
+      : undefined,
+  ].filter(Boolean);
+  for (const cacheRoot of roots) {
+    try {
+      const direct = join(cacheRoot, filename);
+      if ((await stat(direct).catch(() => null))?.isFile()) return cacheRoot;
+      const entries = await readdir(cacheRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const candidateDir = join(cacheRoot, entry.name);
+        const candidate = join(candidateDir, filename);
+        if ((await stat(candidate).catch(() => null))?.isFile())
+          return candidateDir;
+      }
+    } catch {
+      // Ignore unreadable cache roots and let @electron/packager fall back.
+    }
+  }
+  return undefined;
+}
+
 if (
   ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"].some(
     (key) => process.env[key],
@@ -44,7 +131,8 @@ const { packager } = await import("@electron/packager");
 
 function npm(directory, ...command) {
   const npmCli = process.env.npm_execpath;
-  if (!npmCli) throw new Error("请用 npm run package:trial 出包。");
+  if (!npmCli || basename(npmCli).toLowerCase().includes("pnpm"))
+    throw new Error("请使用 npm run package:trial（不要用 pnpm）出包。");
   execFileSync(process.execPath, [npmCli, "--prefix", directory, ...command], {
     cwd: directory,
     stdio: "inherit",
@@ -76,13 +164,23 @@ async function sourceDigest(directory) {
   return hash.digest("hex");
 }
 
+async function sha256File(file) {
+  return createHash("sha256")
+    .update(await readFile(file))
+    .digest("hex");
+}
+
 function baseCommit() {
   try {
-    return execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    return execFileSync(
+      "git",
+      ["-c", `safe.directory=${repoRoot}`, "rev-parse", "--verify", "HEAD"],
+      {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    ).trim();
   } catch (error) {
     if (
       error.code === "ENOENT" ||
@@ -93,6 +191,98 @@ function baseCommit() {
   }
 }
 
+async function stageBundledPlugin(pluginName, scratchPlugins) {
+  const sourceRoot = join(pluginsRoot, pluginName);
+  const manifest = await readJson(join(sourceRoot, "qa-plugin.json"));
+  const pluginPkg = await readJson(join(sourceRoot, "package.json"));
+  await access(join(sourceRoot, "package-lock.json"));
+  const hasBuildScript = Boolean(pluginPkg.scripts?.build);
+  const destination = join(scratchPlugins, manifest.id);
+  const excludedTop = new Set([
+    "node_modules",
+    ".git",
+    "tests",
+    "work",
+    "results",
+    "release",
+    ...(hasBuildScript ? ["dist"] : []),
+  ]);
+
+  await cp(sourceRoot, destination, {
+    recursive: true,
+    filter: (item) => {
+      const rel = relative(sourceRoot, item).split(sep).join("/");
+      if (!rel) return true;
+      const top = rel.split("/")[0];
+      if (excludedTop.has(top)) return false;
+      if (
+        rel === "connectors/launcher/test" ||
+        rel.startsWith("connectors/launcher/test/") ||
+        rel === "connectors/launcher/scenarios" ||
+        rel.startsWith("connectors/launcher/scenarios/")
+      )
+        return false;
+      return true;
+    },
+  });
+
+  const inputsSha256 = await sourceDigest(destination);
+  if (hasBuildScript) {
+    npm(
+      destination,
+      "ci",
+      "--ignore-scripts",
+      "--prefer-offline",
+      "--no-audit",
+      "--no-fund",
+    );
+    npm(destination, "run", "build");
+    npm(destination, "prune", "--omit=dev", "--ignore-scripts");
+  } else {
+    npm(
+      destination,
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--prefer-offline",
+      "--no-audit",
+      "--no-fund",
+    );
+  }
+  await access(resolve(destination, manifest.entry));
+  return {
+    id: manifest.id,
+    version: pluginPkg.version,
+    inputsSha256,
+  };
+}
+
+async function stageBundledNode(nodeInput, runtimeDir) {
+  const resolved = await realpath(nodeInput);
+  const info = await stat(resolved);
+  if (!info.isFile()) throw new Error(`内置 Node 路径不是文件：${resolved}`);
+  const nodeVersion = execFileSync(resolved, ["-v"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!/^v\d+\.\d+\.\d+/.test(nodeVersion))
+    throw new Error(`无法确认内置 Node 版本：${resolved}`);
+  await mkdir(runtimeDir, { recursive: true });
+  const targetName = platform === "win32" ? "node.exe" : "node";
+  await cp(resolved, join(runtimeDir, targetName));
+  const licensePath = join(dirname(resolved), "LICENSE");
+  try {
+    if ((await stat(licensePath)).isFile())
+      await cp(licensePath, join(runtimeDir, "LICENSE"));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return {
+    version: nodeVersion,
+    executable: `resources/runtime/${targetName}`,
+  };
+}
+
 const releaseRoot = join(root, "release");
 await mkdir(releaseRoot, { recursive: true });
 const scratch = await mkdtemp(join(releaseRoot, ".trial-"));
@@ -101,6 +291,9 @@ try {
   const workbench = join(source, "qa-workbench");
   const contract = join(source, "contracts", "automation");
   const commit = baseCommit();
+  const isBundled = bundlePlugins.length > 0 || Boolean(bundleNode);
+  const trialGuide = isBundled ? "TRIAL-BUNDLED.md" : "TRIAL.md";
+
   await copyInputs(contractRoot, contract, [
     "package.json",
     "package-lock.json",
@@ -117,6 +310,7 @@ try {
     "tsconfig.node.json",
     "vite.config.ts",
     "TRIAL.md",
+    ...(isBundled ? ["TRIAL-BUNDLED.md"] : []),
   ]);
 
   const pkg = await readJson(join(workbench, "package.json"));
@@ -126,6 +320,21 @@ try {
     createdAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z") +
     "-" +
     randomUUID().slice(0, 8);
+
+  const plugins = join(scratch, "plugins");
+  await mkdir(plugins, { recursive: true });
+  const bundledPlugins = [];
+  for (const pluginName of bundlePlugins) {
+    bundledPlugins.push(await stageBundledPlugin(pluginName, plugins));
+  }
+
+  let runtimeDir;
+  let bundledNode;
+  if (bundleNode) {
+    runtimeDir = join(scratch, "runtime");
+    bundledNode = await stageBundledNode(bundleNode, runtimeDir);
+  }
+
   const build = {
     buildId,
     createdAt,
@@ -145,6 +354,8 @@ try {
           ? "developer-id-notarized"
           : "ad-hoc"
         : "unsigned",
+    ...(bundledPlugins.length > 0 && { bundledPlugins }),
+    ...(bundledNode && { bundledNode }),
   };
 
   for (const directory of [contract, workbench]) {
@@ -161,10 +372,9 @@ try {
   }
 
   const app = join(scratch, "app");
-  const plugins = join(scratch, "plugins");
   await stageTrialApplication(workbench, app, productName, build);
-  await mkdir(plugins);
   const appVersion = pkg.version.split(/[-+]/)[0];
+  const electronZipDir = await findCachedElectronZipDir(build.electronVersion);
   const [assembled] = await packager({
     dir: app,
     out: join(scratch, "bundles"),
@@ -173,11 +383,12 @@ try {
     executableName,
     appVersion,
     electronVersion: build.electronVersion,
+    ...(electronZipDir && { electronZipDir }),
     platform,
     arch,
     asar: false,
     prune: false,
-    extraResource: plugins,
+    extraResource: runtimeDir ? [plugins, runtimeDir] : plugins,
     ...(platform === "win32" && {
       win32metadata: { CompanyName: "PinK Test" },
     }),
@@ -203,7 +414,20 @@ try {
     }),
   });
 
-  const name = [executableName, pkg.version, platform, arch, buildId].join("-");
+  const bundleSuffix =
+    bundledPlugins.length > 0
+      ? ["with", ...bundledPlugins.map((p) => p.id)]
+      : bundledNode
+        ? ["with-node"]
+        : [];
+  const name = [
+    executableName,
+    pkg.version,
+    platform,
+    arch,
+    ...bundleSuffix,
+    buildId,
+  ].join("-");
   const delivery = join(scratch, name);
   await rename(assembled, delivery);
   if (platform === "win32") {
@@ -224,7 +448,7 @@ try {
       },
     );
   }
-  await cp(join(workbench, "TRIAL.md"), join(delivery, "使用说明.md"));
+  await cp(join(workbench, trialGuide), join(delivery, "使用说明.md"));
   await writeFile(
     join(delivery, "build-info.json"),
     JSON.stringify(build, null, 2) + "\n",
@@ -244,6 +468,8 @@ try {
   }
   const output = join(releaseRoot, `${name}.zip`);
   await rename(zip, output);
+  const digest = await sha256File(output);
+  await writeFile(`${output}.sha256`, `${digest}  ${basename(output)}\n`);
   console.log(output);
 } finally {
   await rm(scratch, { recursive: true, force: true });
