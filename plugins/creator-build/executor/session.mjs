@@ -1,9 +1,16 @@
 import { startCreator, startDashboard } from '../connectors/launcher/index.mjs';
+import { canonicalAppPath, normalizePath, sameInstallation } from '../connectors/launcher/host.mjs';
 import { assertBuilderIdle } from './index.mjs';
 import history from './core/evidence/history-checks.js';
 
-const installationKey = item => JSON.stringify([item.launchMode, item.creatorPath, item.version, item.projectPath, item.dashboardPath,
-    item.creationReceiptId]);
+const installationKey = item => JSON.stringify([
+    item.launchMode,
+    normalizePath(canonicalAppPath(item.creatorPath)),
+    item.version,
+    normalizePath(item.projectPath),
+    item.dashboardPath ? normalizePath(canonicalAppPath(item.dashboardPath)) : undefined,
+    item.creationReceiptId,
+]);
 export const activeQueueReason = 'Builder 队列有在途任务，请在任务结束后重试';
 
 export class CreatorSessions {
@@ -63,7 +70,7 @@ export class CreatorSessions {
 
     async dashboardFor(path) {
         if (this.uncertain) throw new Error('上一轮现场待确认：' + this.uncertain);
-        if (this.dashboard && this.dashboardPath !== path) await this.finishDashboard(true);
+        if (this.dashboard && !sameInstallation(this.dashboardPath, path)) await this.finishDashboard(true);
         if (!this.dashboard) {
             try { this.dashboard = await this.startDashboard({ dashboardPath: path, timeoutMs: 120000 }); }
             catch (error) {

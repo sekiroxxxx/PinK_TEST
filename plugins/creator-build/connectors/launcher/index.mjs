@@ -2,13 +2,19 @@ import { dashboardDriver } from './dashboard.mjs';
 import { connectBrowser, creatorSession, pagePath, pages, reportStatus } from './creator-session.mjs';
 import { assertProjectCreationAllowed, creationDestination, lookupGiTemplate, readProject } from './project.mjs';
 import { LaunchError, deadline, remaining, waitFor, withDeadline } from './common.mjs';
-import * as host from './macos.mjs';
+import * as host from './host.mjs';
+
+function spawnedProcess(result) {
+  return typeof result === 'object' && result !== null
+    ? { pid: result.pid, parent: result.parent ?? process.pid }
+    : { pid: result, parent: process.pid };
+}
 
 async function launchDirect(app, { project, projectFlag }, until) {
   if ((await host.processes()).some(p => host.isExecutable(p, app.executable) && host.hasProjectArgument(p, projectFlag, project)))
     throw new LaunchError('startup', '选定工程已有运行实例');
   remaining(until, 'startup');
-  const pid = await host.spawnWithCdp(app.executable, [projectFlag, project], project);
+  const { pid } = spawnedProcess(await host.spawnWithCdp(app.executable, [projectFlag, project], project));
   try {
     return await waitFor(async () => {
       const current = (await host.processes()).find(entry => entry.pid === pid);
@@ -60,7 +66,7 @@ async function openVersion(options, dashboard, receipt) {
     }) : undefined;
     const justCreated = Boolean(created || receipt);
     const prepared = created?.prepared ?? await readProject(projectPath, app.version, { justCreated });
-    if (receipt && (receipt.projectPath !== prepared.project || receipt.creatorPath !== app.appPath || receipt.version !== app.version))
+    if (receipt && (!host.samePath(receipt.projectPath, prepared.project) || !host.sameInstallation(receipt.creatorPath, app.appPath) || receipt.version !== app.version))
       throw new LaunchError('project', '工程创建回执与所选安装版本或工程路径不一致');
     target.projectPath = prepared.project;
     reportStatus(onStatus, { ...target, state: 'starting' });
@@ -92,10 +98,10 @@ export async function startCreator(options) {
   return openVersion(options);
 }
 
-async function readDashboardOwner(pid, app, until) {
+async function readDashboardOwner(pid, parent, app, until) {
   const current = (await withDeadline(host.processes, until, 'dashboard-identity')).find(entry => entry.pid === pid);
   if (!current) return null;
-  if (!current.startedAt || current.parent !== process.pid || !host.isExecutable(current, app.executable))
+  if (!current.startedAt || current.parent !== parent || !host.isExecutable(current, app.executable))
     throw new LaunchError('dashboard-identity', 'Dashboard 进程归属无法确认');
   return current;
 }
@@ -106,11 +112,11 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
   if ((await host.processes()).some(p => host.isExecutable(p, app.executable)))
     throw new LaunchError('startup', '该 Dashboard 正在运行，当前入口需要启动受控实例');
   const until = deadline(timeoutMs);
-  const pid = await host.spawnWithCdp(app.executable, []);
+  const { pid, parent } = spawnedProcess(await host.spawnWithCdp(app.executable, []));
   let owner;
   let browser;
   try {
-    owner = await readDashboardOwner(pid, app, until);
+    owner = await readDashboardOwner(pid, parent, app, until);
     if (!owner) throw new LaunchError('startup', 'Dashboard 在接入前退出');
     const endpoint = await host.waitForOwnedCdp(pid, until);
     browser = await connectBrowser(endpoint, until);
@@ -143,7 +149,8 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         return driver.serial(async () => {
           const selected = await host.readApp(creatorPath, 'creator');
           return driver.request({
-            action: 'register', appPath: selected.appPath, version: selected.version,
+            action: 'register', appPath: selected.appPath, executable: selected.executable,
+            version: selected.version,
           }, deadline(timeoutMs));
         });
       },
@@ -155,8 +162,8 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         const until = deadline(requestTimeout ?? timeoutMs);
         const [local, gi] = await Promise.allSettled([
           driver.request({
-            action: 'hello-world-template', appPath: selected.appPath, resourcesPath: selected.resourcesPath,
-            version: selected.version,
+            action: 'hello-world-template', appPath: selected.appPath, executable: selected.executable,
+            resourcesPath: selected.resourcesPath, version: selected.version,
           }, until, 'project-template'),
           lookupGiTemplate(selected.version, until),
         ]);
@@ -182,7 +189,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         });
       },
       async openCreatedProject(options, receipt) {
-        if (receipt?.dashboardPath !== app.appPath)
+        if (!receipt || !host.sameInstallation(receipt.dashboardPath, app.appPath))
           throw new LaunchError('project', '工程创建回执与所选 Dashboard 不一致');
         return openVersion({ ...options, timeoutMs: options.timeoutMs ?? timeoutMs }, driver, receipt);
       },
@@ -192,7 +199,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
         }, driver);
       },
       disconnect: () => driver.serial(() => detach(deadline(10000)), { closing: true }),
-      close({ timeoutMs = 10000 } = {}) {
+      close({ timeoutMs = process.platform === 'win32' ? 20000 : 10000 } = {}) {
         // The caller must settle Creator first. Keep the driver's admission
         // check so an uncertain project launch cannot be cleared by closing.
         return driver.serial(async () => {
@@ -210,7 +217,7 @@ export async function startDashboard({ dashboardPath, timeoutMs }) {
     let processState = 'unknown';
     let cleanupError;
     try {
-      if (owner === undefined) owner = await readDashboardOwner(pid, app, cleanupUntil);
+      if (owner === undefined) owner = await readDashboardOwner(pid, parent, app, cleanupUntil);
       if (owner) await host.stopOwnedProcess(owner, cleanupUntil, 'dashboard-cleanup');
       processState = 'closed';
     } catch (failure) { cleanupError = failure.message; }

@@ -7,14 +7,40 @@ import agc from '../executor/core/configuration/agc-material.js';
 import dispatch from '../executor/core/execution/dispatch-order.js';
 import { caseTargets, chainId, pluginId } from './cases.mjs';
 
+async function replaceFile(tmp, file) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await rename(tmp, file);
+            return;
+        } catch (error) {
+            if (process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(error.code) && attempt < 6) {
+                await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)));
+                continue;
+            }
+            await rm(tmp, { force: true }).catch(() => {});
+            throw error;
+        }
+    }
+}
+
 export async function writeJson(directory, name, value, { immutable = false } = {}) {
     await mkdir(directory, { recursive: true });
+    const payload = JSON.stringify(value, null, 2) + '\n';
     const tmp = join(directory, name + '.' + randomUUID() + '.tmp');
     const file = join(directory, name);
-    await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
-    if (!immutable) return rename(tmp, file);
-    try { await link(tmp, file); }
-    finally { await rm(tmp, { force: true }); }
+    await writeFile(tmp, payload, { flag: 'wx' });
+    if (!immutable) return replaceFile(tmp, file);
+    try {
+        await link(tmp, file);
+    } catch (error) {
+        if (error.code === 'EPERM' || error.code === 'ENOTSUP' || error.code === 'EXDEV') {
+            await writeFile(file, payload, { flag: 'wx' });
+        } else {
+            throw error;
+        }
+    } finally {
+        await rm(tmp, { force: true });
+    }
 }
 
 export function newTask(plan, version) {

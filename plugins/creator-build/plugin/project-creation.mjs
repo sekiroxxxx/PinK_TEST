@@ -3,6 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeJson } from './results.mjs';
 import { assertProjectCreationAllowed } from '../connectors/launcher/project.mjs';
+import { sameInstallation, samePath } from '../connectors/launcher/host.mjs';
 
 const templateTitles = { 'hello-world': 'Hello World', gi: 'GI' };
 const validId = value => typeof value === 'string' && /^[a-z\d][\w.-]{0,199}$/i.test(value);
@@ -124,8 +125,8 @@ export function projectCreationActions({ dataDirectory, sessions, exclusive }) {
         async receipt(id, target) {
             const record = await read(id);
             const receipt = record?.status === 'created' && record.receipt;
-            if (!receipt || receipt.projectPath !== target.projectPath || receipt.creatorPath !== target.creatorPath ||
-                receipt.dashboardPath !== target.dashboardPath || receipt.version !== target.version)
+            if (!receipt || !samePath(receipt.projectPath, target.projectPath) || !sameInstallation(receipt.creatorPath, target.creatorPath) ||
+                !sameInstallation(receipt.dashboardPath, target.dashboardPath) || receipt.version !== target.version)
                 throw new Error('建项回执与本轮 Dashboard、Creator 安装、版本或工程路径不一致');
             return receipt;
         },

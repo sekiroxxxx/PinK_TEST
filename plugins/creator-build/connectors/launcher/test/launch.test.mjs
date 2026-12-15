@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import * as nodePath from 'node:path';
 import { test } from 'node:test';
 import { dashboardRequest } from '../dashboard.mjs';
 import { cdpArgs, deadline, findCdpEndpoint } from '../common.mjs';
 import { pagePath } from '../creator-session.mjs';
+import {
+  canonicalAppPath as canonicalWindowsAppPath,
+  hasProjectArgument as hasWindowsProjectArgument,
+  isExecutable as isWindowsExecutable,
+  readApp as readWindowsApp,
+  samePath as sameWindowsPath,
+  waitForOwnedCdp as waitForOwnedWindowsCdp,
+} from '../windows.mjs';
 import { ownedProcess, processes, stopOwnedProcess, waitForOwnedCdp } from '../macos.mjs';
 
 const appPath = '/test-install/3.8.7/CocosCreator.app';
 const project = '/test-project';
 const editor = { file: appPath, version: '3.8.7', progress: 'finish', state: 'success' };
 
-function withDashboard(t, { editors = [editor], registered = true, open } = {}) {
+function withDashboard(t, { editors = [editor], registered = true, open, pathModule = nodePath } = {}) {
   const trace = [];
   let launchOptions = '--enable-logging';
   const profile = {
@@ -36,7 +45,7 @@ function withDashboard(t, { editors = [editor], registered = true, open } = {}) 
   const previousDashboard = globalThis.Dashboard;
   globalThis.require = name => ({
     '@base/electron-base-ipc': ipc, '@base/electron-profile': { load: () => profile },
-    'fs': { realpathSync: x => x }, 'path': { join: (...parts) => parts.join('/') },
+    'fs': { realpathSync: x => x }, 'path': pathModule,
   })[name];
   globalThis.Dashboard = { Project: { open: (...args) => open?.(launchOptions, ...args) } };
   t.after(() => {
@@ -149,5 +158,68 @@ test('verifies process identity before requesting exit', { skip: process.platfor
   assert.ok(await ownedProcess(owner));
   await stopOwnedProcess(owner, deadline(4000));
   assert.equal(await ownedProcess(owner), null);
+});
+
+test('Windows executable and project argument matching handles spaces, Chinese and case differences', () => {
+  const executable = 'C:\\Program Files\\Cocos Creator\\CocosCreator.exe';
+  const project = 'D:\\PinK-test\\Windows QA 路径\\3.8.1';
+  const process = {
+    executablePath: executable.toUpperCase(),
+    command: '"C:\\Program Files\\Cocos Creator\\CocosCreator.exe" --project "D:\\PinK-test\\Windows QA 路径\\3.8.1"',
+  };
+  assert.equal(isWindowsExecutable(process, executable), true);
+  assert.equal(hasWindowsProjectArgument(process, '--project', project), true);
+  assert.equal(hasWindowsProjectArgument(process, '--project', 'D:\\PinK-test\\Windows QA 路径\\3.8.10'), false);
+  assert.equal(hasWindowsProjectArgument(process, '--path', project), false);
+  assert.equal(sameWindowsPath(canonicalWindowsAppPath(executable), 'c:/program files/cocos creator/'), true);
+});
+
+test('Windows installation metadata is read from executable VersionInfo when paths are supplied', {
+  skip: process.platform !== 'win32' || !process.env.PINK_TEST_WINDOWS_CREATOR_EXE,
+}, async () => {
+  const app = await readWindowsApp(process.env.PINK_TEST_WINDOWS_CREATOR_EXE, 'creator');
+  assert.match(app.version, /^[23]\.\d+\.\d+/);
+  assert.equal(nodePath.basename(app.executable).toLowerCase(), 'cocoscreator.exe');
+  assert.equal(nodePath.basename(app.resourcesPath).toLowerCase(), 'resources');
+});
+
+test('Windows Dashboard metadata is read from executable VersionInfo when a path is supplied', {
+  skip: process.platform !== 'win32' || !process.env.PINK_TEST_WINDOWS_DASHBOARD_EXE,
+}, async () => {
+  const app = await readWindowsApp(process.env.PINK_TEST_WINDOWS_DASHBOARD_EXE, 'dashboard');
+  assert.equal(app.version, '2.2.2');
+  assert.equal(nodePath.basename(app.executable).toLowerCase(), 'cocosdashboard.exe');
+});
+
+test('Dashboard matches a Windows Creator registered by executable path', async t => {
+  const appPath = 'C:\\Program Files\\Cocos Creator 3.8.8';
+  const executable = appPath + '\\CocosCreator.exe';
+  const d = withDashboard(t, {
+    editors: [{ ...editor, file: executable, version: '3.8.8' }],
+    pathModule: nodePath.win32,
+  });
+  assert.deepEqual(await dashboardRequest({
+    action: 'register', appPath, executable, version: '3.8.8',
+  }), { appPath, version: '3.8.8', ready: true });
+  assert.deepEqual(d.trace, [['lib-editor:query']]);
+});
+
+test('Windows finds a dynamic loopback endpoint by owner PID and protocol response', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const code = [
+    "const http = require('node:http');",
+    "const server = http.createServer((req,res) => {",
+    "  if (req.url !== '/json/version') { res.writeHead(404).end(); return; }",
+    "  res.end(JSON.stringify({'Protocol-Version':'1.3',",
+    "    webSocketDebuggerUrl:'ws://127.0.0.1:'+server.address().port+'/devtools/browser/test'}));",
+    "});",
+    "server.listen(0,'127.0.0.1',()=>console.log(server.address().port));",
+  ].join('\n');
+  const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const [data] = await once(child.stdout, 'data');
+  const port = Number(data.toString().trim());
+  assert.equal(await waitForOwnedWindowsCdp(child.pid, deadline(5500)), 'http://127.0.0.1:' + port);
 });
 

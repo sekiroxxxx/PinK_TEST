@@ -175,8 +175,12 @@ export async function openBuilder(session, { signal } = {}) {
                 const stored = options?.packages?.['huawei-agc']?.serviceConfigPath;
                 if (typeof stored !== 'string' || !stored) return { present: false, valid: false };
                 const file = Editor.UI?.__protected__?.File || Editor.UI?.File;
+                const decodeFileUrl = value => {
+                    try { return require('url').fileURLToPath(value); }
+                    catch { return value.slice('file://'.length); }
+                };
                 const path = stored.startsWith('project://') ? file?.resolveToRaw(stored)
-                    : stored.startsWith('file://') ? stored.slice('file://'.length) : stored;
+                    : stored.startsWith('file://') ? decodeFileUrl(stored) : stored;
                 const check = await api.builder.checkBuildOption(platform, 'packages.huawei-agc.serviceConfigPath', path || '', options);
                 return { present: true, path, valid: check.valid === true || check.level === 'warn', reason: check.message };
             }
@@ -365,11 +369,18 @@ export async function openBuilder(session, { signal } = {}) {
             if (response?.ok !== true || response.platform !== platform) throw new Error('BUILDER_PLATFORM_OPEN_FAILED: ' + platform);
         },
         async readCategory() {
-            try {
-                const profile = JSON.parse(await readFile(join(projectPath, 'profiles/v2/packages/builder-ui.json'), 'utf8'));
-                return profile.panelNavigation?.category || profile.panelCategory;
-            } catch (error) {
-                if (error.code !== 'ENOENT') throw error;
+            const file = join(projectPath, 'profiles/v2/packages/builder-ui.json');
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    const profile = JSON.parse(await readFile(file, 'utf8'));
+                    return profile.panelNavigation?.category || profile.panelCategory;
+                } catch (error) {
+                    if (error.code === 'ENOENT') return;
+                    const transient = process.platform === 'win32' && (error instanceof SyntaxError
+                        || ['EBUSY', 'EPERM', 'EACCES'].includes(error.code));
+                    if (!transient || attempt >= 5) throw error;
+                    await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+                }
             }
         },
         readNative(apiCount, { allowActive = false } = {}) {

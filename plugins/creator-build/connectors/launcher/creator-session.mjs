@@ -222,7 +222,7 @@ export function creatorSession(host, owner, app, project, target, observer, temp
         } catch (error) { throw cleanupFailure(error); }
       });
     },
-    close({ timeoutMs = 10000 } = {}) {
+    close({ timeoutMs = process.platform === 'win32' ? 20000 : 10000 } = {}) {
       return exclusive(async () => {
         assertCanControl();
         if (state === 'closed') return snapshot();

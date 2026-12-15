@@ -10,6 +10,7 @@ import agc from './core/configuration/agc-material.js';
 import androidApiLevel from './core/configuration/android-api-level.js';
 import history from './core/evidence/history-checks.js';
 import { readAndroidToolState } from './adapters/creator3/android-tools.mjs';
+import { samePath } from '../connectors/launcher/host.mjs';
 export { configureAndroidTools } from './adapters/creator3/android-tools.mjs';
 
 const { createBuildSession } = buildAdapter;
@@ -96,7 +97,7 @@ export async function prepareVersionBuild(session, { targetItemId, expectedTarge
         creatorVersion: session.version, projectPath: session.project,
     } };
     let holdReason;
-    if (session.status().state !== 'connected' || session.version !== expectedTarget.version || session.project !== expectedTarget.projectPath) {
+    if (session.status().state !== 'connected' || session.version !== expectedTarget.version || !samePath(session.project, expectedTarget.projectPath)) {
         holdReason = 'BUILD_CASE_TARGET_CHANGED';
     } else if (!signal?.aborted) {
         try {
@@ -151,7 +152,7 @@ export function createCaseExecution(input, { preparedCases, expectedTarget } = {
     });
 
     return async (session, { signal, onProgress } = {}) => {
-        if (target && (target.version !== session.version || target.projectPath !== session.project)) {
+        if (target && (target.version !== session.version || !samePath(target.projectPath, session.project))) {
             throw new Error('BUILD_CASE_TARGET_CHANGED');
         }
         const report = await withBuilder(session, selections.map(row => row.platform.platformId), signal, async builder => observeBuilder({
